@@ -2,6 +2,287 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.2] — 2026-12-07
+
+Patch release: the pin moves **6.7.16 → 6.7.18**, and every open issue is repaired, eighteen
+filings from twelve consumers between 2026-10-31 and 2026-12-02. Most of the JSON ones came from
+eight Rust → Cyrius ports replaying serde_json's own documents, and the user decided their default
+at this release: **the JSON tree and stream read numbers and strings as serde_json reads them**
+([ADR 0015](docs/adr/0015-json-numbers-and-strings-read-as-serde-json-reads-them.md)). The user also
+chose how the bundle stops carrying the stdlib's Unicode tables: **bayan generates its own**
+([ADR 0016](docs/adr/0016-markdown-carries-its-own-unicode-tables.md)). New: time zones
+(`bayan_tz_*`, sublib `bayan-tz`), embedded TrueType fonts and a flow and table layer for the PDF
+writer ([ADR 0017](docs/adr/0017-pdf-embeds-caller-truetype-fonts-as-cid-subsets.md)),
+serde_json's and Rust's float text, and allocator and caller-buffer forms of base64. The floor stays
+6.7.9 (re-checked; see `state.md`).
+
+This patch adds public API and changes answers to valid input, which the roadmap's rule keeps for
+a minor; the version is the user's. Each change a consumer may meet is in the box below.
+
+> ### ⚠ What to re-check
+>
+> - **JSON numbers read as serde_json reads them** (tree and stream; yaml unchanged):
+>   - 2^63 .. 2^64 − 1 is a new **`JTAG_UINT`** (7) node, read by `bayan_json_v_uint`; until now it
+>     refused the document. A `switch` on the tag meets a seventh value. `bayan_json_v_int` of one
+>     is 0, as for any tag it does not read, and `bayan_json_v_float` its nearest double.
+>   - Any other integer outside i64 is **`JTAG_FLOAT`**, the nearest double (it refused the
+>     document). Its text stays readable through the node's new span.
+>   - **`-0` is `JTAG_FLOAT` −0.0**, not the integer 0: a reader that checked `is_int` refuses it,
+>     as serde does for an integer field.
+>   - **A number past the largest double (`1e400`) refuses the document**, "number out of range";
+>     it read as ±∞. Underflow still reads as a zero of its sign.
+>   - The stream calls the new **`on_uint`** (`JS_EV_UINT`, 11) for a u64; `-0` and past-u64
+>     integers go to `on_float`. `JS_EV_COUNT` is 12, and a handler is **104 bytes** (96): one built
+>     by hand, not by `bayan_json_stream_handler_new`, needs the new slot.
+> - **A JSON string holding a raw byte below 0x20 or bytes that are not UTF-8 refuses the
+>   document**, "control character in string" / "invalid UTF-8 in string", in the tree and the
+>   stream; the flat parser stops before that member. Both parsed until now.
+> - **`bayan_json_v_obj_set` returns −1** when the pair cell is refused, and stores nothing (it
+>   stored a null pair and returned 0). **`bayan_json_v_build` and `_build_pretty` return 0** on any
+>   refused allocation; a refused builder faulted and a refused grow ended the process.
+>   `bayan_json_build` and the json, toml and cyml file readers return their failure value too.
+> - **A PDF whose content recorded an error is not written.** `bayan_pdf_to_bytes(_a)` returns the
+>   empty Str and `bayan_pdf_write_file` −1, with the error in `bayan_pdf_doc_error` and
+>   `bayan_pdf_last_error()`, when anything drawn or set was refused (a codepoint no font has, a
+>   newline in show-text, a bad `/ID`, an unknown font, compression with no hook). The file used to
+>   be written without the refused text, reporting success. `bayan_pdf_set_allow_errors(doc, 1)`
+>   writes it anyway.
+> - **bayan no longer needs the stdlib's `unicode` modules.** The full bundle's and
+>   `bayan-markdown`'s `# Requires` blocks and `.deps` no longer name them (14 → 13 and 6 → 5
+>   leaves). A hand-written include list that still names them keeps compiling and carries the
+>   tables again.
+> - **The pin is 6.7.18.** `lib/` is the 6.7.18 snapshot (37 files changed).
+
+### Changed — JSON reads numbers and strings as serde_json does (ADR 0015)
+
+- **Integers past i64** (issue 2026-11-09, from impetus; also ushma, bijli, soorat, pramana,
+  rasayan, bodh). One such number anywhere refused the whole document, so a u64 a Rust program
+  writes (a handle, a hash, an RNG state: pramana could not restore a third of its saved states)
+  could not be read back. 2^63 .. 2^64 − 1 is `JTAG_UINT`, exact
+  (`bayan_json_v_uint`, `_is_uint`, `_uint_new(_a)`; `bayan_json_v_build` writes it unsigned); any
+  other is the correctly rounded `JTAG_FLOAT`, as serde_json and JavaScript read it. A new tag, not a
+  flag on `JTAG_INT`, so an old caller that switches on the tag refuses a u64 rather than reading its
+  bits as a negative i64.
+- **`-0`** (issue 2026-11-11, from pravash; also ushma, bijli, pramana, bodh) read as the integer 0,
+  so an f64 field got +0.0 where serde_json gives −0.0. It is −0.0, serde_json's F64(−0.0).
+- **`1e400`** (issue 2026-11-12, from bijli) read as +∞ with no sign anything overflowed, and a
+  serialised tree wrote it back as `null`. It is refused, "number out of range", at its offset.
+- **Raw control bytes and invalid UTF-8 in strings** (issue 2026-11-11, from ushma; also bijli,
+  soorat, pramana, bodh). RFC 8259 forbids both and serde_json refuses both; bayan copied them. A raw
+  control byte could not be refused afterwards either: decoded, `"a\u0001b"` and a raw `a<0x01>b`
+  are the same bytes. Both are refused by name at the byte's offset (RFC 3629: no overlong form, no
+  surrogate, nothing past U+10FFFF), in every JSON parser; an escape still writes any code point.
+- **yaml keeps its 1.11.1 numbers**: it parses plain scalars with the same scanner, under a private
+  mode, so an integer outside i64 stays a string there, `-0` the integer 0 and `1e400` +∞.
+
+### Added — JSON
+
+- **A number keeps its source span** (issue 2026-11-12, from pravash; also bodh). A parsed number
+  cell holds its token's offset (low 32 bits) and length (high 32) in its reserved word:
+  `bayan_json_v_num_pos` / `_len`. A reader that rounds the decimal once to f32 (serde's
+  `float_roundtrip`), keeps a decimal type, or re-emits the author's digits reads the text there
+  instead of walking the tree and rescanning. A cell built by hand, or past 4 GiB, has none (−1 / 0).
+- **Parse options** (issues 2026-11-09 and 2026-11-15, from impetus, ushma, soorat, pramana):
+  `bayan_json_v_parse_opts(_a)(ps, buf, len, flags, max_depth)` and
+  `bayan_json_stream_parse_opts(buf, len, h, flags, max_depth)`.
+  - `JSON_OPT_KEEP_DUPLICATES` keeps a repeated key, every pair in document order; the lookups answer
+    the first, and `bayan_json_v_obj_count_by_cstr` / `_by_str` count a key's pairs, so a caller
+    refuses a duplicate of a field it reads ("duplicate field", as serde does) and ignores the
+    rest. The default still refuses every duplicate (1.11.1, the user's audit decision).
+  - `max_depth` raises (or lowers) the nesting cap of 128, clamped to `JSON_MAX_DEPTH_CEILING`
+    (4,096), whose note gives the stack a level takes (about 1 KiB for an object). A document nested
+    past 128 in a member a serde reader skips parses with a cap that covers it.
+  - The options pack into the parser state's depth word, so the state stays 48 bytes.
+
+### Fixed — JSON
+
+- **`bayan_json_v_obj_set` stored a null pair, and the builders faulted or exited on a refused
+  allocation** (issue 2026-11-07, garjan 2.6.3's audit, 9,238 fault-injected cases). The non-`_a`
+  `bayan_json_v_build` and `_build_pretty` are now their `_a` forms on the default allocator, and the
+  walker refuses a null pair left by an older `obj_set`. The filing's eight other unchecked
+  `str_builder_new()` results were fixed too: `bayan_json_build`, `_json_slurp`,
+  `bayan_json_parse_file_r`, toml's `_toml_slurp` and `bayan_toml_parse_file_r`, cyml's file reader
+  and `bayan_cyml_expand_value` (which answers its value unexpanded, as a refused result buffer
+  always has). Rows: `tests/json_serde.tcyr`, each allocation point of each refused alone.
+- **A string built one byte per builder call** (issue 2026-11-12, from agnosai). A run of bytes that
+  need no escape goes in one append, found a word at a time; punctuation and numbers go in by
+  length (no strlen); a string's room is taken once and the result copied a word at a time. A 4 KiB
+  string of letters: 10.7 µs, 331.8 µs before on the same host (best of 11): 31×. Every byte
+  0x00..0xFF mid-run comes out as the per-byte loop wrote it.
+- **The value parser spent 15–25 ns a byte** (issue 2026-11-14, from selah). A plain run of a string
+  is found eight bytes at a time (the word's last byte still read through the slice, cyrius 6.7.18
+  D1) and copied a word at a time. A 1 MiB base64 string: 3.8 ms, 33.6 ms before on the same host
+  (best of 15): 8.8×. A 191-byte, seven-member object moved less, 12.4 → 9.7 µs: what remains is a
+  slice-checked read per byte (D1) and five or six allocations a member, and neither was traded away.
+
+### Added — serde_json's and Rust's float text
+
+- **`bayan_f64_to_json_serde`, `bayan_f64_to_display`, `bayan_f32_to_json_serde`,
+  `bayan_f32_to_display`** (issue 2026-11-11, from ushma; also impetus, pramana, rasayan, and bodh's
+  f32 form). Grisu2 (`bayan_f64_to_json`) always round-trips but is not always the shortest text nor
+  the closest of the shortest, and lays numbers out by rapidjson's thresholds: it differed from
+  serde_json on 6,276 of ushma's 160,378 doubles. The new forms print the shortest digits that read
+  back, the closest of them, exact ties to the even digit (serde_json's zmij) or up (Rust's core),
+  in serde_json's layout (positional for a decimal exponent in −5..=15, −6..=12 for an f32, `.0` on an
+  integer, `d.ddde±x` otherwise, `null` for NaN and ±∞) or Display's (always positional, `NaN`,
+  `inf`). An f32 gets f32's own digits (`0.1f32` is `0.1`). Burger & Dybvig on a fixed 328-byte
+  bignum: exact, no table, no allocation, no floating point; seeded from impetus's `fmtf.cyr` and
+  bodh's `fmtf32.cyr` under private `_dsf_` names, since consumers vendor those files and a duplicate
+  fn is last-definition-wins. Buffers: 32 bytes for the serde forms, 330 and 48 for Display.
+  `bayan_f64_to_json` and `bayan_json_v_build` are unchanged.
+- Evidence: 25,837 vectors from a real serde_json 1.0.154 and Rust 1.100 oracle
+  (`scripts/fmtf-oracle`, Cargo.lock pinned; a CI step regenerates them): every power of two, the
+  powers of ten and their neighbours, the layout thresholds, the subnormal and normal seams, every
+  pattern where the two tie rules disagree, seeded random values. A scratch differential agreed on
+  about 37 million more (2,000,000 random f64 and f32, every f32 in [1, 2) and every f32 subnormal,
+  1,000,000-value bands at 1.0, 2^53, the normal seam): 0 differences. Cost: 0.08× Grisu2 for an
+  integer below 2^53, 0.5–1.8× near 1, 4× at 1e−300 and 21× at the largest double
+  (`docs/benchmarks.md`).
+
+### Added — `bayan_tz_*`, time zones (from darshini 1.8.3)
+
+- **`src/tz.cyr`, sublib `bayan-tz`** (issue 2026-11-06, from commandress). Reading a zone is parsing
+  a data format (TZif, RFC 9636, and POSIX `TZ` strings); darshini wrote it for `--local-time`, and
+  commandress pinned that one file of a file lister to get it. A pure parser and a loader, split:
+  `bayan_tz_parse_tzif(_a)` and `bayan_tz_parse_posix(_a)` read bytes into a zone, with no file and
+  no environment; `bayan_tz_zone_offset` / `_isdst` answer for any UTC instant;
+  `bayan_tz_zone_free_a` gives a zone back. `bayan_tz_load(_a)(spec)` chooses the zone for a TZ value
+  as glibc does, and `bayan_tz_init` / `bayan_tz_offset` / `_isdst` / `_zone` keep darshini's
+  `tz_init` / `tz_offset` contract on module state; `tz_init` and `tz_offset` are aliases in the full
+  bundle. Private helpers are `_btz_*`, so a program holding darshini's copy during the move rebinds
+  nothing.
+- **Untrusted input**: every TZif count is checked against the file's length before anything is
+  read or allocated, a zone file is read only when it is a regular file of 1..65,536 bytes, opened
+  non-blocking, and a refused allocation gives back what the parse took. One departure from
+  darshini: a POSIX date out of POSIX's range refuses the string, where darshini's digits wrapped
+  (`J18446744073709551676` read as J60).
+- Evidence: `scripts/tz-parity.sh` (a CI step): 598 host zones, 655,984 instants against GNU `date`
+  to the second and 233,508 transitions against `zdump`, 20 TZ forms, a FIFO and devices as TZ:
+  0 mismatches. `tests/tz.tcyr` 147 rows; `tests/tz.fcyr` 120,000 hostile files and strings at a
+  PROT_NONE page: 0 faults (x86_64 and aarch64).
+
+### Added — base64 forms that do not keep their bytes
+
+- **`_a` and `_into` forms of every encoder and decoder** (issue 2026-11-14, from selah): a decode
+  per request stayed on the global bump heap for the life of the process, several MB a screenshot.
+  `bayan_base64_decode_a` / `_encode_a` and `bayan_base64url_decode_a` / `_encode_a` allocate through
+  an Allocator (a decode that refuses gives its buffer back); `bayan_base64_decode_into` /
+  `_encode_into` and the base64url pair write into the caller's buffer and allocate nothing, sized by
+  the new `bayan_base64_encode_len` / `bayan_base64url_encode_len`. Same answers and refusals as the
+  originals, which now forward to them (`tests/base64_alloc.tcyr`, 51 rows).
+
+### Added — the PDF writer can carry a QA report (issue 2026-11-05, from agnostic; ADR 0017)
+
+- **Refused text no longer vanishes** (gap 1): the write refuses a document whose content recorded
+  an error (above). Rows: `tests/pdf_writer.tcyr` "gap 1".
+- **TrueType fonts the caller supplies, embedded as a subset** (gap 3). `bayan_pdf_ttf_load(_a)(bytes)`
+  reads a TrueType (glyf) font; the handle goes wherever a face id does. The writer embeds the glyphs
+  a document showed, renumbered in order of first use with composite components, as a CIDFontType2
+  behind an Identity-H Type0 font with `/W` widths and a `/ToUnicode` CMap, so the text extracts; a
+  glyph shown for two codepoints gets a number for each. glyf / loca / hmtx / head / hhea / maxp are
+  rewritten, cvt / fpgm / prep copied, every checksum recomputed. Refused by name: CFF (`OTTO`),
+  collections (`ttcf`), a missing or out-of-range table, a cmap with no Unicode subtable, an OS/2
+  fsType that forbids embedding. The font is untrusted input: every offset and count is checked,
+  composite walks are capped. Right-to-left text and shaping are not handled.
+- **Font sets** (gap 3): `bayan_pdf_fontset_new(_a)` / `_add` (up to 16 faces); each codepoint is
+  shown in the first face that has it. `bayan_pdf_font_has` and `bayan_pdf_measure` answer for any
+  handle, and `bayan_pdf_text_width`, `_wrap` and `_char_width` accept TrueType fonts and sets (a face
+  id's answers are unchanged). A measured width is the `/W` integer, so what is measured is drawn.
+- **A caller-chosen substitute** (gap 4): `bayan_pdf_set_substitute(doc, cp)` shows `cp` for a
+  codepoint no face in the run has, and `bayan_pdf_substitute_count(doc)` counts it;
+  `bayan_pdf_winansi_sub(_a)(src, byte, stats)` is the transcoder with the caller's byte.
+  `PDF_WINANSI_SUBSTITUTE` still writes `?`.
+- **`bayan_pdf_wrap_fit(_a)`: every line fits** (gap 2). It breaks a word wider than the column at the
+  measured width on a codepoint boundary (the issue's 157-byte URL measured 821 pt in a 451 pt
+  column through `bayan_pdf_wrap`, whose answers are unchanged) and ends a line at LF, CR LF and CR.
+- **A flow layer and tables** (gap 5): new module `src/pdf_flow.cyr`, in the full bundle and
+  `bayan-pdf`. `bayan_pdf_flow_*` lays out paragraphs, headings kept with the next line, rules, space
+  and page breaks, with a `{page} of {pages}` footer; `bayan_pdf_table_*` adds column widths, cells
+  wrapped by measure, rows that move or split across pages and a header repeated on each page.
+  `docs/examples/pdf_report.cyr` is rewritten on it.
+- Evidence: every codepoint the twelve Liberation fonts map (about 24,500) written by bayan and read
+  back exactly by MuPDF 1.29, each subset passing an independent TrueType structure check and loading
+  in FreeType, every glyph advance equal to the font's (scratch oracle; a `/W` off by 5 is caught on
+  2,005 of 2,005 glyphs). `tests/pdf_font.fcyr`: 6,000 mutated fonts in CI, 300,000 in a scratch
+  campaign (118,643 loaded and embedded), each flush against a PROT_NONE page: 0 faults. The test
+  fonts are bayan's own, written by `scripts/gen-test-fonts.py` (a CI step regenerates them).
+
+### Fixed — scripts/pdfcheck.py
+
+- **`--text` decoded show-text as Latin-1** (issue 2026-11-12, from mneme), so WinAnsi's 0x80..0x9F
+  (`€ ‚ ƒ „ … † ‡ ˆ ‰ Š ‹ Œ Ž ‘ ’ “ ” • – — ˜ ™ š › œ ž Ÿ`, the dashes, curly quotes and euro) printed
+  as invisible C1 controls, and a consumer checking an encoding fix was told it failed. Each string
+  is decoded through the font current at its `Tf`: its `/ToUnicode`, else CP1252 for
+  `/WinAnsiEncoding` (`errors="replace"`, as `bayan_pdf_from_winansi`), else Latin-1, an
+  approximation the docstring states. `--text-only` prints the text alone, and a CI step diffs it
+  against `bayan_pdf_extract_text` of the fixture, which writes every 0x80..0x9F character (the
+  1.11.1 checker fails the diff).
+
+### Changed — markdown carries its own Unicode tables (ADR 0016)
+
+- **Every program that included `lib/bayan.cyr` carried ~300 KB of Unicode tables, whatever it
+  called** (issue 2026-10-31, from abaco; also bodh). From 1.9.0 markdown called the stdlib's
+  `unicode_category` and `unicode_fold`, so the bundle's `# Requires` block named all seven
+  `lib/unicode` files, and cyrius's DCE keeps every string literal: abaco's smoke binary grew from
+  82,952 to 424,088 bytes. markdown now reads `src/markdown_unicode.cyr`, generated by
+  `scripts/gen-md-unicode.py` from those same stdlib files (Unicode 17.0.0): 805 class runs, 199 fold
+  runs and 104 multi-code-point folds, 11,220 bytes of literal. A program that calls only
+  `bayan_json_parse`, built with DCE against the full bundle: 411,072 → 118,432 bytes, its writable
+  segment 373,856 → 77,120. markdown's answers are unchanged (the 665 spec vectors, the fuzz harness
+  and the scaling checks, byte for byte, x86_64 and aarch64), and its lookups got cheaper: a class
+  in 0.20× `unicode_category`'s time, a fold in 0.67× `unicode_fold`'s.
+
+### Fixed — u64 arithmetic
+
+- **`bayan_u64_mulmod` divided twice to reduce operands already reduced** (issue 2026-10-31, from
+  abaco), the price of 1.5.2's SIGFPE fix, on every step of powmod's loop. On x86 one asm block now
+  tests a < m and b < m unsigned and divides at once (the filing's fix A); on aarch64 each udiv/msub
+  reduction is skipped for an operand already below m. Called directly it times as fix A: 6.6 ns,
+  0.79× the unguarded block. Either test alone keeps `div` safe (a mutation pass sees each survive);
+  removing both is SIGFPE.
+- **`bayan_u64_powmod` shifted its exponent with a call per bit** (issue 2026-10-31, from abaco),
+  1.27× an inline shift since 1.5.10. It is `(exp >> 1) & 0x7FFFFFFFFFFFFFFF`. The repro reads
+  1.01× fix A (1.27× before). abaco measured the two together at 1.76–1.93× on its `is_prime`,
+  `next_prime` and `mod_pow`.
+
+### Toolchain
+
+- **Pin 6.7.16 → 6.7.18**: `cyrius lib sync --full --relock`, `cyrius deps`, `cyrius deps --verify`
+  (113 verified); `lib/` is byte-identical to the 6.7.18 snapshot (37 files changed, among them
+  6.7.18's fold of bayan 1.11.1 into `lib/bayan.cyr`, which nothing reaches). The 1.11.1 sources
+  built warning-free on 6.7.18 and passed all 6 test files unchanged before any fix went in.
+
+### CI
+
+- `static`: the PDF naming-hazard greps cover every `src/pdf*.cyr`.
+- `x86_64` and `aarch64`: markdown's Unicode tables against `lib/unicode` for every code point.
+- `oracles`: the Unicode tables, the fmtf vectors (cargo, serde_json 1.0.154) and the test fonts
+  regenerate identically; tz against GNU date and zdump on every host zone; pdfcheck's text against
+  bayan's reader's.
+- `dist`: no bundle includes `lib/unicode`, and a JSON-only program on the full bundle keeps its
+  writable segment under 128 KiB (`tests/bundle_footprint.cyr`).
+
+### Tests
+
+- New files: `tests/json_serde.tcyr` (175), `tests/base64_alloc.tcyr` (51), `tests/u128_fastpath.tcyr`
+  (7, holding both mulmod arms and powmod to a 128-bit reference, under qemu too),
+  `tests/fmtf.tcyr` (40), `tests/tz.tcyr` (147), `tests/pdf_writer.tcyr` (228), `tests/pdf_flow.tcyr`
+  (99); fuzz harnesses `tests/fmtf.fcyr`, `tests/tz.fcyr`, `tests/pdf_font.fcyr`; programs
+  `tests/md_unicode_parity.cyr` and `tests/bundle_footprint.cyr`; bench `tests/fmtf.bcyr`. 13 test
+  files, 9 fuzz harnesses.
+- `tests/bayan.tcyr` 2,134 → 2,137 and 99 → 103 `#assert`s: the 1.11.1 rows that pinned an integer
+  past i64 as refused now pin it read; a PDF row's document allows errors.
+- `tests/json.fcyr`'s reference reader and `tests/json_parsers.fcyr`'s event model learned the new
+  string rules and `on_uint`.
+- Each track's guards were mutation-tested, each reverted alone turning a row red: 24 json mutants
+  (two found test gaps, closed), the u128 arms, 11 fmtf mutants, 29 tz, 25 PDF, 4 Unicode-table ones.
+  Equivalent mutants are named where they live.
+- Coverage: 638 / 638 functions referenced.
+
+Public API: 75 functions added (json 11, base64 10, dtoa 4, tz 13, pdf 16, pdf_flow 21), 4 constants
+(`JTAG_UINT`, `JS_EV_UINT`, `JSON_OPT_KEEP_DUPLICATES`, `JSON_MAX_DEPTH_CEILING`) and 2 aliases
+(`tz_init`, `tz_offset`). `JS_EV_COUNT` is 12. None removed or deprecated.
+
 ## [1.11.1] — 2026-10-23
 
 Patch release: the bayan findings of cyrius 6.7.18's security audit

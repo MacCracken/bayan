@@ -2,11 +2,27 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-10-23.
+> Last refreshed: 2026-12-07.
 
 ## Version
 
-**1.11.1** — a patch, the bayan findings of cyrius 6.7.18's security audit; pin unchanged at
+**1.11.2** — a patch, every open issue repaired (eighteen filings from twelve consumers) and the pin
+moved **6.7.16 → 6.7.18**. ⚠ **JSON reads numbers and strings as serde_json does** (the user's
+decision, ADR 0015): 2^63 .. 2^64 − 1 is a new `JTAG_UINT` node (`JS_EV_UINT` in the stream), other
+integers past i64 the nearest double, `-0` the float −0.0, `1e400` refused, and a raw control byte or
+invalid UTF-8 in a string refused; a parsed number keeps its source span. Parse options keep duplicate
+keys (`JSON_OPT_KEEP_DUPLICATES`, with count lookups) and raise the nesting cap (to 4,096); yaml keeps
+its numbers. ⚠ `bayan_json_v_obj_set` returns −1 on a refused pair cell, the builders 0 on any
+refusal, and ⚠ a PDF whose content recorded an error is not written (`bayan_pdf_set_allow_errors`).
+**markdown carries its own Unicode tables** (ADR 0016), so bayan needs no stdlib `unicode` module: a
+JSON-only program's writable segment 373,856 → 77,120 bytes. New: `bayan_tz_*` (sublib `bayan-tz`,
+from darshini), embedded TrueType fonts, font sets, `bayan_pdf_wrap_fit` and a flow and table layer
+(`src/pdf_flow.cyr`, ADR 0017), serde_json's and Rust's float text (`bayan_f64_to_json_serde` and
+three more), and `_a` / `_into` forms of base64. Faster: JSON string parse 8.8×, string build 31×,
+mulmod's reduced path and powmod's shift (abaco: 1.76–1.93×). 75 functions, 4 constants and 2 aliases
+added. Floor 6.7.9, checked there.
+
+Before it, **1.11.1** — a patch, the bayan findings of cyrius 6.7.18's security audit; pin unchanged at
 **6.7.16**. CYRIUS-2026-0045: a failed PDF stream decode is memoised and every inflate attempt is
 charged, so pages sharing a failing Flate stream no longer re-inflate it (1.9 GB from 25 KB); page
 content handed out is charged to a 512 MiB per-document budget (`_PDF_MAX_CONTENT`). yaml mappings
@@ -294,7 +310,19 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.16`, bumped at 1.10.0 from `6.7.12` (`cyrius.cyml [package].cyrius`):
+- **Cyrius pin**: `6.7.18`, bumped at 1.11.2 from `6.7.16` (`cyrius.cyml [package].cyrius`):
+  `cyrius lib sync --full --relock`, then `deps` and `deps --verify` (113 verified); 37 files changed,
+  among them 6.7.18's fold of bayan 1.11.1 into `lib/bayan.cyr`, which nothing reaches. `lib/` is
+  byte-identical to the 6.7.18 **release** (installed through `install.sh` into an isolated home,
+  SHA-256 and Ed25519 signature verified; its `cycc`, `cycc_aarch64`, CLI, `cyrfmt` and `cyrlint` are
+  identical to the local install, whose `SOURCE_COMMIT` says the tree matches the tag). The 1.11.1
+  sources built warning-free and passed all 6 test files on 6.7.18 before any fix went in. Every
+  `ci.yml` job ran in its own fresh tree on that release at 1.11.2 (the fmtf regeneration step, which
+  needs cargo and the crates, ran on its own with the local cargo, offline). **Floor 6.7.9**
+  re-checked at 1.11.2 on the 6.7.9 release in an isolated home: build warning-free, smoke 42, all 13
+  test files, the u128 vectors and `tests/u128_fastpath.tcyr` built by 6.7.9's aarch64 compiler and
+  run under qemu (0 wrong), and 6.7.9's `distlib --all --check` accepts the 6.7.18-generated bundles.
+  Before it: `6.7.16`, bumped at 1.10.0 from `6.7.12`:
   `cyrius lib sync --full --relock`, then `deps` and `deps --verify` (113 verified); 34 files changed,
   and `lib/` is byte-identical to the 6.7.16 **release** (installed through `install.sh` into an
   isolated home, SHA-256 and Ed25519 signature verified; its compilers, CLI, `cyrfmt`, `cyrlint` and
@@ -344,7 +372,7 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
   2026-08-10, **undocumented**) → 6.5.28 (1.4.2) → 6.5.33 (1.5.0) → 6.5.36
   (1.5.3) → 6.6.0 (1.5.5) → 6.6.2 (1.5.6) → 6.6.6 (1.5.7) → 6.6.9 (1.5.8) → 6.6.11 (1.5.9)
   → 6.6.12 (1.5.10) → 6.6.18 (1.5.12) → 6.7.5 (1.5.13) → 6.7.9 (1.5.14) → 6.7.11 (1.6.0)
-  → 6.7.12 (1.6.1) → 6.7.16 (1.10.0).
+  → 6.7.12 (1.6.1) → 6.7.16 (1.10.0) → 6.7.18 (1.11.2).
 - **Caveat on the local snapshot — still live.** `~/.cyrius/versions/<pin>/lib`
   on a machine that also develops cyrius can carry unreleased in-flight edits at
   the same version number: at 6.5.28 its `freelist.cyr` had been edited in place
@@ -353,29 +381,39 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
 ## Source
 
 Eight data/big-integer modules carved byte-identical from cyrius stdlib
-(public functions prefixed `bayan_`), plus three greenfield modules written
+(public functions prefixed `bayan_`), plus greenfield modules written
 in-repo: `yaml` (1.2.0 — parses into json's value tree, so it must sit after
 `json.cyr` in bundle order), `pdf` (1.5.0 — cross-dep-free, so its position
-is convention rather than necessity) and `markdown` (1.9.0 — its own tree; it
-needs only its generated entity table, `markdown_entities.cyr`, before it, and
-the stdlib's `unicode` modules), and `toml_tree` (1.11.0 — strict TOML into json's value tree; after
-`json.cyr`, sharing nothing with `toml.cyr`). Re-measured from the tree 2026-10-22 (1.11.0):
+is convention rather than necessity), `pdf_flow` (1.11.2 — the flow and table layer, after
+`pdf.cyr`), `markdown` (1.9.0 — its own tree; it needs only its generated entity table,
+`markdown_entities.cyr`, and from 1.11.2 its generated Unicode tables, `markdown_unicode.cyr`,
+before it), `toml_tree` (1.11.0 — strict TOML into json's value tree; after `json.cyr`, sharing
+nothing with `toml.cyr`) and `tz` (1.11.2 — from darshini 1.8.3; references no other module).
+Re-measured from the tree 2026-12-07 (1.11.2):
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
-| `src/pdf.cyr`    | 9539 | 152 | `bayan_pdf_*` |
+| `src/pdf.cyr`    | 11553 | 168 | `bayan_pdf_*` |
 | `src/markdown.cyr` | 3347 | 27 | `bayan_markdown_*` |
-| `src/json.cyr`   | 2332 | 78 | `bayan_json_*` |
-| `src/toml.cyr`   | 1797 | 45 | `bayan_toml_*` |
-| `src/toml_tree.cyr` | 1242 | 11 | `bayan_toml_v_*` |
-| `src/yaml.cyr`   | 1073 | 12 | `bayan_yaml_*` |
-| `src/u128.cyr`   | 818  | 35 | `bayan_u128_*` / `bayan_u64_*` |
-| `src/cyml.cyr`   | 698  | 17 | `bayan_cyml_*` |
-| `src/dtoa.cyr`   | 463  | 3  | `bayan_f64_*` |
+| `src/json.cyr`   | 3059 | 89 | `bayan_json_*` |
+| `src/toml.cyr`   | 1923 | 45 | `bayan_toml_*` |
+| `src/toml_tree.cyr` | 1247 | 11 | `bayan_toml_v_*` |
+| `src/dtoa.cyr`   | 1142 | 7  | `bayan_f64_*` / `bayan_f32_*` |
+| `src/yaml.cyr`   | 1089 | 12 | `bayan_yaml_*` |
+| `src/u128.cyr`   | 855  | 35 | `bayan_u128_*` / `bayan_u64_*` |
+| `src/tz.cyr`     | 850  | 13 | `bayan_tz_*` |
+| `src/cyml.cyr`   | 716  | 17 | `bayan_cyml_*` |
+| `src/pdf_flow.cyr` | 586 | 21 | `bayan_pdf_flow_*` / `bayan_pdf_table_*` |
 | `src/bigint.cyr` | 450  | 20 | `bayan_u256_*` |
-| `src/base64.cyr` | 217  | 4  | `bayan_base64_*` |
+| `src/base64.cyr` | 358  | 15 | `bayan_base64_*` / `bayan_base64url_*` |
 | `src/csv.cyr`    | 199  | 3  | `bayan_csv_*` |
+| `src/markdown_unicode.cyr` | 130 | 0 | generated (`scripts/gen-md-unicode.py`): markdown's class and fold tables |
 | `src/markdown_entities.cyr` | 51 | 0 | generated (`scripts/gen-md-entities.py`): the 2,125 HTML5 entities |
+
+1.11.2 grew `pdf` 9,668 → 11,553 lines (the `_pdft_` TrueType reader and subsetter, the `_pdfr_`
+font handles, the write gate), `json` 2,594 → 3,059 (the string scan, serde's numbers, the options,
+the serializer's runs), `dtoa` 463 → 1,142 (the four serde / Display printers on their bignum) and
+`base64` 236 → 358 (the `_a` and `_into` forms); `tz`, `pdf_flow` and `markdown_unicode` are new.
 
 `toml` has gone 17 -> 21 -> **33** public functions across 1.5.3 and 1.5.4,
 and roughly tripled in size. 1.5.3 added the escape decoder, the literal-string
@@ -400,8 +438,8 @@ and `bayan_json_v_obj_get_by_cstr` (the bare `bayan_json_v_obj_get` is now a
 deprecated forwarder). `u128` grew 567 -> **688**: the aarch64 asm block and the
 proof in its comment.
 
-**Allocator-threaded surface: 56 public `_a` functions** across the bundle —
-pdf 26, json 17, toml 7, markdown 3, cyml 2, yaml 1 (measured at 1.9.0; the 52
+**Allocator-threaded surface: 73 public `_a` functions** across the bundle at 1.11.2 (base64 4, tz 4,
+pdf 6 and json 3 more), and 56 at 1.9.0 — pdf 26, json 17, toml 7, markdown 3, cyml 2, yaml 1 (the 52
 this file gave at 1.8.0 missed 1.7.0's `bayan_json_pair_new_kind_a`). (Measured. The "21" this file carried
 from 1.4.0 predated pdf's entire `_a` surface and was stale for three releases;
 that is the hazard of writing a count into a file nobody re-measures.) The JSON
@@ -409,9 +447,10 @@ value API is complete end to end — construct, mutate, parse and serialize. A c
 arena and measure **0 bytes** of global-bump growth; the assertion that pins
 this is mutation-verified.
 
-- `src/_compat.cyr` — 153 back-compat aliases (legacy names → `bayan_*`;
-  yaml and the 1.5.3 toml escape helpers are new API, no aliases).
-- `dist/bayan.cyr` — **22,475**-line bundle (21,104 at 1.10.0, 21,076 at 1.9.0, 17,664 at 1.8.0, 17,459 at 1.7.1, 17,446 at 1.7.0, 17,272 at 1.6.2, 17,146 at 1.6.1, 17,117 at 1.6.0, 17,098 at 1.5.14, 17,567 at 1.5.13),
+- `src/_compat.cyr` — 155 back-compat aliases (legacy names → `bayan_*`; 1.11.2 added darshini's
+  `tz_init` and `tz_offset`; yaml and the 1.5.3 toml escape helpers are new API, no aliases).
+- `dist/bayan.cyr` — **27,814**-line bundle at 1.11.2, regenerated by 6.7.18's distlib (23,019 at
+  1.11.1, 22,475 at 1.11.0, 21,104 at 1.10.0, 21,076 at 1.9.0, 17,664 at 1.8.0, 17,459 at 1.7.1, 17,446 at 1.7.0, 17,272 at 1.6.2, 17,146 at 1.6.1, 17,117 at 1.6.0, 17,098 at 1.5.14, 17,567 at 1.5.13),
   regenerated via `cyrius distlib --all` at 1.11.0 on the 6.7.16 pin (a second run is byte-identical). This is the artifact folded into
   `cyrius/lib/bayan.cyr`. `src/pdf.cyr` is 9,530 of those lines, so the fold's cost to
   cyrius is dominated by one module; `[lib.pdf]` is a self-contained
@@ -419,25 +458,25 @@ this is mutation-verified.
 - `dist/bayan-<format>.cyr` — per-format sublibs, each `cyrius distlib <name>`-
   generated and compile-verified self-contained, with a `.deps` stdlib-leaf
   sidecar. Canonical `bayan_*` names only. Every sidecar is complete:
-  `scripts/consumer-check.sh` builds all 11 bundles from their declared leaves
+  `scripts/consumer-check.sh` builds all 12 bundles from their declared leaves
   alone, and goes red when a needed one is deleted (checked at 1.5.7). Lines and
-  leaf counts below are measured at 1.11.0 (6.7.16's distlib); the base bundle
-  declares 12 (1.5.14 added `math` to it and to json / yaml, 1.9.0 `unicode` to it
-  and to markdown). `unicode` is a family leaf, a directory: distlib's `# Requires`
-  block includes all seven of its files, and consumer-check does the same (1.9.0).
+  leaf counts below are measured at 1.11.2 (6.7.18's distlib); the base bundle
+  declares 13 (1.5.14 added `math`, 1.11.1 `slice` and `hashseed`; 1.11.2 dropped the `unicode`
+  family 1.9.0 had added, so no bundle includes a `lib/unicode` file, and CI refuses one that does).
 
   | Sublib | Lines | Stdlib leaves |
   |---|---|---|
-  | `bayan-pdf`    | 9556 | 7 (single-module closure — no `json.cyr`, no `dtoa.cyr`) |
-  | `bayan-toml-tree` | 4064 | 11 (1.11.0; carries `dtoa.cyr` and `json.cyr`, not `toml.cyr`) |
-  | `bayan-yaml`   | 3895 | 11 (carries `json.cyr` — shared value tree / parser state) |
-  | `bayan-markdown` | 3423 | 6 (carries `markdown_entities.cyr`; `unicode` among the six) |
-  | `bayan-json`   | 2819 | 11 |
-  | `bayan-toml`   | 1813 | 6 |
-  | `bayan-cyml`   | 714  | 6 |
-  | `bayan-u128`   | 829  | 1 |
+  | `bayan-pdf`    | 12159 | 7 (`pdf.cyr` and, from 1.11.2, `pdf_flow.cyr` — no `json.cyr`, no `dtoa.cyr`) |
+  | `bayan-toml-tree` | 5477 | 13 (1.11.0; carries `dtoa.cyr` and `json.cyr`, not `toml.cyr`) |
+  | `bayan-yaml`   | 5319 | 13 (carries `json.cyr` — shared value tree / parser state) |
+  | `bayan-json`   | 4227 | 13 |
+  | `bayan-markdown` | 3549 | 5 (carries `markdown_entities.cyr` and `markdown_unicode.cyr`; no `unicode` from 1.11.2) |
+  | `bayan-toml`   | 1941 | 8 |
+  | `bayan-u128`   | 866  | 1 |
+  | `bayan-tz`     | 864  | 4 (1.11.2; syscalls, alloc, string, io) |
+  | `bayan-cyml`   | 732  | 6 |
   | `bayan-bigint` | 462  | 2 |
-  | `bayan-base64` | 229  | 2 |
+  | `bayan-base64` | 369  | 1 |
   | `bayan-csv`    | 212  | 3 |
 
   `bayan-toml` and `bayan-cyml` stopped listing `fmt` at 1.5.7, and that is
@@ -447,7 +486,32 @@ this is mutation-verified.
 
 ## Tests
 
-- `tests/bayan.tcyr` — **2,134 asserts and 99 `#assert`s, green** @1.11.1 on x86_64 (1,987 @1.11.0, 1,889 @1.10.0, 1,781 @1.9.0, 1,656 @1.8.0, 1,611 @1.7.1, 1,601 @1.7.0, 1,553 @1.6.1 and 1.6.2, 1,514 @1.6.0, 1,489 @1.5.14, 1,476 @1.5.13, 1,460 @1.5.12, 1,472 @1.5.11 — 12 deprecated-lookup
+**1.11.2: 13 test files** (6 before) and **9 fuzz harnesses** (6), all green on 6.7.18 on x86_64 and
+on aarch64 under qemu; the test files are green on x86_64 on the 6.7.9 floor too. New, each with its track's guards mutation-tested:
+
+- `tests/json_serde.tcyr` — **175 asserts**: strings (all 32 control bytes and every malformed UTF-8
+  shape, at every offset of a word-scanned run, tree / stream / flat), serde_json's numbers (u64,
+  past-u64, −0, overflow, underflow, u64-to-double ties), the stream's events, source spans, yaml's
+  unchanged numbers, `JSON_OPT_KEEP_DUPLICATES` and the counts, the caller's nesting cap and its
+  ceiling, the builders and file readers under each refused allocation point (the default
+  allocator swapped for a refusing one), and the serializer's runs against the per-byte loop.
+- `tests/base64_alloc.tcyr` — **51**: the `_a` and `_into` forms against the originals, refusals
+  alike, small buffers, nothing from the global heap, and a refused `_a` decode giving back.
+- `tests/u128_fastpath.tcyr` — **7**: mulmod's fast path and guarded path (21,573 triples) and
+  powmod (4,573) against a 128-bit reference; under qemu it holds the aarch64 arm.
+- `tests/fmtf.tcyr` — **40**, over 25,837 vectors from serde_json 1.0.154 and Rust 1.100
+  (`tests/fixtures/numeric/fmtf64.vec`, `fmtf32.vec`); `tests/fmtf.fcyr` (440,000 values, no
+  oracle: read back, shortest, the tie rules); `tests/fmtf.bcyr`.
+- `tests/tz.tcyr` — **147**; `tests/tz.fcyr` (120,000 hostile TZif files and TZ strings at a
+  PROT_NONE page).
+- `tests/pdf_writer.tcyr` — **228** (gaps 1–4: the write gate, wrap_fit, TrueType load and subset,
+  font sets, the substitute); `tests/pdf_flow.tcyr` — **99** (every page read back, each line
+  inside the margins); `tests/pdf_font.fcyr` (6,000 mutated fonts in CI).
+- `tests/md_unicode_parity.cyr` — a CI program: markdown's tables against `lib/unicode` for every
+  code point and 41,348,160 decoder inputs. `tests/bundle_footprint.cyr` — a CI program: a JSON-only
+  program on the full bundle keeps its writable segment under 128 KiB.
+
+- `tests/bayan.tcyr` — **2,137 asserts and 103 `#assert`s, green** @1.11.2 on x86_64 (2,134 and 99 @1.11.1, 1,987 @1.11.0, 1,889 @1.10.0, 1,781 @1.9.0, 1,656 @1.8.0, 1,611 @1.7.1, 1,601 @1.7.0, 1,553 @1.6.1 and 1.6.2, 1,514 @1.6.0, 1,489 @1.5.14, 1,476 @1.5.13, 1,460 @1.5.12, 1,472 @1.5.11 — 12 deprecated-lookup
   rows moved to `tests/deprecated_lookup.cyr` at 1.5.12 — 1,437 @1.5.10, 1,281 @1.5.9, 1,271 @1.5.8, 962 before the 1.5.8 alias rows). base64, u128, alias parity, the
   json value/streaming parsers and their depth caps, toml, yaml, the 1.3.0
   Str-entry dispatch regression, the 1.4.0 `_a` block, the 1.5.0 pdf block, the
@@ -693,10 +757,10 @@ parallel jobs** (it was one 32-step job), each installing the pin through
 |---|---|
 | `toolchain` | version consistency · `cyrius.lock` verifies · `cyrius deps` changes nothing · `lib/` == the pinned snapshot |
 | `static` | format · lint · include audit · nothing reaches the vendored fold (1.6.1) · pdf naming hazards · no `*_by` base beside a typed lookup (every one from 1.11.0) · typed public names: constants `const`, predicates `: bool` (1.10.0) · mulmod and divmod arch arms (divmod 1.6.2) |
-| `x86_64` | build · smoke 42 · suite · fuzz · bench · `coverage --min 100` · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) |
-| `aarch64` | cross-built, run under qemu: build + smoke · suite · all fuzz harnesses · bench · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · pdf output byte-identical to x86_64's |
-| `oracles` | pdf writer through `pdfcheck.py` · fixture polarity · font metrics (+ regeneration where groff exists) · numeric, TOML, CSV (1.7.0), YAML (1.8.0), markdown (1.9.0) and TOML tree (1.11.0) vectors regenerate · the markdown entity table regenerates (1.9.0) |
-| `dist` | `distlib --check` · regeneration changes nothing · consumer-check (incl. the deprecation gate) |
+| `x86_64` | build · smoke 42 · suite · fuzz · bench · `coverage --min 100` · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · markdown's Unicode tables against `lib/unicode` (1.11.2) |
+| `aarch64` | cross-built, run under qemu: build + smoke · suite · all fuzz harnesses · bench · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · the Unicode tables (1.11.2) · pdf output byte-identical to x86_64's |
+| `oracles` | pdf writer through `pdfcheck.py` · pdfcheck's text against bayan's reader's (1.11.2) · the test fonts regenerate (1.11.2) · fixture polarity · font metrics (+ regeneration where groff exists) · numeric, TOML, CSV (1.7.0), YAML (1.8.0), markdown (1.9.0), TOML tree (1.11.0) and fmtf (1.11.2, cargo) vectors regenerate · the markdown entity (1.9.0) and Unicode (1.11.2) tables regenerate · tz against GNU date and zdump (1.11.2) |
+| `dist` | `distlib --check` · regeneration changes nothing · consumer-check (incl. the deprecation gate) · the raw include · no bundle includes `lib/unicode`, and a JSON-only program's writable segment stays under 128 KiB (1.11.2) |
 
 Only `toolchain` runs `cyrius deps`; the other jobs build the committed `lib/`,
 which `toolchain` proves resolving would not change. Every build/test/fuzz/bench
@@ -957,8 +1021,19 @@ by number. Gap 12 is not: the fix is a `cycc_cx` in cyrius's release tarball.
 - `scripts/consumer-check.sh` — compiles a throwaway consumer against every
   `dist/` bundle from exactly the leaves its `.deps` sidecar declares. Since
   1.5.10 it is also the deprecation gate (the DEPRECATED and TYPED_CSTR blocks).
-  From 1.9.0 a family leaf (`unicode`, a directory) brings its files, in the order
-  distlib's `# Requires` block lists them.
+  From 1.9.0 a family leaf (a directory, `unicode` until 1.11.2) brings its files, in the order
+  distlib's `# Requires` block lists them; no sidecar names one from 1.11.2.
+- `scripts/gen-md-unicode.py` — **new at 1.11.2.** `src/markdown_unicode.cyr` from the stdlib's own
+  `lib/unicode/_categories_data.cyr` and `_casefold_data.cyr` as vendored at the pin (Unicode
+  17.0.0): the class runs, the fold runs and the multi-code-point folds markdown reads. Deterministic;
+  CI regenerates it and requires no change.
+- `scripts/fmtf-oracle/` — **new at 1.11.2.** A Rust program (Cargo.lock pins serde_json 1.0.154
+  and zmij 1.0.23) that writes `tests/fixtures/numeric/fmtf64.vec` and `fmtf32.vec`: serde_json's
+  and Rust's `{}` text for every curated f64 and f32. CI rebuilds it and requires the files unchanged.
+- `scripts/tz-parity.sh` — **new at 1.11.2.** `bayan_tz_offset` / `_isdst` against GNU `date` and
+  `zdump` for every zone the host has, across centuries and at every transition, and every TZ form.
+- `scripts/gen-test-fonts.py` — **new at 1.11.2.** The PDF writer's two TrueType test fonts
+  (`tests/fixtures/fonts/`), bayan's own, stdlib only; CI regenerates them identically.
 - `scripts/gen-toml-tree-vectors.py` — **new at 1.11.0.** `tests/fixtures/toml/tree.vec` from
   `tomllib`: hand-written documents per rule, random documents over a small key alphabet and byte
   mutations of them (fixed seeds), and the string vectors' documents. The expected tree is written
@@ -1015,10 +1090,10 @@ by number. Gap 12 is not: the fix is a `cycc_cx` in cyrius's release tarball.
 Direct (declared in `cyrius.cyml [deps].stdlib`): string, fmt, alloc, io,
 vec, str, syscalls, assert, bench, result, fnptr, tagged, atomic (1.5.11, for
 `dtoa.cyr`'s one-time table build; `alloc.cyr` already includes it), math (1.5.14:
-`bayan_f64_parse` delegates to its `f64_parse_n`; `lib/math.cyr` includes nothing), and from 1.9.0
-`unicode/_decode`, `unicode/categories`, `unicode/_categories_data`, `unicode/casefold`,
-`unicode/_casefold_data` (markdown's flanking rules and label folding; a sidecar names the family,
-`unicode`). From 1.5.12 (cyrius
+`bayan_f64_parse` delegates to its `f64_parse_n`; `lib/math.cyr` includes nothing), slice and
+hashseed (1.11.1). From 1.9.0 to 1.11.1 it also named the five `unicode/*` modules markdown called;
+from 1.11.2 markdown reads its own generated tables (ADR 0016), and no bundle requires any
+`lib/unicode` file. From 1.5.12 (cyrius
 6.6.18's distlib) every dist bundle opens with a compile-verified `# Requires` include block
 naming exactly its sidecar's leaves, so a consumer includes the bundle alone; `assert`,
 `bench` and `tagged` are bayan's own, not a consumer's (the base sidecar no longer lists them).
@@ -1029,9 +1104,9 @@ entries). CI verifies it before resolving.
 
 ## Consumers
 
-- **cyrius** — folds `dist/bayan.cyr` → `lib/bayan.cyr`. The 6.7.16 snapshot
-  carries **1.9.0**, so the next refold carries 1.10.0's typed names. No other file in 6.7.16's
-  `lib/` declares any of the 99 constant names (checked at 1.10.0, as the roadmap asked).
+- **cyrius** — folds `dist/bayan.cyr` → `lib/bayan.cyr`. The 6.7.18 snapshot carries **1.11.1**,
+  so the next refold carries 1.11.2. (At 1.10.0 no other file in 6.7.16's `lib/` declared any of the
+  99 constant names, as the roadmap asked.)
 - **prakash** (optics; filed the 1.5.7 issue). ⚠ **Action on re-pin:**
   `tests/hardening.tcyr` pins `1.621274542797433e-9` → `0x3E1BDA70DB50D1A0`,
   the WRONG +1 ULP value, so that the first `cyrius deps` vendoring 1.5.7

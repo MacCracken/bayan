@@ -1,18 +1,29 @@
-# docs/examples/pdf_report.cyr — write a multi-page PDF, then read it back.
+# docs/examples/pdf_report.cyr — write a multi-page report, then read it back.
 #
-# This is the shape a consumer holding structured content (mneme holds a
-# markdown AST) drives the writer with: measure, wrap, paginate, emit. The
-# second half reads the file back and extracts its text, which is also how you
-# check your own output without leaving the language.
+# The shape a consumer holding structured content (mneme a markdown AST,
+# agnostic a QA run) drives the writer with, through the flow and table layer
+# (src/pdf_flow.cyr, 1.11.2): headings, paragraphs and a rule that wrap and
+# break across pages by themselves, a table whose header repeats on each page,
+# and a page-numbered footer. The second half reads the file back and extracts
+# its text, which is also how you check your own output without leaving the
+# language.
 #
 # Build and run from the repo root:
 #
 #   cyrius build docs/examples/pdf_report.cyr build/pdf-report
 #   ./build/pdf-report /tmp/report.pdf
+#   ./build/pdf-report /tmp/report.pdf /usr/share/fonts/liberation/LiberationSans-Regular.ttf
 #   python3 scripts/pdfcheck.py /tmp/report.pdf --text
 #
-# Uncomment the two sankoch lines to compress the output; everything else is
-# unchanged, which is the point of the hook design.
+# With a TrueType font as the second argument, the report embeds a subset of it
+# and falls back to Helvetica for anything it lacks; without one, `✓` and `✗`
+# have no glyph in the standard-14 fonts and show as the document's substitute,
+# `¤`, counted in bayan_pdf_substitute_count. Either way nothing is silently
+# lost: a run nothing can show refuses the whole document unless a substitute
+# is set (or bayan_pdf_set_allow_errors says the caller read the error).
+#
+# Uncomment the sankoch lines to compress the output, fonts included; nothing
+# else changes, which is the point of the hook design.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -28,128 +39,80 @@ include "lib/args.cyr"
 # include "lib/sankoch.cyr"
 
 include "src/pdf.cyr"
-
-# A4 with 72 pt margins, all in milli-points (1 pt = 1000 mpt).
-var LEFT    = 72000;
-var TOP     = 770000;
-var BOTTOM  = 72000;
-var COLUMN  = 451000;
-var LEADING = 15000;
+include "src/pdf_flow.cyr"
 
 fn say(m: cstring): i64 { print(m, strlen(m)); return 0; }
 
-# --- a tiny flow layer -------------------------------------------------------
-#
-# bayan deliberately ships no pagination API in 1.5.0 (it wants a markdown AST
-# that does not exist yet), so a consumer writes the ~30 lines it needs. State
-# is [doc@0, page@8, y@16].
-
-fn flow_new(doc): i64 {
-    var f = alloc(24);
-    store64(f, doc);
-    store64(f + 8, 0);
-    store64(f + 16, TOP);
-    return f;
-}
-
-fn flow_page(f): i64 {
-    var doc = load64(f);
-    var pg = bayan_pdf_add_page(doc, bayan_pdf_page_size_w(PDF_PAGE_A4),
-      bayan_pdf_page_size_h(PDF_PAGE_A4));
-    store64(f + 8, pg);
-    store64(f + 16, TOP);
-    return pg;
-}
-
-# Reserve vertical space, starting a new page when this line would not fit.
-fn flow_room(f, need): i64 {
-    if (load64(f + 8) == 0) { flow_page(f); }
-    if (load64(f + 16) - need < BOTTOM) { flow_page(f); }
-    return load64(f + 8);
-}
-
-# One line of text at the current cursor, advancing it.
-fn flow_line(f, font, size, s: Str): i64 {
-    var lead = size + (size / 4);
-    var pg = flow_room(f, lead);
-    bayan_pdf_text_at(pg, font, size, LEFT, load64(f + 16), s);
-    store64(f + 16, load64(f + 16) - lead);
-    return 0;
-}
-
-# A paragraph, wrapped by MEASURED width. This is the call that makes the
-# right edge land inside the column regardless of which characters appear:
-# 80 characters of 'l' and 80 of 'W' differ by 4.26x in Helvetica.
-fn flow_para(f, font, size, s: Str): i64 {
-    var lines = bayan_pdf_wrap(font, size, COLUMN, s);
-    var i = 0;
-    while (i < vec_len(lines)) {
-        flow_line(f, font, size, vec_get(lines, i));
-        i = i + 1;
-    }
-    store64(f + 16, load64(f + 16) - (size / 2));
-    return 0;
-}
-
-fn flow_heading(f, s: Str): i64 {
-    store64(f + 16, load64(f + 16) - 6000);
-    flow_line(f, PDF_FONT_HELVETICA_BOLD, 15000, s);
-    return 0;
-}
-
-# A horizontal rule across the column.
-fn flow_rule(f): i64 {
-    var pg = flow_room(f, 8000);
-    var y = load64(f + 16);
-    bayan_pdf_set_line_width(pg, 400);
-    bayan_pdf_move_to(pg, LEFT, y);
-    bayan_pdf_line_to(pg, LEFT + COLUMN, y);
-    bayan_pdf_stroke(pg);
-    store64(f + 16, y - 8000);
-    return 0;
+# A font file's bytes. The loaded font BORROWS them, so they stay allocated.
+fn slurp(path): Str {
+    var n: i64[1];
+    var buf = file_read_whole(path, &n);
+    if (buf == 0) { return 0; }
+    return str_new(buf, load64(&n));
 }
 
 fn main(): i64 {
     args_init();
     alloc_init();
 
-    if (argc() < 2) { say("usage: pdf-report <out.pdf>\n"); return 1; }
+    if (argc() < 2) { say("usage: pdf-report <out.pdf> [font.ttf]\n"); return 1; }
     var out = argv(1);
 
     # bayan_pdf_set_deflate(&zlib_compress);   # with lib/sankoch.cyr included
 
     var doc = bayan_pdf_new();
     if (doc == 0) { say("could not create the document\n"); return 1; }
-
     bayan_pdf_set_info(doc, "Title", str_from("A bayan report"));
     bayan_pdf_set_info(doc, "Author", str_from("bayan"));
     # bayan_pdf_set_compress(doc, 1);
 
-    var f = flow_new(doc);
+    # The body font: a font set, so each codepoint is shown in the first font
+    # that has it. With no font file it is Helvetica alone.
+    var body = bayan_pdf_fontset_new();
+    var head = bayan_pdf_fontset_new();
+    if (argc() > 2) {
+        var ttf = bayan_pdf_ttf_load(slurp(argv(2)));
+        if (ttf == 0) { say("font: "); say(bayan_pdf_last_error()); say("\n"); return 1; }
+        bayan_pdf_fontset_add(body, ttf);
+        bayan_pdf_fontset_add(head, ttf);
+    }
+    bayan_pdf_fontset_add(body, PDF_FONT_HELVETICA);
+    bayan_pdf_fontset_add(head, PDF_FONT_HELVETICA_BOLD);
+    bayan_pdf_set_substitute(doc, 164);                 # `¤` for what no font has
 
-    flow_line(f, PDF_FONT_HELVETICA_BOLD, 24000, str_from("A bayan report"));
-    flow_rule(f);
+    var fl = bayan_pdf_flow_new(doc, bayan_pdf_page_size_w(PDF_PAGE_A4), bayan_pdf_page_size_h(PDF_PAGE_A4));
+    bayan_pdf_flow_set_font(fl, body, 10500, 14000);
+    bayan_pdf_flow_set_heading_font(fl, head);
+    bayan_pdf_flow_set_footer(fl, str_from("A bayan report — page {page} of {pages}"), 8000);
 
-    flow_heading(f, str_from("Why measured wrapping"));
-    flow_para(f, PDF_FONT_TIMES_ROMAN, 11000,
-      str_from("A proportional typeface gives every glyph its own advance width, so counting characters tells you almost nothing about how wide a line will be. In Helvetica at eleven points, eighty narrow letters occupy about a hundred and ninety-five points while eighty capital Ws occupy eight hundred and thirty-one — more than four times as much, and far past the right edge of this column. Wrapping by measurement removes the guess."));
+    bayan_pdf_flow_heading(fl, str_from("A bayan report"), 1);
+    bayan_pdf_flow_rule(fl);
 
-    flow_heading(f, str_from("Why encoding is declared"));
-    flow_para(f, PDF_FONT_TIMES_ROMAN, 11000,
-      str_from("A font object with no encoding falls back to StandardEncoding, in which only fifty-four of the high codes exist at all. Text written as raw bytes into such a font loses accents, quotation marks and dashes silently. bayan declares WinAnsiEncoding and transcodes to match, so what you wrote is what renders."));
+    bayan_pdf_flow_heading(fl, str_from("Why measured wrapping"), 2);
+    bayan_pdf_flow_paragraph(fl,
+      str_from("A proportional typeface gives every glyph its own advance width, so counting characters tells you almost nothing about how wide a line will be. In Helvetica at eleven points, eighty narrow letters occupy about a hundred and ninety-five points while eighty capital Ws occupy eight hundred and thirty-one. A word wider than the column — a URL such as https://staging.example.com/api/v1/a/long/path/token=0123456789abcdef0123456789abcdef — is broken at the column edge, so nothing runs off the page."));
 
-    flow_heading(f, str_from("A monospaced sample"));
-    flow_line(f, PDF_FONT_COURIER, 10000, str_from("var doc = bayan_pdf_new();"));
-    flow_line(f, PDF_FONT_COURIER, 10000, str_from("var pg  = bayan_pdf_add_page(doc, w, h);"));
-    flow_line(f, PDF_FONT_COURIER, 10000, str_from("bayan_pdf_text_at(pg, font, size, x, y, s);"));
-
-    # Enough filler to force a second page, exercising pagination.
+    bayan_pdf_flow_heading(fl, str_from("Results"), 2);
+    var t = bayan_pdf_table_new(fl, 3);
+    bayan_pdf_table_set_width(t, 0, 90000);
+    bayan_pdf_table_set_width(t, 1, 271000);
+    bayan_pdf_table_set_width(t, 2, 90000);
+    bayan_pdf_table_cell(t, str_from("Check"));
+    bayan_pdf_table_cell(t, str_from("Detail"));
+    bayan_pdf_table_cell(t, str_from("Result"));
+    bayan_pdf_table_end_header(t);
     var i = 0;
-    while (i < 12) {
-        flow_para(f, PDF_FONT_TIMES_ROMAN, 11000,
-          str_from("Every byte offset in the cross-reference table is measured from the output builder immediately before the object it names is appended, and re-checked against the bytes it points at before the document is returned."));
+    while (i < 30) {
+        bayan_pdf_table_cell(t, str_from("checkout"));
+        bayan_pdf_table_cell(t, str_from("Added an item, paid with the test card, waited for the confirmation page → order shown."));
+        if (i % 9 == 4) { bayan_pdf_table_cell(t, str_from("✗ failed")); }
+        else { bayan_pdf_table_cell(t, str_from("✓ passed")); }
+        bayan_pdf_table_end_row(t);
         i = i + 1;
     }
+    bayan_pdf_table_end(t);
+    bayan_pdf_flow_paragraph(fl, str_from("End of report."));
+    bayan_pdf_flow_finish(fl);
 
     if (bayan_pdf_write_file(doc, out) != 0) {
         say("write failed: ");
@@ -174,6 +137,9 @@ fn main(): i64 {
     say(out);
     say(" — pages: ");
     var l = fmt_int_buf(bayan_pdf_page_count(back), &b);
+    print(&b, l);
+    say(", substituted: ");
+    l = fmt_int_buf(bayan_pdf_substitute_count(doc), &b);
     print(&b, l);
     say(", extracted text: ");
     l = fmt_int_buf(str_len(bayan_pdf_extract_text(back)), &b);

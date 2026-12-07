@@ -18,8 +18,6 @@ include "lib/tagged.cyr"
 include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/assert.cyr"
-include "lib/unicode/categories.cyr"
-include "lib/unicode/casefold.cyr"
 
 include "src/base64.cyr"
 include "src/csv.cyr"
@@ -33,7 +31,9 @@ include "src/yaml.cyr"
 include "src/toml_tree.cyr"
 include "src/pdf.cyr"
 include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
 include "src/markdown.cyr"
+include "src/tz.cyr"
 include "src/_compat.cyr"
 
 alloc_init();
@@ -45,10 +45,12 @@ alloc_init();
 var _strm_obj = 0; var _strm_arr = 0; var _strm_key = 0; var _strm_str = 0;
 var _strm_int = 0; var _strm_bool = 0; var _strm_null = 0; var _strm_err = 0;
 var _strm_last_bool = 0 - 1; var _strm_acc = 0;
+var _strm_uint = 0; var _strm_flt = 0; var _strm_bits = 0;
 fn _strm_reset() {
     _strm_obj = 0; _strm_arr = 0; _strm_key = 0; _strm_str = 0;
     _strm_int = 0; _strm_bool = 0; _strm_null = 0; _strm_err = 0;
     _strm_last_bool = 0 - 1; _strm_acc = 0;
+    _strm_uint = 0; _strm_flt = 0; _strm_bits = 0;
     return 0;
 }
 fn _strm_cb_obj(ctx)     { _strm_obj  = _strm_obj + 1;  return 0; }
@@ -59,6 +61,8 @@ fn _strm_cb_int(ctx, n)  { _strm_int  = _strm_int + 1; _strm_acc = _strm_acc + n
 fn _strm_cb_bool(ctx, b) { _strm_bool = _strm_bool + 1; _strm_last_bool = b; return 0; }
 fn _strm_cb_null(ctx)    { _strm_null = _strm_null + 1; return 0; }
 fn _strm_cb_err(ctx, m, p) { _strm_err = _strm_err + 1; return 0; }
+fn _strm_cb_uint(ctx, n) { _strm_uint = _strm_uint + 1; _strm_bits = n; return 0; }
+fn _strm_cb_flt(ctx, f)  { _strm_flt = _strm_flt + 1; _strm_bits = f; return 0; }
 
 test_group("base64 encode/decode (canonical)");
 assert_eq(streq(bayan_base64_encode("foo", 3), "Zm9v"), 1, "encode foo");
@@ -141,6 +145,8 @@ bayan_json_stream_on(sh, JS_EV_INT,         &_strm_cb_int);
 bayan_json_stream_on(sh, JS_EV_BOOL,        &_strm_cb_bool);
 bayan_json_stream_on(sh, JS_EV_NULL,        &_strm_cb_null);
 bayan_json_stream_on(sh, JS_EV_ERROR,       &_strm_cb_err);
+bayan_json_stream_on(sh, JS_EV_UINT,        &_strm_cb_uint);
+bayan_json_stream_on(sh, JS_EV_FLOAT,       &_strm_cb_flt);
 assert_eq(bayan_json_stream_on(sh, JS_EV_COUNT, &_strm_cb_int), 0 - 1, "out-of-range event_id rejected");
 
 # Nested doc: root {a,b,d,e} + nested {c}; values exercise int/bool/null/string.
@@ -2188,10 +2194,14 @@ assert_eq(bayan_json_v_parse_buf("-", 1), 0, "json: a lone minus is not the inte
 assert_eq(bayan_json_v_parse_buf("1.", 2), 0, "json: a trailing decimal point is rejected");
 assert_eq(bayan_json_v_parse_buf("1e", 2), 0, "json: an empty exponent is rejected");
 # _jp_atoi wrapped silently, so this came back as -9223372036854775808 — a
-# value whose SIGN differs from the document's.
-assert_eq(bayan_json_v_parse_buf("9223372036854775808", 19), 0,
-  "json: an integer past i64 max is an error, not a sign flip");
-assert_eq(bayan_json_v_parse_buf("-9223372036854775809", 20), 0, "json: nor past i64 min");
+# value whose SIGN differs from the document's. 1.5.1 refused it; from 1.11.2 it is read as
+# serde_json reads it (tests/json_serde.tcyr has the rest).
+var jn_u = bayan_json_v_parse_buf("9223372036854775808", 19);
+assert_eq(bayan_json_v_tag(jn_u), JTAG_UINT, "json: an integer past i64 max is a u64 node, not a sign flip");
+assert_eq(bayan_json_v_uint(jn_u), 0x8000000000000000, "json: (holding 2^63)");
+var jn_m = bayan_json_v_parse_buf("-9223372036854775809", 20);
+assert_eq(bayan_json_v_tag(jn_m), JTAG_FLOAT, "json: past i64 min is the nearest double");
+assert_eq(bayan_json_v_float(jn_m), 0xC3E0000000000000, "json: (-2^63's)");
 assert_neq(bayan_json_v_parse_buf("9223372036854775807", 19), 0, "json: i64 max itself still parses");
 assert_neq(bayan_json_v_parse_buf("-9223372036854775808", 20), 0, "json: and i64 min");
 
@@ -2201,6 +2211,15 @@ test_group("json: both parsers refuse the same malformed numbers, by name (1.11.
 # [9223372036854775808] as INT64_MIN, and [-], [1.], [1e], [-e5], [-.5] were
 # accepted. Both parsers now share _jp_scan_number, and a leading zero (`01`,
 # RFC 8259 section 6), which both accepted, is refused too.
+fn _num_stream_ev(doc, ev, bits): i64 {
+    _strm_reset();
+    if (bayan_json_stream_parse(doc, strlen(doc), sh) != 0) { return 0; }
+    if (_strm_int != 0 || _strm_err != 0) { return 0; }
+    if (ev == JS_EV_UINT && _strm_uint != 1) { return 0; }
+    if (ev == JS_EV_FLOAT && _strm_flt != 1) { return 0; }
+    if (_strm_bits != bits) { return 0; }
+    return 1;
+}
 fn _num_stream(doc, msg): i64 {
     _strm_reset();
     var rc = bayan_json_stream_parse(doc, strlen(doc), sh);
@@ -2212,14 +2231,15 @@ fn _num_tree(doc, msg): i64 {
     if (bayan_json_v_parse_buf(doc, strlen(doc)) != 0) { return 0; }
     return streq(bayan_json_last_error(), msg);
 }
-assert_eq(_num_stream("[18446744073709551616]", "integer is out of range for i64"), 1,
-  "json stream: 2^64 is refused, not delivered as 0");
-assert_eq(_num_stream("[18446744073709551615]", "integer is out of range for i64"), 1,
-  "json stream: 2^64 - 1 is refused, not delivered as -1");
-assert_eq(_num_stream("[9223372036854775808]", "integer is out of range for i64"), 1,
-  "json stream: 2^63 is refused, not delivered as INT64_MIN");
-assert_eq(_num_stream("[-9223372036854775809]", "integer is out of range for i64"), 1,
-  "json stream: nor one past i64 min");
+# 1.11.1 refused these four; 1.11.2 reads them as serde_json does, never as the wrapped i64.
+assert_eq(_num_stream_ev("[18446744073709551616]", JS_EV_FLOAT, 0x43F0000000000000), 1,
+  "json stream: 2^64 is on_float(2^64), not on_int(0)");
+assert_eq(_num_stream_ev("[18446744073709551615]", JS_EV_UINT, 0xFFFFFFFFFFFFFFFF), 1,
+  "json stream: 2^64 - 1 is on_uint, not on_int(-1)");
+assert_eq(_num_stream_ev("[9223372036854775808]", JS_EV_UINT, 0x8000000000000000), 1,
+  "json stream: 2^63 is on_uint, not on_int(INT64_MIN)");
+assert_eq(_num_stream_ev("[-9223372036854775809]", JS_EV_FLOAT, 0xC3E0000000000000), 1,
+  "json stream: one past i64 min is on_float(-2^63)");
 assert_eq(_num_stream("[-]", "expected number"), 1, "json stream: a lone minus is not the integer 0");
 assert_eq(_num_stream("[-,-]", "expected number"), 1, "json stream: nor two of them");
 assert_eq(_num_stream("[-e5]", "expected number"), 1, "json stream: a digitless mantissa is refused");
@@ -2242,7 +2262,7 @@ assert_eq(_num_tree("[1e+]", "expected digits in the exponent"), 1, "json tree: 
 _strm_reset();
 var _num_ok = "[0, -0, 0.5, -0.5e3, 0e1, 10, 9223372036854775807, -9223372036854775808]";
 assert_eq(bayan_json_stream_parse(_num_ok, strlen(_num_ok), sh), 0, "json stream: the valid shapes parse");
-assert_eq(_strm_int, 5, "json stream: 0, -0, 10 and both i64 bounds are ints");
+assert_eq(_strm_int, 4, "json stream: 0, 10 and both i64 bounds are ints (-0 is on_float -0.0 from 1.11.2)");
 assert_eq(_strm_acc, 9, "json stream: summing to 9 (10, and the two bounds sum to -1)");
 assert_neq(bayan_json_v_parse_buf(_num_ok, strlen(_num_ok)), 0, "json tree: the same shapes parse");
 
@@ -3698,6 +3718,10 @@ var pw = bayan_pdf_new_a(pa);
 assert_neq(pw, 0, "pdf: new_a");
 bayan_pdf_set_version(pw, 14);
 bayan_pdf_set_id(pw, str_from("aaaa"), str_from("bbbb"));
+# The four-byte halves are refused ("/ID halves must be exactly 16 bytes each"), which records an
+# error, and from 1.11.2 a document whose content recorded one is not written unless the caller
+# allows it (tests/pdf_writer.tcyr has the rows).
+bayan_pdf_set_allow_errors(pw, 1);
 var pwp = bayan_pdf_add_page(pw, bayan_pdf_page_size_w(PDF_PAGE_A4), bayan_pdf_page_size_h(PDF_PAGE_A4));
 assert_eq(bayan_pdf_use_font(pw, pwp, PDF_FONT_HELVETICA) != 0, 1, "pdf: use_font returns a resource name");
 assert_eq(bayan_pdf_text_begin(pwp), 0, "pdf: text_begin");
@@ -4947,10 +4971,14 @@ assert_eq(bayan_json_pair_kind(vec_get(jb_pairs, 5)), JSON_K_BARE, "json: null i
 var jb_want = "{\"n\": 42, \"s\": \"x\\\"y\", \"o\": {\"a\":[1,2]}, \"l\": [true], \"b\": false, \"z\": null}";
 assert_eq(str_eq_cstr(bayan_json_build(jb_pairs), jb_want), 1,
   "json: the build writes each value as it was read (was every value quoted)");
-# A raw control byte, which JSON forbids in a string and the flat parser takes, comes out escaped.
+# A raw control byte, which JSON forbids in a string, comes out escaped. The flat parser stops on
+# one from 1.11.2 (it took it before), so the pair is built by hand, as a parsed string's would be.
 var jb_raw = bayan_json_parse(str_from("{\"k\":\"a\nb\"}"));
-assert_eq(str_eq_cstr(bayan_json_build(jb_raw), "{\"k\": \"a\\u000ab\"}"), 1,
-  "json: a raw LF inside a parsed string is written as \\u000a");
+assert_eq(vec_len(jb_raw), 0, "json: the flat parser stops at a raw LF inside a string (1.11.2)");
+var jb_hand = vec_new();
+vec_push(jb_hand, bayan_json_pair_new_kind(str_from("k"), str_from("a\nb"), JSON_K_STRING));
+assert_eq(str_eq_cstr(bayan_json_build(jb_hand), "{\"k\": \"a\\u000ab\"}"), 1,
+  "json: a raw LF inside a string pair is written as \\u000a");
 # Hand-built pairs are text: the key and value are escaped, and the value is a string.
 var jb_hand = vec_new();
 vec_push(jb_hand, bayan_json_pair_new(str_from("k\"1"), str_from("say \"hi\"\\\n")));
@@ -5428,6 +5456,9 @@ test_group("typed names: every public constant is a const, with its 1.9.0 value 
 #assert JTAG_STR == 4, "typed names: JTAG_STR is 4, its 1.9.0 value, and a const";
 #assert JTAG_ARR == 5, "typed names: JTAG_ARR is 5, its 1.9.0 value, and a const";
 #assert JTAG_OBJ == 6, "typed names: JTAG_OBJ is 6, its 1.9.0 value, and a const";
+#assert JTAG_UINT == 7, "typed names: JTAG_UINT is 7 (1.11.2), and a const";
+#assert JSON_OPT_KEEP_DUPLICATES == 1, "typed names: JSON_OPT_KEEP_DUPLICATES is 1 (1.11.2), and a const";
+#assert JSON_MAX_DEPTH_CEILING == 4096, "typed names: JSON_MAX_DEPTH_CEILING is 4096 (1.11.2), and a const";
 #assert JV_SIZE == 24, "typed names: JV_SIZE is 24, its 1.9.0 value, and a const";
 #assert JS_EV_OBJECT_START == 0, "typed names: JS_EV_OBJECT_START is 0, its 1.9.0 value, and a const";
 #assert JS_EV_OBJECT_END == 1, "typed names: JS_EV_OBJECT_END is 1, its 1.9.0 value, and a const";
@@ -5440,7 +5471,8 @@ test_group("typed names: every public constant is a const, with its 1.9.0 value 
 #assert JS_EV_BOOL == 8, "typed names: JS_EV_BOOL is 8, its 1.9.0 value, and a const";
 #assert JS_EV_NULL == 9, "typed names: JS_EV_NULL is 9, its 1.9.0 value, and a const";
 #assert JS_EV_ERROR == 10, "typed names: JS_EV_ERROR is 10, its 1.9.0 value, and a const";
-#assert JS_EV_COUNT == 11, "typed names: JS_EV_COUNT is 11, its 1.9.0 value, and a const";
+#assert JS_EV_UINT == 11, "typed names: JS_EV_UINT is 11 (1.11.2), and a const";
+#assert JS_EV_COUNT == 12, "typed names: JS_EV_COUNT is 12 from 1.11.2 (11 before: JS_EV_UINT joined), and a const";
 #assert TOML_K_UNKNOWN == 0, "typed names: TOML_K_UNKNOWN is 0, its 1.9.0 value, and a const";
 #assert TOML_K_BASIC == 1, "typed names: TOML_K_BASIC is 1, its 1.9.0 value, and a const";
 #assert TOML_K_LITERAL == 2, "typed names: TOML_K_LITERAL is 2, its 1.9.0 value, and a const";

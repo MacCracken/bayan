@@ -12,7 +12,12 @@ Uses only the Python stdlib (`zlib` covers FlateDecode).
 Usage:
     pdfcheck.py FILE.pdf              # validate; non-zero exit on any error
     pdfcheck.py FILE.pdf --text       # also print extracted text
+    pdfcheck.py FILE.pdf --text-only  # only the extracted text, for a diff
     pdfcheck.py FILE.pdf --json       # machine-readable report
+
+Show-text is decoded through each font's /ToUnicode, else /WinAnsiEncoding as
+CP1252, else Latin-1 (an approximation for StandardEncoding, MacRoman and
+/Differences fonts); see `Pdf._font_decoder`.
 """
 
 import sys, re, zlib, json, argparse
@@ -647,13 +652,102 @@ class Pdf:
                 self.err(f"/Contents entry is not a stream: {s!r}")
         return out
 
+    # --- show-text decoding ---------------------------------------------------
+    #
+    # A show-text string is bytes, not characters: what they mean depends on the
+    # font current when the operator runs (the last Tf). Through bayan 1.11.1
+    # every string decoded as Latin-1, which agrees with WinAnsi (CP1252) except
+    # at 0x80-0x9F, where Latin-1 has invisible C1 controls and WinAnsi has the
+    # dashes, curly quotes, ellipsis, bullet and euro most prose uses. So
+    # `--text` printed nothing where bayan's file held `— “ ” €`.
+    #
+    # The decoders, in the order a viewer applies them:
+    #   1. /ToUnicode, when the font has one: the only way back from a composite
+    #      (Type0) font's two-byte CIDs, and what bayan writes for an embedded
+    #      TrueType font. bfchar and bfrange are read; the code width is the
+    #      width of the first codespace range.
+    #   2. a Type0 font with no /ToUnicode: nothing can decode it, so its runs
+    #      produce nothing and a warning (bayan_pdf_extract_text does the same).
+    #   3. /Encoding /WinAnsiEncoding (or a dict whose /BaseEncoding is): CP1252,
+    #      errors="replace", so the five undefined codes read U+FFFD as in
+    #      bayan_pdf_from_winansi.
+    #   4. anything else — no /Encoding (StandardEncoding), /MacRomanEncoding, a
+    #      /Differences array: Latin-1. An APPROXIMATION, as it always was here;
+    #      the pre-bayan files this checker diagnoses are exactly such fonts, and
+    #      CP1252 for all of them would misread them differently.
+
+    def _cmap_decoder(self, st):
+        data = self._decode_stream(st, "ToUnicode CMap").decode("latin-1")
+        width = 2
+        cs = re.search(r"begincodespacerange\s*<([0-9A-Fa-f]+)>", data)
+        if cs:
+            width = max(1, len(cs.group(1)) // 2)
+        table = {}
+
+        def utf16(hx):
+            b = bytes.fromhex(hx if len(hx) % 2 == 0 else hx + "0")
+            return b.decode("utf-16-be", errors="replace")
+
+        for blk in re.findall(r"beginbfchar(.*?)endbfchar", data, re.S):
+            for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>", blk):
+                table[int(src, 16)] = utf16(dst)
+        for blk in re.findall(r"beginbfrange(.*?)endbfrange", data, re.S):
+            for lo, hi, rest in re.findall(
+                    r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[[^\]]*\]|<[0-9A-Fa-f]*>)", blk):
+                lo, hi = int(lo, 16), int(hi, 16)
+                if hi - lo > 65535:
+                    continue
+                if rest.startswith("["):
+                    for k, d in enumerate(re.findall(r"<([0-9A-Fa-f]*)>", rest)):
+                        if lo + k <= hi:
+                            table[lo + k] = utf16(d)
+                else:
+                    base = rest[1:-1]
+                    b = bytearray(bytes.fromhex(base if len(base) % 2 == 0 else base + "0"))
+                    for code in range(lo, hi + 1):
+                        table[code] = bytes(b).decode("utf-16-be", errors="replace")
+                        if b:
+                            b[-1] = (b[-1] + 1) & 0xFF
+
+        def dec(raw):
+            out = []
+            for i in range(0, len(raw) - width + 1, width):
+                out.append(table.get(int.from_bytes(raw[i:i + width], "big"), "�"))
+            return "".join(out)
+        return dec
+
+    def _font_decoder(self, font):
+        if not isinstance(font, dict):
+            return lambda raw: raw.decode("latin-1")
+        tu = self.resolve(font.get("ToUnicode"))
+        if isinstance(tu, Stream):
+            try:
+                return self._cmap_decoder(tu)
+            except (PdfError, ValueError) as e:
+                self.warn(f"a /ToUnicode CMap could not be read ({e}); decoding as Latin-1")
+        sub = self.resolve(font.get("Subtype"))
+        if sub == Name("Type0"):
+            self.warn("a /Type0 font has no /ToUnicode CMap; its text runs are dropped, not guessed at")
+            return lambda raw: ""
+        enc = self.resolve(font.get("Encoding"))
+        if isinstance(enc, dict):
+            enc = self.resolve(enc.get("BaseEncoding"))
+        if enc == Name("WinAnsiEncoding"):
+            return lambda raw: raw.decode("cp1252", errors="replace")
+        return lambda raw: raw.decode("latin-1")
+
     def page_text(self, page):
-        """Extract text, applying the page's font /Differences-free assumption.
+        """Extract text, decoding each string through the font current when it
+        is shown (see the decoders above).
 
         Handles Tj, TJ, ', and " operators. Good enough to prove round-tripping;
         it is not a layout engine.
         """
         content = self.page_content(page)
+        res = self.resolve(page.get("Resources"))
+        fonts = self.resolve(res.get("Font")) if isinstance(res, dict) else None
+        decoders = {}
+        dec = lambda raw: raw.decode("latin-1")
         out = []
         lx = Lexer(content, 0)
         stack = []
@@ -680,22 +774,28 @@ class Pdf:
             if not op:
                 lx.pos += 1
                 continue
-            if op == b"Tj" and stack:
+            if op == b"Tf" and len(stack) >= 2 and isinstance(stack[-2], Name):
+                key = stack[-2].v
+                if key not in decoders:
+                    font = self.resolve(fonts.get(key)) if isinstance(fonts, dict) else None
+                    decoders[key] = self._font_decoder(font)
+                dec = decoders[key]
+            elif op == b"Tj" and stack:
                 v = stack[-1]
                 if isinstance(v, bytes):
-                    out.append(v.decode("latin-1"))
+                    out.append(dec(v))
             elif op == b"TJ" and stack:
                 v = stack[-1]
                 if isinstance(v, list):
                     for e in v:
                         if isinstance(e, bytes):
-                            out.append(e.decode("latin-1"))
+                            out.append(dec(e))
                         elif isinstance(e, (int, float)) and e < -120:
                             out.append(" ")
             elif op in (b"'", b'"') and stack:
                 for v in reversed(stack):
                     if isinstance(v, bytes):
-                        out.append("\n" + v.decode("latin-1"))
+                        out.append("\n" + dec(v))
                         break
             elif op in (b"Td", b"TD", b"T*", b"ET"):
                 out.append("\n")
@@ -743,6 +843,9 @@ def main():
     ap.add_argument("files", nargs="+")
     ap.add_argument("--text", action="store_true", help="print extracted text")
     ap.add_argument("--json", action="store_true", help="machine-readable report")
+    ap.add_argument("--text-only", action="store_true",
+                    help="print only the extracted text (errors to stderr), for diffing "
+                         "against bayan_pdf_extract_text")
     a = ap.parse_args()
 
     rc = 0
@@ -752,6 +855,11 @@ def main():
         reports.append(r)
         if r["errors"]:
             rc = 1
+        if a.text_only:
+            for e in r["errors"]:
+                print(f"{path}: error: {e}", file=sys.stderr)
+            sys.stdout.write(r.get("text", ""))
+            continue
         if a.json:
             continue
         status = "FAIL" if r["errors"] else "OK"

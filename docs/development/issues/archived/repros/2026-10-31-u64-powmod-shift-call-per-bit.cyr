@@ -1,0 +1,385 @@
+# bayan_u64_powmod shifts its exponent with a function call on every bit,
+# `exp = _u128_lshr64(exp, 1);`. Through 1.5.9 that line was `exp >> 1`. The
+# call came with 1.5.10's fix for exponents at or above 2^63 (the loop test was
+# a signed `exp > 0`), but it is the loop test that fixed them: Cyrius `>>` is
+# already logical (src/u128.cyr's own shift comment), and either way the first
+# shift of an exponent with bit 63 set clears that bit.
+#
+# Self-proving: the exit code is the number of wrong rows -- 0 when every row
+# is right. There are two kinds of row.
+#
+#   correctness (3 rows) -- bayan_u64_powmod and the two candidate fixes below
+#     against _ref_powmod, a left-to-right square-and-multiply over all 64 bits
+#     that tests each bit with `exp & (1 << i)` (no right shift at all) and
+#     multiplies with _u64_mulmod_wide. Inputs: an edge grid (exponents 0..3,
+#     2^62, 2^63 - 1, 2^63, 2^63 + 1, 2^64 - 2, 2^64 - 1, alternating bits;
+#     bases and moduli below and at or above 2^63) and 20,000 seeded random
+#     triples, the exponent's top bit set in half of them. A row is wrong on any
+#     mismatch.
+#   speed (2 rows) -- per-call time of bayan_u64_powmod against fix A on the
+#     same inputs, interleaved, median of 11 rounds each. A row is wrong when
+#     bayan_u64_powmod costs more than 1.10x fix A. Fix A is what this filing
+#     proposes, so with it applied the two are the same code and the rows sit
+#     at 1.00x.
+#
+# The candidates differ from bayan_u64_powmod (1.11.1) in the shift line only:
+#   fix A  exp = (exp >> 1) & 0x7FFFFFFFFFFFFFFF;   _u128_lshr64's body, inline
+#   fix B  if (exp < 0) { exp = _u128_lshr64(exp, 1); } else { exp = exp >> 1; }
+# and `1.5.9` is the 1.5.9 loop (`while (exp > 0)`, `exp >> 1`), timed only to
+# show the cost was not there before 1.5.10. It returns 1 for every exponent
+# at or above 2^63, so it is not in the correctness rows.
+#
+# The rows at the end are information, not counted: 1.5.9 and fix B, and the
+# shape of abaco's is_prime (12 fixed Miller-Rabin witnesses through powmod).
+#
+# Filed with docs/development/issues/2026-10-31-u64-powmod-shift-call-per-bit.md.
+#
+# Build and run from the bayan repo root, pinned to one core:
+#   CYRIUS_DCE=1 cyrius build docs/development/issues/repros/2026-10-31-u64-powmod-shift-call-per-bit.cyr /tmp/powmod_shift
+#   taskset -c 3 /tmp/powmod_shift; echo "exit=$?"   # -> 2 on bayan 1.11.1: both speed rows
+# With fix A in src/u128.cyr it exits 0. About 15 s on x86_64.
+#
+# Every input is an integer bit pattern or comes from a seeded splitmix64, so
+# the program means the same thing on every toolchain. Includes src/ directly
+# rather than lib/bayan.cyr so it exercises the working source.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/chrono.cyr"
+
+include "src/u128.cyr"
+
+var _bad = 0;
+var _sink = 0;
+
+# ---- seeded splitmix64 (Steele, Lea, Flood 2014) ----
+var _rs = 0x0123456789ABCDEF;
+fn _lsr(x, n) { if (n == 0) { return x; } return (x >> n) & ((1 << (64 - n)) - 1); }
+fn rnd() {
+    _rs = _rs + 0x9E3779B97F4A7C15;
+    var z = _rs;
+    z = (z ^ _lsr(z, 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ _lsr(z, 27)) * 0x94D049BB133111EB;
+    return z ^ _lsr(z, 31);
+}
+# Random u64 whose bit length is exactly L (1..64).
+fn rnd_bits(L) { return _lsr(rnd(), 64 - L) | (1 << (L - 1)); }
+
+fn verdict(ok) {
+    if (ok == 1) { print("  ok    ", 8); } else { _bad = _bad + 1; print("  WRONG ", 8); }
+    return 0;
+}
+
+# ---- the candidates: bayan_u64_powmod at 1.11.1 with only the shift changed ----
+fn _fixa_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var result = 1;
+    if (base >= 0 && m > 0) { base = base % m; }
+    else { base = bayan_u64_mulmod(base, 1, m); }
+    while (exp != 0) {
+        if ((exp & 1) == 1) {
+            result = bayan_u64_mulmod(result, base, m);
+        }
+        exp = (exp >> 1) & 0x7FFFFFFFFFFFFFFF;
+        if (exp != 0) {
+            base = bayan_u64_mulmod(base, base, m);
+        }
+    }
+    return result;
+}
+
+fn _fixb_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var result = 1;
+    if (base >= 0 && m > 0) { base = base % m; }
+    else { base = bayan_u64_mulmod(base, 1, m); }
+    while (exp != 0) {
+        if ((exp & 1) == 1) {
+            result = bayan_u64_mulmod(result, base, m);
+        }
+        if (exp < 0) { exp = _u128_lshr64(exp, 1); } else { exp = exp >> 1; }
+        if (exp != 0) {
+            base = bayan_u64_mulmod(base, base, m);
+        }
+    }
+    return result;
+}
+
+# The 1.5.9 loop, with 1.11.1's base reduction. Timing only: wrong for exp >= 2^63.
+fn _old_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var result = 1;
+    if (base >= 0 && m > 0) { base = base % m; }
+    else { base = bayan_u64_mulmod(base, 1, m); }
+    while (exp > 0) {
+        if ((exp & 1) == 1) {
+            result = bayan_u64_mulmod(result, base, m);
+        }
+        exp = exp >> 1;
+        if (exp > 0) {
+            base = bayan_u64_mulmod(base, base, m);
+        }
+    }
+    return result;
+}
+
+# Reference: left to right over all 64 bits, no right shift.
+fn _ref_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var r = 1;
+    var b = _u64_mulmod_wide(base, 1, m);
+    var i = 63;
+    while (i >= 0) {
+        r = _u64_mulmod_wide(r, r, m);
+        if ((exp & (1 << i)) != 0) { r = _u64_mulmod_wide(r, b, m); }
+        i = i - 1;
+    }
+    return r;
+}
+
+fn _pm(kind, b, e, m) {
+    if (kind == 0) { return bayan_u64_powmod(b, e, m); }
+    if (kind == 1) { return _fixa_powmod(b, e, m); }
+    if (kind == 2) { return _fixb_powmod(b, e, m); }
+    return _old_powmod(b, e, m);
+}
+
+# ---- correctness ----
+var EDGE_M[96];    # 12 moduli
+var EDGE_B[64];    # 8 bases
+var EDGE_E[112];   # 14 exponents
+
+fn edge_rows() {
+    var em = &EDGE_M;
+    store64(em + 0, 0x2);                  store64(em + 8, 0x3);
+    store64(em + 16, 0x3B9ACA07);          store64(em + 24, 0xB504F333);           # 1e9 + 7; isqrt(2^63 - 1)
+    store64(em + 32, 0xFFFFFFFB);          store64(em + 40, 0x1FFFFFFFFFFF91);     # 2^53 - 111
+    store64(em + 48, 0x2E4F7A1C9B3D5E87);  store64(em + 56, 0x7FFFFFFFFFFFFFE7);   # 2^63 - 25
+    store64(em + 64, 0x8000000000000001);  store64(em + 72, 0xC3A5C85C97CB3127);
+    store64(em + 80, 0xFFFFFFFFFFFFFFC5);  store64(em + 88, 0xFFFFFFFFFFFFFFFF);   # 2^64 - 59
+    var eb = &EDGE_B;
+    store64(eb + 0, 0x0);                  store64(eb + 8, 0x1);
+    store64(eb + 16, 0x2);                 store64(eb + 24, 0x3B9ACA06);
+    store64(eb + 32, 0x7FFFFFFFFFFFFFFF);  store64(eb + 40, 0x8000000000000000);
+    store64(eb + 48, 0x9E3779B97F4A7C15);  store64(eb + 56, 0xFFFFFFFFFFFFFFFF);
+    var ee = &EDGE_E;
+    store64(ee + 0, 0x0);                  store64(ee + 8, 0x1);
+    store64(ee + 16, 0x2);                 store64(ee + 24, 0x3);
+    store64(ee + 32, 0x3B9ACA06);          store64(ee + 40, 0x4000000000000000);
+    store64(ee + 48, 0x7FFFFFFFFFFFFFFF);  store64(ee + 56, 0x8000000000000000);
+    store64(ee + 64, 0x8000000000000001);  store64(ee + 72, 0xFFFFFFFFFFFFFFFE);
+    store64(ee + 80, 0xFFFFFFFFFFFFFFFF);  store64(ee + 88, 0xAAAAAAAAAAAAAAAA);
+    store64(ee + 96, 0x5555555555555555);  store64(ee + 104, 0xC000000000000000);
+    return 0;
+}
+
+fn check_kind(kind, label) {
+    var n = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 12) {
+        var m = load64(&EDGE_M + i * 8);
+        var j = 0;
+        while (j < 8) {
+            var b = load64(&EDGE_B + j * 8);
+            var k = 0;
+            while (k < 14) {
+                var e = load64(&EDGE_E + k * 8);
+                n = n + 1;
+                if (_pm(kind, b, e, m) != _ref_powmod(b, e, m)) { bad = bad + 1; }
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    _rs = 0x0123456789ABCDEF;      # the same random triples for every kind
+    var t = 0;
+    while (t < 20000) {
+        var m = rnd_bits(1 + _lsr(rnd(), 1) % 64);
+        var b = rnd();
+        var e = rnd();
+        if ((t & 1) == 0) { e = e & 0x7FFFFFFFFFFFFFFF; } else { e = e | 0x8000000000000000; }
+        n = n + 1;
+        if (_pm(kind, b, e, m) != _ref_powmod(b, e, m)) { bad = bad + 1; }
+        t = t + 1;
+    }
+    verdict(bad == 0);
+    print(label, strlen(label)); fmt_int(n); print(" cases, mismatches ", 19); fmt_int(bad); println("");
+    return 0;
+}
+
+# ---- timing ----
+fn _run(kind, n, b, e, m) {
+    var x = b;
+    var i = 0;
+    if (kind == 0) { while (i < n) { x = bayan_u64_powmod(x + 2, e, m); i = i + 1; } }
+    if (kind == 1) { while (i < n) { x = _fixa_powmod(x + 2, e, m); i = i + 1; } }
+    if (kind == 2) { while (i < n) { x = _fixb_powmod(x + 2, e, m); i = i + 1; } }
+    if (kind == 3) { while (i < n) { x = _old_powmod(x + 2, e, m); i = i + 1; } }
+    _sink = _sink + x;
+    return 0;
+}
+
+enum Rounds { ROUNDS = 11; }
+var RT[352];       # round times, ns: 4 kinds x 11 rounds
+var BEST[32];      # median round per kind, ns
+var _sorted[88];
+
+# The median of kind k's rounds (insertion sort of a copy).
+fn median_round(k) {
+    var i = 0;
+    while (i < ROUNDS) {
+        var v = load64(&RT + (k * ROUNDS + i) * 8);
+        var j = i;
+        while (j > 0 && load64(&_sorted + (j - 1) * 8) > v) {
+            store64(&_sorted + j * 8, load64(&_sorted + (j - 1) * 8));
+            j = j - 1;
+        }
+        store64(&_sorted + j * 8, v);
+        i = i + 1;
+    }
+    return load64(&_sorted + (ROUNDS / 2) * 8);
+}
+
+# n calls per round, 11 rounds, the four kinds interleaved within each round.
+fn time_kinds(n, b, e, m) {
+    var r = 0;
+    while (r < ROUNDS) {
+        var k = 0;
+        while (k < 4) {
+            var t0 = clock_now_ns();
+            _run(k, n, b, e, m);
+            store64(&RT + (k * ROUNDS + r) * 8, clock_now_ns() - t0);
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    var q = 0;
+    while (q < 4) { store64(&BEST + q * 8, median_round(q)); q = q + 1; }
+    return 0;
+}
+
+fn print_ns(ps) {
+    fmt_int(ps / 1000); print(".", 1);
+    fmt_int((ps % 1000) / 100);
+    print(" ns", 3);
+    return 0;
+}
+
+fn print_x(milli) {
+    fmt_int(milli / 1000); print(".", 1);
+    var f = milli % 1000;
+    if (f < 100) { print("0", 1); }
+    if (f < 10) { print("0", 1); }
+    fmt_int(f); print("x", 1);
+    return 0;
+}
+
+# One speed row: n calls of powmod(x + 2, e, m) per round.
+fn speed_row(label, n, b, e, m) {
+    time_kinds(n, b, e, m);
+    var cur = load64(&BEST + 0);
+    var fa = load64(&BEST + 8);
+    var fb = load64(&BEST + 16);
+    var old = load64(&BEST + 24);
+    var ratio = (cur * 1000) / fa;          # thousandths
+    verdict(ratio <= 1100);
+    print(label, strlen(label)); println("");
+    print("        bayan_u64_powmod (1.11.1)  ", 35); print_ns((cur * 1000) / n); print("/call  ", 7);
+    print_x(ratio); println(" fix A");
+    print("        fix A (inline mask)        ", 35); print_ns((fa * 1000) / n); println("/call");
+    print("        fix B (branch on sign)     ", 35); print_ns((fb * 1000) / n); print("/call  ", 7);
+    print_x((fb * 1000) / fa); println(" fix A");
+    print("        1.5.9 loop (timing only)   ", 35); print_ns((old * 1000) / n); print("/call  ", 7);
+    print_x((old * 1000) / fa); println(" fix A");
+    print("        ", 8); fmt_int(n); print(" calls: bayan ", 14); fmt_int(cur / 1000000); print(" ms, fix A ", 11);
+    fmt_int(fa / 1000000); print(" ms, 1.5.9 ", 11); fmt_int(old / 1000000); println(" ms");
+    return 0;
+}
+
+# ---- Miller-Rabin, the shape of abaco's is_prime (src/ntheory.cyr) ----
+fn _mr_round(kind, n, d, r, a) {
+    if (a >= n) { return 0; }
+    var x = _pm(kind, a, d, n);
+    if (x == 1) { return 0; }
+    if (x == n - 1) { return 0; }
+    var j = 1;
+    while (j < r) {
+        x = _pm(kind, x, 2, n);
+        if (x == n - 1) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+var MR_W[96];
+fn mr_is_prime(kind, n) {
+    var d = n - 1;
+    var r = 0;
+    while (d % 2 == 0) { d = d / 2; r = r + 1; }
+    var i = 0;
+    while (i < 12) {
+        if (_mr_round(kind, n, d, r, load64(&MR_W + i * 8)) == 1) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn mr_row(label, p, reps) {
+    var w = &MR_W;
+    store64(w + 0, 2);   store64(w + 8, 3);   store64(w + 16, 5);  store64(w + 24, 7);
+    store64(w + 32, 11); store64(w + 40, 13); store64(w + 48, 17); store64(w + 56, 19);
+    store64(w + 64, 23); store64(w + 72, 29); store64(w + 80, 31); store64(w + 88, 37);
+    var hits = 0;
+    var r = 0;
+    while (r < ROUNDS) {
+        var k = 0;
+        while (k < 2) {
+            var t0 = clock_now_ns();
+            var i = 0;
+            while (i < reps) { hits = hits + mr_is_prime(k, p); i = i + 1; }
+            store64(&RT + (k * ROUNDS + r) * 8, clock_now_ns() - t0);
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    var cur = median_round(0);
+    var fa = median_round(1);
+    print(label, strlen(label)); print("bayan ", 6); fmt_int(cur / 1000); print(" us, fix A ", 11);
+    fmt_int(fa / 1000); print(" us, ", 5); print_x((cur * 1000) / fa); print(" (", 2);
+    fmt_int(hits); print(" of ", 4); fmt_int(2 * ROUNDS * reps); println(" say prime)");
+    return 0;
+}
+
+fn main() {
+    println("correctness: against a left-to-right reference over all 64 bits");
+    edge_rows();
+    check_kind(0, "bayan_u64_powmod (1.11.1)  ");
+    check_kind(1, "fix A (inline mask)        ");
+    check_kind(2, "fix B (branch on sign)     ");
+
+    println("speed: interleaved, median of 11 rounds; wrong above 1.10x fix A");
+    # The filing's case: a 30-bit exponent against 1e9 + 7, as in abaco's bench.
+    speed_row("powmod(x, 1000000006, 1000000007)", 300000, 3, 1000000006, 1000000007);
+    # A 62-bit modulus with e = m - 1: a Fermat test, twice the loop count.
+    speed_row("powmod(x, m - 1, m), m = 0x2E4F7A1C9B3D5E87", 150000, 3, 0x2E4F7A1C9B3D5E86, 0x2E4F7A1C9B3D5E87);
+
+    println("information (not counted)");
+    # 9007199254740881 = 2^53 - 111 (prime) and 999999999989 (prime, abaco's
+    # is_prime_large bench input); 22 rounds of reps calls each.
+    mr_row("        is_prime shape, 2^53-111 x2000  ", 9007199254740881, 2000);
+    mr_row("        is_prime shape, 999999999989 x2000  ", 999999999989, 2000);
+
+    print("rows wrong: ", 12); fmt_int(_bad); println("");
+    if (_sink == 7) { println(""); }
+    return _bad;
+}
+
+var r = main();
+sys_exit_group(r);

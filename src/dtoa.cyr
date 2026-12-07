@@ -17,6 +17,9 @@
 #   bayan_f64_parse(s, n) / bayan_f64_from_json(cstr) — CORRECTLY ROUNDED for
 #     every input, exponent clamped during scanning (no DoS): the stdlib's
 #     f64_parse_n behind bayan's lenient NaN / Inf front. Details at "Parsing".
+#   bayan_f64_to_json_serde / bayan_f64_to_display and their f32 twins (1.11.2)
+#     — the SHORTEST round-trip digits, the closest of them, laid out as
+#     serde_json 1.0.154 and Rust's `{}` write them. Details at the end.
 # CHANGELOG bayan [1.2.1]; folded into cyrius CHANGELOG [6.4.69]. The parser was
 # made correctly rounded in bayan [1.5.7] (issue 2026-09-22), and delegates to
 # cyrius's f64_parse_n from bayan [1.5.14].
@@ -461,3 +464,679 @@ fn bayan_f64_parse(s, n): i64 {
 # Parse a NUL-terminated decimal cstring (the scan self-delimits at the NUL / any
 # non-number byte). Used by #derive(Serialize) deserialize.
 fn bayan_f64_from_json(s): i64 { return bayan_f64_parse(s, 2147483647); }
+
+# ================================================================
+# Shortest round-trip printers in serde_json's and Rust's forms (1.11.2)
+#
+# bayan_f64_to_json above is Grisu2 with no fallback: its text always reads
+# back to the same double, but it is not always the SHORTEST such text, nor the
+# CLOSEST of the shortest, and it lays a number out with rapidjson's thresholds.
+# serde_json 1.0.154 (zmij) and Rust's `Display` print the shortest digits that
+# read back, the closest among them, and lay them out their own way. A
+# Rust -> Cyrius port that must write the same bytes as the program it replaces
+# cannot use Grisu2's text (issue 2026-11-11: it differed from serde_json's on
+# 6,276 of 160,378 doubles, 1,402 with more digits). These four entry points
+# give those texts; bayan_f64_to_json stays as it was for its callers.
+#
+#   bayan_f64_to_json_serde(bits, buf)    serde_json's f64 text
+#   bayan_f64_to_display(bits, buf)       Rust's `{}` for an f64
+#   bayan_f32_to_json_serde(bits32, buf)  serde_json's f32 text
+#   bayan_f32_to_display(bits32, buf)     Rust's `{}` for an f32
+#
+# Each takes the value's bit pattern (an f32's in the low 32 bits), writes ASCII
+# into `buf` with no NUL, and returns the byte count. Buffer sizes that hold
+# every value: 32 bytes for either serde form, 48 for the f32 Display form, and
+# 330 for the f64 Display form, which writes 5e-324 as `0.`, 323 zeros and a
+# `5`, and 1.7976931348623157e308 as 309 digits.
+#
+# THE DIGITS. Burger & Dybvig's free-format algorithm ("Printing Floating-Point
+# Numbers Quickly and Accurately", 1996) on a small fixed bignum: exact, with no
+# tables, no allocation (five 328-byte stack numbers per call) and no floating
+# point. It yields the shortest digits that read back to the value (reading
+# rounds half-to-even, so the interval's ends belong to it when the significand
+# is even), and the closest to the exact value among them. The two printers
+# differ only on an exact tie between the two closest candidates: zmij rounds it
+# to the even digit (2^-25 is 2.9802322387695312e-8), Rust's core printer up
+# (...5313e-8).
+#
+# THE LAYOUT.
+#   serde_json, f64: positional while the decimal exponent is in -5..=15, with
+#     `.0` on an integer (`100.0`, `0.00001`); otherwise `d.ddde+x` / `d.ddde-x`,
+#     the exponent unpadded (`1e+16`, `1.5e-6`). f32: the same with -6..=12
+#     (`0.000001`, `1000000000000.0`, `1e+13`). Zeros are `0.0` / `-0.0`, and a
+#     NaN or an infinity is `null`, as serde_json writes one: JSON has no
+#     spelling for it, so a caller that must not lose one tests the bits first.
+#   Display: always positional, no `.0` (`100`, `0.1`, `-0`), `NaN` for every
+#     NaN whatever its sign bit, `inf`, `-inf`.
+#
+# The digit core and both layouts are seeded from impetus's src/fmtf.cyr (its
+# ADR 0010) and bodh's src/fmtf32.cyr, renamed `_dsf_*`: those files are
+# vendored by several consumers, and a duplicate fn name is last-definition-wins.
+# tests/fmtf.tcyr checks all four forms against serde_json 1.0.154 and Rust's
+# `{}` (tests/fixtures/numeric/fmtf64.vec and fmtf32.vec, written by
+# scripts/fmtf-oracle).
+# ================================================================
+
+# A bignum is 41 words: word 0 the limb count, words 1..40 32-bit limbs,
+# little-endian, no leading zero limbs. 40 limbs hold 2^1280; the values the
+# digit loop builds stay below 2^1140.
+const _DSF_BN_BYTES = 328;
+
+# a := v, for 0 <= v < 2^63.
+fn _dsf_bn_set(a, v): i64 {
+    var n = 0;
+    var x = v;
+    while (x != 0) {
+        store64(a + 8 + n * 8, x & 0xFFFFFFFF);
+        x = x >> 32;
+        n = n + 1;
+    }
+    store64(a, n);
+    return 0;
+}
+
+# dst := src.
+fn _dsf_bn_copy(dst, src): i64 {
+    var n = load64(src);
+    var i = 0;
+    while (i <= n) {
+        store64(dst + i * 8, load64(src + i * 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# a := a * m, for 0 < m < 2^31.
+fn _dsf_bn_mul_small(a, m): i64 {
+    var n = load64(a);
+    var carry = 0;
+    var i = 0;
+    while (i < n) {
+        var t = load64(a + 8 + i * 8) * m + carry;
+        store64(a + 8 + i * 8, t & 0xFFFFFFFF);
+        carry = t >> 32;
+        i = i + 1;
+    }
+    while (carry != 0) {
+        store64(a + 8 + n * 8, carry & 0xFFFFFFFF);
+        carry = carry >> 32;
+        n = n + 1;
+    }
+    store64(a, n);
+    return 0;
+}
+
+# a := a * 10^k, for k >= 0, in steps of 10^9.
+fn _dsf_bn_mul_pow10(a, k): i64 {
+    var left = k;
+    while (left >= 9) {
+        _dsf_bn_mul_small(a, 1000000000);
+        left = left - 9;
+    }
+    var m = 1;
+    while (left > 0) {
+        m = m * 10;
+        left = left - 1;
+    }
+    if (m > 1) { _dsf_bn_mul_small(a, m); }
+    return 0;
+}
+
+# a := a * 2^k, for k >= 0.
+fn _dsf_bn_shl(a, k): i64 {
+    var n = load64(a);
+    if (n == 0) { return 0; }
+    var q = k / 32;
+    var b = k % 32;
+    if (b != 0) {
+        var carry = 0;
+        var i = 0;
+        while (i < n) {
+            var t = (load64(a + 8 + i * 8) << b) | carry;
+            store64(a + 8 + i * 8, t & 0xFFFFFFFF);
+            carry = t >> 32;
+            i = i + 1;
+        }
+        if (carry != 0) {
+            store64(a + 8 + n * 8, carry);
+            n = n + 1;
+        }
+    }
+    if (q > 0) {
+        var j = n - 1;
+        while (j >= 0) {
+            store64(a + 8 + (j + q) * 8, load64(a + 8 + j * 8));
+            j = j - 1;
+        }
+        var z = 0;
+        while (z < q) {
+            store64(a + 8 + z * 8, 0);
+            z = z + 1;
+        }
+        n = n + q;
+    }
+    store64(a, n);
+    return 0;
+}
+
+# dst := a + b, dst distinct from both.
+fn _dsf_bn_sum(dst, a, b): i64 {
+    var na = load64(a);
+    var nb = load64(b);
+    var n = na;
+    if (nb > n) { n = nb; }
+    var carry = 0;
+    var i = 0;
+    while (i < n) {
+        var x = 0;
+        var y = 0;
+        if (i < na) { x = load64(a + 8 + i * 8); }
+        if (i < nb) { y = load64(b + 8 + i * 8); }
+        var t = x + y + carry;
+        store64(dst + 8 + i * 8, t & 0xFFFFFFFF);
+        carry = t >> 32;
+        i = i + 1;
+    }
+    if (carry != 0) {
+        store64(dst + 8 + n * 8, carry);
+        n = n + 1;
+    }
+    store64(dst, n);
+    return 0;
+}
+
+# -1, 0 or 1 as a < b, a == b, a > b.
+fn _dsf_bn_cmp(a, b): i64 {
+    var na = load64(a);
+    var nb = load64(b);
+    if (na != nb) {
+        if (na < nb) { return 0 - 1; }
+        return 1;
+    }
+    var i = na - 1;
+    while (i >= 0) {
+        var x = load64(a + 8 + i * 8);
+        var y = load64(b + 8 + i * 8);
+        if (x != y) {
+            if (x < y) { return 0 - 1; }
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+# a := a - b, for a >= b.
+fn _dsf_bn_sub(a, b): i64 {
+    var na = load64(a);
+    var nb = load64(b);
+    var borrow = 0;
+    var i = 0;
+    while (i < na) {
+        var y = 0;
+        if (i < nb) { y = load64(b + 8 + i * 8); }
+        var t = load64(a + 8 + i * 8) - y - borrow;
+        borrow = 0;
+        if (t < 0) {
+            t = t + 0x100000000;
+            borrow = 1;
+        }
+        store64(a + 8 + i * 8, t);
+        i = i + 1;
+    }
+    while (na > 0 && load64(a + na * 8) == 0) { na = na - 1; }
+    store64(a, na);
+    return 0;
+}
+
+# a := a - d * b, for 0 <= d <= 9 and a >= d * b.
+fn _dsf_bn_submul(a, b, d): i64 {
+    var na = load64(a);
+    var nb = load64(b);
+    var borrow = 0;
+    var i = 0;
+    while (i < na) {
+        var y = 0;
+        if (i < nb) { y = load64(b + 8 + i * 8) * d; }
+        var t = load64(a + 8 + i * 8) - y - borrow;
+        borrow = 0;
+        if (t < 0) {
+            borrow = ((0 - t) + 0xFFFFFFFF) >> 32;
+            t = t + (borrow << 32);
+        }
+        store64(a + 8 + i * 8, t);
+        i = i + 1;
+    }
+    while (na > 0 && load64(a + na * 8) == 0) { na = na - 1; }
+    store64(a, na);
+    return 0;
+}
+
+# floor(a / 2^sh), for a value the caller knows is below 2^62.
+fn _dsf_bn_top(a, sh): i64 {
+    var n = load64(a);
+    var li = sh / 32;
+    var b = sh % 32;
+    var v = 0;
+    if (li < n) { v = load64(a + 8 + li * 8) >> b; }
+    if (li + 1 < n) { v = v | (load64(a + 8 + (li + 1) * 8) << (32 - b)); }
+    if (b > 0 && li + 2 < n) { v = v | (load64(a + 8 + (li + 2) * 8) << (64 - b)); }
+    return v;
+}
+
+# The number of bits in the bignum a (0 for zero).
+fn _dsf_bn_bits(a): i64 {
+    var n = load64(a);
+    if (n == 0) { return 0; }
+    return (n - 1) * 32 + _dsf_bitlen(load64(a + n * 8));
+}
+
+# The number of bits in x > 0.
+fn _dsf_bitlen(x): i64 {
+    var n = 0;
+    var v = x;
+    while (v != 0) {
+        v = v >> 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+# The first estimate of the decimal exponent k of a value in [2^p, 2^(p+1)):
+# ceil(p * log10 2), never too large and at most one too small. p * log10 2 is
+# irrational for p != 0, so its ceiling is its floor plus one, and the floor is
+# (p * 78913) >> 18 (exact for |p| <= 1200, checked against exact integer
+# powers), rounded toward minus infinity for a negative p, since cyrius `>>` is
+# logical.
+fn _dsf_k_estimate(p): i64 {
+    if (p == 0) { return 0; }
+    var q = p * 78913;
+    var fl = 0;
+    if (q >= 0) { fl = q >> 18; }
+    else        { fl = 0 - (((0 - q) + 262143) >> 18); }
+    return fl + 1;
+}
+
+# The decimal digits of the integer v >= 1 with its trailing zeros dropped, as
+# _dsf_shortest writes them: kout[0] gets v's digit count; returns n.
+fn _dsf_int_digits(v, digits, kout): i64 {
+    var tmp[24];
+    var tn = 0;
+    var x = v;
+    while (x != 0) {
+        store8(&tmp + tn, 48 + x % 10);
+        tn = tn + 1;
+        x = x / 10;
+    }
+    store64(kout, tn);
+    var lo = 0;
+    while (load8(&tmp + lo) == 48) { lo = lo + 1; }
+    var n = 0;
+    var i = tn - 1;
+    while (i >= lo) {
+        store8(digits + n, load8(&tmp + i));
+        n = n + 1;
+        i = i - 1;
+    }
+    return n;
+}
+
+# The shortest decimal digits of the positive finite value f * 2^e that read
+# back to it, the closest to it among them. `hidden` is the format's implicit
+# bit (2^52, 2^23) and `emin` its least exponent (-1074, -149): at f == hidden
+# and e > emin the gap below the value is half the gap above. Writes the ASCII
+# digits to `digits` (17 bytes hold an f64's, 9 an f32's), the decimal exponent
+# k to kout[0] with value = 0.d1..dn * 10^k, and returns n. An exact tie between
+# the two closest candidates goes to the even digit when `tie_even` is 1 (zmij)
+# and up when it is 0 (Rust's core).
+fn _dsf_shortest(f, e, hidden, emin, digits, tie_even, kout): i64 {
+    # An integer below the significand's range (ulp <= 1, so no shorter decimal
+    # lies within half an ulp but its own trailing zeros dropped, and no tie can
+    # arise): its decimal digits are the answer.
+    if (e <= 0 && e > 0 - 60) {
+        if ((f & ((1 << (0 - e)) - 1)) == 0) { return _dsf_int_digits(f >> (0 - e), digits, kout); }
+    }
+    # Reading rounds half-to-even: the interval's ends belong to it when f is even.
+    var even = 1 - (f & 1);
+    var r[_DSF_BN_BYTES];
+    var s[_DSF_BN_BYTES];
+    var mp[_DSF_BN_BYTES];
+    var mm[_DSF_BN_BYTES];
+    var t[_DSF_BN_BYTES];
+    # The gap below equals the gap above except at a power of two (f == hidden,
+    # e > emin): then mm is its own number, otherwise it is mp (one fewer
+    # multiply a digit).
+    var mmp = &mp;
+    if (e >= 0) {
+        if (f != hidden) {
+            _dsf_bn_set(&r, f);
+            _dsf_bn_shl(&r, e + 1);
+            _dsf_bn_set(&s, 2);
+            _dsf_bn_set(&mp, 1);
+            _dsf_bn_shl(&mp, e);
+        } else {
+            mmp = &mm;
+            _dsf_bn_set(&r, f);
+            _dsf_bn_shl(&r, e + 2);
+            _dsf_bn_set(&s, 4);
+            _dsf_bn_set(&mp, 1);
+            _dsf_bn_shl(&mp, e + 1);
+            _dsf_bn_set(&mm, 1);
+            _dsf_bn_shl(&mm, e);
+        }
+    } else {
+        if (e == emin || f != hidden) {
+            _dsf_bn_set(&r, f);
+            _dsf_bn_shl(&r, 1);
+            _dsf_bn_set(&s, 1);
+            _dsf_bn_shl(&s, 1 - e);
+            _dsf_bn_set(&mp, 1);
+        } else {
+            mmp = &mm;
+            _dsf_bn_set(&r, f);
+            _dsf_bn_shl(&r, 2);
+            _dsf_bn_set(&s, 1);
+            _dsf_bn_shl(&s, 2 - e);
+            _dsf_bn_set(&mp, 2);
+            _dsf_bn_set(&mm, 1);
+        }
+    }
+    var k = _dsf_k_estimate(e + _dsf_bitlen(f) - 1);
+    if (k >= 0) {
+        _dsf_bn_mul_pow10(&s, k);
+    } else {
+        _dsf_bn_mul_pow10(&r, 0 - k);
+        _dsf_bn_mul_pow10(&mp, 0 - k);
+        if (mmp != &mp) { _dsf_bn_mul_pow10(&mm, 0 - k); }
+    }
+    # The estimate is at most one too small: when the interval's top reaches
+    # 10^k, the first digit belongs one place up.
+    _dsf_bn_sum(&t, &r, &mp);
+    var c = _dsf_bn_cmp(&t, &s);
+    if ((even == 1 && c >= 0) || (even == 0 && c > 0)) {
+        _dsf_bn_mul_small(&s, 10);
+        k = k + 1;
+    }
+    store64(kout, k);
+    # Each digit is floor(10r / s) <= 9. It is estimated from s's top 58 bits
+    # (sh is fixed: s does not change from here) and the same window of r, which
+    # gives a lower bound at most one short, and corrected by one compare.
+    var sh = _dsf_bn_bits(&s) - 58;
+    if (sh < 0) { sh = 0; }
+    var stop = _dsf_bn_top(&s, sh);
+    if (sh > 0) { stop = stop + 1; }
+    var n = 0;
+    while (1 == 1) {
+        _dsf_bn_mul_small(&r, 10);
+        _dsf_bn_mul_small(&mp, 10);
+        if (mmp != &mp) { _dsf_bn_mul_small(&mm, 10); }
+        var d = _dsf_bn_top(&r, sh) / stop;
+        if (d > 0) { _dsf_bn_submul(&r, &s, d); }
+        while (_dsf_bn_cmp(&r, &s) >= 0) {
+            _dsf_bn_sub(&r, &s);
+            d = d + 1;
+        }
+        # tc1: stopping at digit d reads back; tc2: stopping at d + 1 does.
+        var lo = _dsf_bn_cmp(&r, mmp);
+        var tc1 = 0;
+        if (lo < 0 || (even == 1 && lo == 0)) { tc1 = 1; }
+        _dsf_bn_sum(&t, &r, &mp);
+        var hi = _dsf_bn_cmp(&t, &s);
+        var tc2 = 0;
+        if (hi > 0 || (even == 1 && hi == 0)) { tc2 = 1; }
+        if (tc1 == 0 && tc2 == 0) {
+            store8(digits + n, 48 + d);
+            n = n + 1;
+        } else {
+            if (tc1 == 1 && tc2 == 1) {
+                # Both read back: the closer one, 2r against s; a tie per `tie_even`.
+                _dsf_bn_copy(&t, &r);
+                _dsf_bn_shl(&t, 1);
+                var half = _dsf_bn_cmp(&t, &s);
+                if (half > 0) { d = d + 1; }
+                if (half == 0 && (tie_even == 0 || (d & 1) == 1)) { d = d + 1; }
+            } elif (tc2 == 1) {
+                d = d + 1;
+            }
+            store8(digits + n, 48 + d);
+            n = n + 1;
+            return n;
+        }
+    }
+    return n;
+}
+
+# The digits of the positive finite f64 bit pattern `mag`, as _dsf_shortest.
+fn _dsf_digits64(mag, digits, tie_even, kout): i64 {
+    var be = (mag >> 52) & 0x7FF;
+    var f = mag & 0xFFFFFFFFFFFFF;
+    var e = 0 - 1074;
+    if (be != 0) {
+        f = f | 0x10000000000000;
+        e = be - 1075;
+    }
+    return _dsf_shortest(f, e, 0x10000000000000, 0 - 1074, digits, tie_even, kout);
+}
+
+# The digits of the positive finite f32 bit pattern `mag`, as _dsf_shortest.
+fn _dsf_digits32(mag, digits, tie_even, kout): i64 {
+    var be = (mag >> 23) & 0xFF;
+    var f = mag & 0x7FFFFF;
+    var e = 0 - 149;
+    if (be != 0) {
+        f = f | 0x800000;
+        e = be - 150;
+    }
+    return _dsf_shortest(f, e, 0x800000, 0 - 149, digits, tie_even, kout);
+}
+
+# Write `count` copies of byte c at buf+pos; return the new pos.
+fn _dsf_put_rep(buf, pos, c, count): i64 {
+    var i = 0;
+    while (i < count) {
+        store8(buf + pos + i, c);
+        i = i + 1;
+    }
+    return pos + count;
+}
+
+# Write digits [from, to) at buf+pos; return the new pos.
+fn _dsf_put_digits(buf, pos, digits, from, to): i64 {
+    var i = from;
+    while (i < to) {
+        store8(buf + pos, load8(digits + i));
+        pos = pos + 1;
+        i = i + 1;
+    }
+    return pos;
+}
+
+# Write 0.d1..dn * 10^k positionally at buf+pos ("123.45", "0.00012", "12300");
+# with `int_suffix` 1 an integer gets ".0" (serde_json). Returns the new pos.
+fn _dsf_put_positional(buf, pos, digits, n, k, int_suffix): i64 {
+    if (k <= 0) {
+        store8(buf + pos, 48);
+        store8(buf + pos + 1, 46);
+        var zp = _dsf_put_rep(buf, pos + 2, 48, 0 - k);
+        return _dsf_put_digits(buf, zp, digits, 0, n);
+    }
+    if (k >= n) {
+        var ip = _dsf_put_digits(buf, pos, digits, 0, n);
+        ip = _dsf_put_rep(buf, ip, 48, k - n);
+        if (int_suffix == 1) {
+            store8(buf + ip, 46);
+            store8(buf + ip + 1, 48);
+            ip = ip + 2;
+        }
+        return ip;
+    }
+    var mp = _dsf_put_digits(buf, pos, digits, 0, k);
+    store8(buf + mp, 46);
+    return _dsf_put_digits(buf, mp + 1, digits, k, n);
+}
+
+# Write d1[.d2..dn] then `e+x` / `e-x` at buf+pos: serde_json's exponent form,
+# ex = k - 1, unpadded. Returns the new pos.
+fn _dsf_put_sci(buf, pos, digits, n, ex): i64 {
+    store8(buf + pos, load8(digits));
+    var p = pos + 1;
+    if (n > 1) {
+        store8(buf + p, 46);
+        p = _dsf_put_digits(buf, p + 1, digits, 1, n);
+    }
+    store8(buf + p, 101);
+    var x = ex;
+    if (x >= 0) { store8(buf + p + 1, 43); }
+    else {
+        store8(buf + p + 1, 45);
+        x = 0 - x;
+    }
+    p = p + 2;
+    var tmp[8];
+    var ti = 0;
+    if (x == 0) {
+        store8(&tmp, 48);
+        ti = 1;
+    }
+    while (x > 0) {
+        store8(&tmp + ti, 48 + x % 10);
+        ti = ti + 1;
+        x = x / 10;
+    }
+    while (ti > 0) {
+        ti = ti - 1;
+        store8(buf + p, load8(&tmp + ti));
+        p = p + 1;
+    }
+    return p;
+}
+
+# Write the 4 bytes "null" at buf; return 4.
+fn _dsf_put_null(buf): i64 {
+    store8(buf, 110);
+    store8(buf + 1, 117);
+    store8(buf + 2, 108);
+    store8(buf + 3, 108);
+    return 4;
+}
+
+# Write the 3 or 4 bytes "0.0" / "-0.0" at buf (serde_json's zeros); return the length.
+fn _dsf_put_zero(buf, neg): i64 {
+    var p = 0;
+    if (neg == 1) {
+        store8(buf, 45);
+        p = 1;
+    }
+    store8(buf + p, 48);
+    store8(buf + p + 1, 46);
+    store8(buf + p + 2, 48);
+    return p + 3;
+}
+
+# Rust's Display of a NaN, an infinity or a zero: writes "NaN", "inf" / "-inf"
+# or "0" / "-0" and returns the length, or -1 for a finite non-zero value.
+fn _dsf_display_special(buf, neg, isnan, isinf, iszero): i64 {
+    if (isnan == 1) {
+        store8(buf, 78);
+        store8(buf + 1, 97);
+        store8(buf + 2, 78);
+        return 3;
+    }
+    if (isinf == 0 && iszero == 0) { return 0 - 1; }
+    var p = 0;
+    if (neg == 1) {
+        store8(buf, 45);
+        p = 1;
+    }
+    if (isinf == 1) {
+        store8(buf + p, 105);
+        store8(buf + p + 1, 110);
+        store8(buf + p + 2, 102);
+        return p + 3;
+    }
+    store8(buf + p, 48);
+    return p + 1;
+}
+
+# Format an f64 bit pattern as serde_json 1.0.154 writes an f64, into `buf` (32
+# bytes hold every value; no NUL written). Returns the byte length. A NaN or an
+# infinity is "null", as serde_json writes one.
+fn bayan_f64_to_json_serde(bits, buf): i64 {
+    var mag = bits & 0x7FFFFFFFFFFFFFFF;
+    if (mag >= 0x7FF0000000000000) { return _dsf_put_null(buf); }
+    var neg = 0;
+    if (mag != bits) { neg = 1; }
+    if (mag == 0) { return _dsf_put_zero(buf, neg); }
+    store8(buf, 45);
+    var digits[24];
+    var kb[8];
+    var n = _dsf_digits64(mag, &digits, 1, &kb);
+    var ex = load64(&kb) - 1;
+    if (ex >= 0 - 5 && ex <= 15) { return _dsf_put_positional(buf, neg, &digits, n, load64(&kb), 1); }
+    return _dsf_put_sci(buf, neg, &digits, n, ex);
+}
+
+# Format an f64 bit pattern as Rust's `{}` writes an f64, into `buf` (330 bytes
+# hold every value; no NUL written): always positional, no ".0", and "NaN",
+# "inf", "-inf". Returns the byte length.
+fn bayan_f64_to_display(bits, buf): i64 {
+    var mag = bits & 0x7FFFFFFFFFFFFFFF;
+    var neg = 0;
+    if (mag != bits) { neg = 1; }
+    var isnan = 0;
+    if (mag > 0x7FF0000000000000) { isnan = 1; }
+    var isinf = 0;
+    if (mag == 0x7FF0000000000000) { isinf = 1; }
+    var iszero = 0;
+    if (mag == 0) { iszero = 1; }
+    var sp = _dsf_display_special(buf, neg, isnan, isinf, iszero);
+    if (sp >= 0) { return sp; }
+    store8(buf, 45);
+    var digits[24];
+    var kb[8];
+    var n = _dsf_digits64(mag, &digits, 0, &kb);
+    return _dsf_put_positional(buf, neg, &digits, n, load64(&kb), 0);
+}
+
+# Format an f32 bit pattern (the low 32 bits of `bits`) as serde_json 1.0.154
+# writes an f32, with f32's own shortest digits (0.1f32 is "0.1"), into `buf`
+# (32 bytes hold every value; no NUL written). Returns the byte length. A NaN or
+# an infinity is "null".
+fn bayan_f32_to_json_serde(bits, buf): i64 {
+    var b = bits & 0xFFFFFFFF;
+    var mag = b & 0x7FFFFFFF;
+    if (mag >= 0x7F800000) { return _dsf_put_null(buf); }
+    var neg = 0;
+    if (mag != b) { neg = 1; }
+    if (mag == 0) { return _dsf_put_zero(buf, neg); }
+    store8(buf, 45);
+    var digits[16];
+    var kb[8];
+    var n = _dsf_digits32(mag, &digits, 1, &kb);
+    var ex = load64(&kb) - 1;
+    if (ex >= 0 - 6 && ex <= 12) { return _dsf_put_positional(buf, neg, &digits, n, load64(&kb), 1); }
+    return _dsf_put_sci(buf, neg, &digits, n, ex);
+}
+
+# Format an f32 bit pattern (the low 32 bits of `bits`) as Rust's `{}` writes an
+# f32, into `buf` (48 bytes hold every value; no NUL written): always
+# positional, no ".0", and "NaN", "inf", "-inf". Returns the byte length.
+fn bayan_f32_to_display(bits, buf): i64 {
+    var b = bits & 0xFFFFFFFF;
+    var mag = b & 0x7FFFFFFF;
+    var neg = 0;
+    if (mag != b) { neg = 1; }
+    var isnan = 0;
+    if (mag > 0x7F800000) { isnan = 1; }
+    var isinf = 0;
+    if (mag == 0x7F800000) { isinf = 1; }
+    var iszero = 0;
+    if (mag == 0) { iszero = 1; }
+    var sp = _dsf_display_special(buf, neg, isnan, isinf, iszero);
+    if (sp >= 0) { return sp; }
+    store8(buf, 45);
+    var digits[16];
+    var kb[8];
+    var n = _dsf_digits32(mag, &digits, 0, &kb);
+    return _dsf_put_positional(buf, neg, &digits, n, load64(&kb), 0);
+}

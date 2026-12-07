@@ -526,11 +526,19 @@ fn _pdff_basefont(id): i64 {
 #
 # `len` is explicit and no strlen is anywhere near this: text handed to the
 # writer is WinAnsi bytes, which may legitimately contain a 0x00.
+#
+# For a TrueType font or a font set (1.11.2) the bytes are UTF-8, and a
+# codepoint nothing in the font has counts as '?' (_pdfr_run_w).
 fn _pdff_run_width(font, ptr, len): i64 {
     var sum = 0;
     var i = 0;
     if (ptr == 0)  { return 0; }
     if (len <= 0)  { return 0; }
+    if (_pdfr_kind(font) == _PDF_FK_TTF || _pdfr_kind(font) == _PDF_FK_SET) {
+        var hs = _pdfr_run_w(font, ptr, len, 0);
+        if (hs < 0) { return 0; }
+        return hs;
+    }
     # load8 zero-extends, so `code` is already 0..255 and needs no masking.
     while (i < len) {
         sum = sum + _pdff_width(font, load8(ptr + i));
@@ -561,20 +569,40 @@ fn bayan_pdf_font_id(name: cstring): i64 {
 }
 
 # Face id -> BaseFont name, or "" when out of range.
-fn bayan_pdf_font_name(id): Str { return str_from(_pdff_basefont(id)); }
+#
+# A TrueType font (1.11.2) answers its PostScript name, sanitised for a PDF
+# name, as its subset's BaseFont carries it after the six-letter tag.
+fn bayan_pdf_font_name(id): Str {
+    if (_pdfr_kind(id) == _PDF_FK_TTF) { return load64(id + 152); }
+    return str_from(_pdff_basefont(id));
+}
 
 # True for the four Courier faces, which are the only monospaced standard-14
-# faces (every code is 600/1000 em). False for everything else, out of range
+# faces (every code is 600/1000 em), and for a TrueType font whose post table
+# says it is fixed-pitch (1.11.2). False for everything else, out of range
 # included — an accessor never aborts.
 fn bayan_pdf_font_is_monospace(id): bool {
     if (id >= PDF_FONT_COURIER && id <= PDF_FONT_COURIER_BOLDOBL) { return true; }
+    if (_pdfr_kind(id) == _PDF_FK_TTF) {
+        if (load64(id + 144) != 0) { return true; }
+    }
     return false;
 }
 
 # Advance width of one code, in 1/1000 em, WinAnsi-indexed (built-in-indexed
 # for Symbol / ZapfDingbats). 0 for an out-of-range face or code and for the
 # five CP1252 codes with no glyph — for all 14 faces, Courier included.
-fn bayan_pdf_char_width(font, code): i64 { return _pdff_width(font, code); }
+#
+# For a TrueType font or a font set (1.11.2) `code` is a codepoint and the
+# width is the glyph's advance rounded to 1/1000 em, or 0 when it has none.
+fn bayan_pdf_char_width(font, code): i64 {
+    if (_pdfr_kind(font) == _PDF_FK_TTF || _pdfr_kind(font) == _PDF_FK_SET) {
+        var w = _pdfr_cpw(font, code);
+        if (w < 0) { return 0; }
+        return w;
+    }
+    return _pdff_width(font, code);
+}
 
 # Width of `len` WinAnsi bytes at `buf`, in mpt, at `size_mpt`.
 #
@@ -659,6 +687,9 @@ fn bayan_pdf_wrap_a(a, font, size_mpt, width_mpt, s: Str): i64 {
     if (p == 0) { return v; }
     if (n <= 0) { return v; }
     var spw = _pdff_width(font, 32);   # the joining space, in 1/1000 em
+    if (_pdfr_kind(font) == _PDF_FK_TTF || _pdfr_kind(font) == _PDF_FK_SET) {
+        spw = _pdfr_cpw_lenient(font, 32);
+    }
     var ls = 0 - 1;                    # first byte of the open line; -1 = none
     var le = 0;                        # one past its last byte
     var lw = 0;                        # its width in 1/1000 em, NEVER scaled
@@ -711,6 +742,151 @@ fn bayan_pdf_wrap_a(a, font, size_mpt, width_mpt, s: Str): i64 {
 # the result; there are no wrap_len / wrap_get wrappers.
 fn bayan_pdf_wrap(font, size_mpt, width_mpt, s: Str): i64 {
     return bayan_pdf_wrap_a(default_alloc(), font, size_mpt, width_mpt, s);
+}
+
+# --- the wrap where every line fits (1.11.2) ---------------------------------
+
+# 1 when `w` (1/1000 em) at `size_mpt` fits `width_mpt`.
+fn _pdfr_fits(w, size_mpt, width_mpt): i64 {
+    var mpt = _pdfe_muldiv(w, size_mpt, 1000);
+    if (mpt < 0) { return 0; }
+    if (mpt <= width_mpt) { return 1; }
+    return 0;
+}
+
+# The end of the longest prefix of p[b, e) that fits on a line, on a codepoint
+# boundary — at least one codepoint, so a column narrower than one glyph still
+# makes progress (that glyph gets a line of its own and overhangs).
+fn _pdfr_fit_prefix(font, size_mpt, width_mpt, p, b, e): i64 {
+    var dec[16];
+    var sum = 0;
+    var i = b;
+    while (i < e) {
+        var used = 1;
+        var w = 0;
+        if (_pdfg_utf8_next(p, e, i, &dec) == 0) {
+            w = _pdfr_cpw_lenient(font, 63);
+        } else {
+            used = load64(&dec + 8);
+            w = _pdfr_cpw_lenient(font, load64(&dec));
+        }
+        if (i > b && _pdfr_fits(sum + w, size_mpt, width_mpt) == 0) { return i; }
+        sum = sum + w;
+        i = i + used;
+    }
+    return e;
+}
+
+# Push the line s[b, e) onto `v`. 0, or 0 - 1 on OOM.
+fn _pdfr_push_line(a, v, s: Str, b, e): i64 {
+    var ln = str_sub_a(a, s, b, e - b);
+    if (ln == 0) { return 0 - 1; }
+    return vec_push_a(a, v, ln);
+}
+
+# Wrap one paragraph, s[b, e) with no newline in it, onto `v`. A paragraph with
+# no word in it is one empty line. 0, or 0 - 1 on OOM.
+fn _pdfr_wrap_para(a, v, font, size_mpt, width_mpt, s: Str, b, e): i64 {
+    var p = str_data(s);
+    var spw = _pdfr_cpw_lenient(font, 32);
+    var ls = 0 - 1;                    # the open line, as in bayan_pdf_wrap_a
+    var le = 0;
+    var lw = 0;
+    var pushed = 0;
+    var i = b;
+    while (i < e) {
+        while (i < e) {
+            var sc = load8(p + i);
+            if (sc != 32 && sc != 9) { break; }
+            i = i + 1;
+        }
+        if (i >= e) { break; }
+        var ws = i;
+        while (i < e) {
+            var wc = load8(p + i);
+            if (wc == 32 || wc == 9) { break; }
+            i = i + 1;
+        }
+        var ww = _pdfr_run_w(font, p + ws, i - ws, 0);
+        if (ls >= 0) {
+            if (_pdfr_fits(lw + spw + ww, size_mpt, width_mpt) == 1) {
+                le = i;
+                lw = lw + spw + ww;
+                continue;
+            }
+            if (_pdfr_push_line(a, v, s, ls, le) != 0) { return 0 - 1; }
+            pushed = pushed + 1;
+            ls = 0 - 1;
+        }
+        # The word starts a line. Wider than the column, it is cut at the
+        # measured width, piece by piece, and its last piece stays open.
+        var at = ws;
+        while (_pdfr_fits(_pdfr_run_w(font, p + at, i - at, 0), size_mpt, width_mpt) == 0) {
+            var cut = _pdfr_fit_prefix(font, size_mpt, width_mpt, p, at, i);
+            if (cut >= i) { break; }
+            if (_pdfr_push_line(a, v, s, at, cut) != 0) { return 0 - 1; }
+            pushed = pushed + 1;
+            at = cut;
+        }
+        ls = at;
+        le = i;
+        lw = _pdfr_run_w(font, p + at, i - at, 0);
+    }
+    if (ls >= 0) {
+        if (_pdfr_push_line(a, v, s, ls, le) != 0) { return 0 - 1; }
+        pushed = pushed + 1;
+    }
+    if (pushed == 0) {
+        if (_pdfr_push_line(a, v, s, b, b) != 0) { return 0 - 1; }
+    }
+    return 0;
+}
+
+# Word wrap where EVERY line fits the column, into a vec of Str lines, each a
+# view into `s`, allocating through `a`. 0 on OOM.
+#
+# `s` is UTF-8 and `font` any font handle (a face id, a TrueType font, a set):
+# it is measured as it will be shown. Three differences from bayan_pdf_wrap,
+# whose answers are unchanged:
+#   - A WORD WIDER THAN THE COLUMN IS BROKEN at the measured width, on a
+#     codepoint boundary, so a URL, a hash, a stack frame or a base64 blob no
+#     longer runs off the page (the issue's 157-byte URL measured 821 pt in a
+#     451 pt column through bayan_pdf_wrap). Its last piece starts a line like
+#     any word. A column narrower than one glyph still gets one glyph a line.
+#   - LF, CR LF and CR end a line: each paragraph is wrapped on its own, an
+#     empty one is an empty line, and a final newline adds none (Python's
+#     splitlines). A caller holding multi-line text no longer has to split it
+#     first, or hit the newline refusal in show-text.
+#   - A tab separates words as a space does.
+# A codepoint nothing in the font has is measured as '?', the width a
+# substitute or the refusal will face.
+fn bayan_pdf_wrap_fit_a(a, font, size_mpt, width_mpt, s: Str): i64 {
+    var v = vec_new_a(a);
+    if (v == 0) { return 0; }
+    if (s == 0) { return v; }
+    var p = str_data(s);
+    var n = str_len(s);
+    if (p == 0 || n <= 0) { return v; }
+    var pos = 0;
+    while (pos < n) {
+        var e = pos;
+        while (e < n) {
+            var c = load8(p + e);
+            if (c == 10 || c == 13) { break; }
+            e = e + 1;
+        }
+        if (_pdfr_wrap_para(a, v, font, size_mpt, width_mpt, s, pos, e) != 0) { return 0; }
+        if (e >= n) { break; }
+        var nx = e + 1;
+        if (load8(p + e) == 13 && nx < n && load8(p + nx) == 10) { nx = nx + 1; }
+        pos = nx;
+    }
+    return v;
+}
+
+# default_alloc() twin of bayan_pdf_wrap_fit_a.
+fn bayan_pdf_wrap_fit(font, size_mpt, width_mpt, s: Str): i64 {
+    return bayan_pdf_wrap_fit_a(default_alloc(), font, size_mpt, width_mpt, s);
 }
 
 # === _pdfg_ — WinAnsiEncoding transcoding and UTF-8 ==========================
@@ -976,6 +1152,35 @@ fn bayan_pdf_winansi_stats_size(): i64 { return 16; }
 # silently '?'-ing a broken sequence would turn a caller's memory bug into a
 # document that looks fine, which is the house rule's whole objection.
 fn bayan_pdf_winansi_a(a, src: Str, mode, stats): Str {
+    return _pdfg_winansi_a(a, src, mode, stats, 63);
+}
+
+# UTF-8 Str -> WinAnsi-encoded Str, with the byte `sub` in place of each
+# codepoint WinAnsi has no byte for (1.11.2), allocating through `a`. Counted and
+# located in `stats` as PDF_WINANSI_SUBSTITUTE counts its '?'. Malformed UTF-8
+# is refused, as in both modes of bayan_pdf_winansi_a.
+#
+# `?` is an ordinary character: `✓ passed` becoming `? passed` changes what a
+# check result says. A caller can now pick a mark a reader cannot take for the
+# text — 0xA4 `¤`, 0x95 `•`, 0xBF `¿`. `sub` must be a byte WinAnsi names:
+# 0x20..0x7E or 0x80..0xFF less its five holes (0x81 0x8D 0x8F 0x90 0x9D);
+# anything else returns 0 with the reason in bayan_pdf_last_error().
+fn bayan_pdf_winansi_sub_a(a, src: Str, sub, stats): Str {
+    if (sub < 32 || sub > 255 || sub == 127 || _pdff_undefined(sub) == 1) {
+        _pdf_err_msg = "the substitute byte must be one WinAnsi names (0x20..0x7E, 0x80..0xFF less its five holes)";
+        _pdf_err_pos = 0 - 1;
+        return 0;
+    }
+    return _pdfg_winansi_a(a, src, PDF_WINANSI_SUBSTITUTE, stats, sub);
+}
+
+# default_alloc() twin of bayan_pdf_winansi_sub_a.
+fn bayan_pdf_winansi_sub(src: Str, sub, stats): Str {
+    return bayan_pdf_winansi_sub_a(default_alloc(), src, sub, stats);
+}
+
+# The transcoder both public forms share: PDF_WINANSI_SUBSTITUTE writes `sub`.
+fn _pdfg_winansi_a(a, src: Str, mode, stats, sub): Str {
     if (stats != 0) {
         store64(stats, 0);
         store64(stats + 8, 0 - 1);
@@ -1008,7 +1213,7 @@ fn bayan_pdf_winansi_a(a, src: Str, mode, stats): Str {
                 if (load64(stats + 8) < 0) { store64(stats + 8, i); }
                 store64(stats, load64(stats) + 1);
             }
-            b = 63;                                     # '?'
+            b = sub;                                    # '?', or the caller's byte
         }
         store8(out + w, b);
         w = w + 1;
@@ -1075,6 +1280,672 @@ fn bayan_pdf_winansi_ok(src: Str): bool {
         i = i + load64(&dec + 8);
     }
     return true;
+}
+
+# === _pdft_ — TrueType fonts: load, look up, subset (1.11.2) ==================
+#
+# The standard-14 fonts name 218 characters between them, and a QA report holds
+# more: `✓`, `✗`, `→`, `≥`, `Δ` from a model, `日本語` and `Привет` from the
+# system under test. Through 1.11.1 each one refused its run (correctly, for
+# those fonts), and the caller had nowhere else to go. This section reads a
+# TrueType font the CALLER supplies — bayan ships none, because a font's size
+# and licence are the consumer's to choose — and the writer embeds a subset of
+# the glyphs a document used, as a CIDFontType2 behind an Identity-H Type0 font
+# with a /ToUnicode CMap, so the text still extracts.
+#
+# THE FONT IS UNTRUSTED INPUT. Every offset and length the file states is checked
+# against the bytes it was given before it is read through, always in the form
+# `n > total - off` (never `off + n > total`, which can wrap); every loop is
+# bounded by a count the same checks have bounded; composite glyphs nest at most
+# _PDF_TT_MAX_DEPTH deep. A font that fails a check is refused at load, by name,
+# and never half-loaded. tests/pdf_font.fcyr mutates the fixture fonts and wants
+# a load or a refusal, never a fault.
+#
+# WHAT IS REFUSED, BY NAME:
+#   - CFF-flavoured OpenType (`OTTO`) and collections (`ttcf`): no glyf to subset
+#   - a missing head / hhea / maxp / hmtx / loca / glyf / cmap table
+#   - a cmap with no Unicode subtable bayan reads (format 4 or 12)
+#   - an OS/2 fsType that forbids it: restricted-licence (0x0002), no-subsetting
+#     (0x0100) or bitmap-only (0x0200) embedding
+# Right-to-left text and scripts that need shaping are not handled (ADR 0017
+# records it): a glyph is what the cmap gives for one codepoint, in logical
+# order, unshaped.
+#
+# THE SUBSET keeps only the glyphs the document showed, plus every component a
+# composite glyph names, renumbered in order of first use (glyph 0, .notdef,
+# stays 0). The numbers are assigned when the run is shown, so the content
+# stream can name them at once, and the font program is built when the file is
+# (_pdft_subset_a): glyf, loca (long), hmtx, head, hhea and maxp rewritten for
+# the new count, cvt / fpgm / prep copied verbatim, a format-3 post, every table
+# checksum and head.checkSumAdjustment recomputed.
+
+# PdfTtf (376) — one loaded TrueType font, independent of any document.
+#   +0   magic    _PDF_TTF_MAGIC
+#   +8   data     the caller's bytes (BORROWED: they must outlive every document
+#                 that shows the font, as bayan_pdf_parse_buf's must)
+#   +16  len
+#   +24  upem     unitsPerEm, 16..16384
+#   +32  nglyphs  maxp numGlyphs
+#   +40  nhm      hhea numberOfHMetrics, 1..nglyphs
+#   +48  locafmt  0 short offsets, 1 long
+#   +56  cmapfmt  4 or 12
+#   +64  cmapoff  absolute offset of the subtable read
+#   +72  cmaplen  its length, clamped to the bytes
+#   +80  ascent   +88 descent   +96 capheight   (font units)
+#   +104 xmin  +112 ymin  +120 xmax  +128 ymax  (head bbox, font units)
+#   +136 italic   post italicAngle, 16.16 fixed, signed
+#   +144 fixed    1 when post says the font is fixed-pitch
+#   +152 psname   Str: the PostScript name, sanitised for a PDF name
+#   +160 a        the allocator it was loaded through
+#   +168 tables   _PDF_TT_NTAB {offset, length} pairs, 0 / 0 when absent
+var _PDF_TTF_SIZE = 376;
+var _PDF_TTF_MAGIC = 1414808646;            # "TTFF"
+var _PDF_FSET_MAGIC = 1179866196;           # "FSET"
+var _PDF_FSET_MAX = 16;                     # fonts in one set
+var _PDF_FSET_SIZE = 144;                   # {magic, n, members[16]}
+var _PDF_TT_NTAB = 13;
+var _PDF_EMB_SIZE = 48;                     # PdfEmb, below
+
+# Font handle kinds (_pdfr_kind, below).
+var _PDF_FK_NONE = 0;
+var _PDF_FK_STD  = 1;
+var _PDF_FK_TTF  = 2;
+var _PDF_FK_SET  = 3;
+var _PDF_TT_MAX_DEPTH = 8;                  # composite-glyph nesting
+var _PDF_TT_MAX_VISIT = 4096;               # glyphs one check may visit
+var _PDF_TT_MAX_LEN = 268435456;            # 256 MiB: a font no larger
+
+# Table indices in PdfTtf + 168.
+var _PDF_TT_HEAD = 0;
+var _PDF_TT_HHEA = 1;
+var _PDF_TT_MAXP = 2;
+var _PDF_TT_HMTX = 3;
+var _PDF_TT_LOCA = 4;
+var _PDF_TT_GLYF = 5;
+var _PDF_TT_CMAP = 6;
+var _PDF_TT_OS2  = 7;
+var _PDF_TT_POST = 8;
+var _PDF_TT_NAME = 9;
+var _PDF_TT_CVT  = 10;
+var _PDF_TT_FPGM = 11;
+var _PDF_TT_PREP = 12;
+
+# Big-endian reads. Every caller has range-checked (p + o, n) first.
+fn _pdft_u16(p, o): i64 { return load8(p + o) * 256 + load8(p + o + 1); }
+
+fn _pdft_s16(p, o): i64 {
+    var v = _pdft_u16(p, o);
+    if (v >= 32768) { return v - 65536; }
+    return v;
+}
+
+fn _pdft_u32(p, o): i64 { return _pdft_u16(p, o) * 65536 + _pdft_u16(p, o + 2); }
+
+# Big-endian writes into a buffer the caller sized.
+fn _pdft_w16(p, o, v): i64 {
+    store8(p + o, (v / 256) & 255);
+    store8(p + o + 1, v & 255);
+    return 0;
+}
+
+fn _pdft_w32(p, o, v): i64 {
+    _pdft_w16(p, o, (v / 65536) & 65535);
+    _pdft_w16(p, o + 2, v & 65535);
+    return 0;
+}
+
+# 1 when [off, off + n) lies inside [0, total). The subtraction form cannot
+# overflow, which `off + n > total` can.
+fn _pdft_in(total, off, n): i64 {
+    if (off < 0 || n < 0) { return 0; }
+    if (off > total) { return 0; }
+    if (n > total - off) { return 0; }
+    return 1;
+}
+
+# Offset and length of table `k` in a loaded font (0 / 0 when absent).
+fn _pdft_toff(f, k): i64 { return load64(f + 168 + k * 16); }
+fn _pdft_tlen(f, k): i64 { return load64(f + 168 + k * 16 + 8); }
+
+# Index of the table tagged `tag` (a u32), or 0 - 1 for one bayan does not read.
+fn _pdft_tag_index(tag): i64 {
+    if (tag == 1751474532) { return _PDF_TT_HEAD; }     # head
+    if (tag == 1751672161) { return _PDF_TT_HHEA; }     # hhea
+    if (tag == 1835104368) { return _PDF_TT_MAXP; }     # maxp
+    if (tag == 1752003704) { return _PDF_TT_HMTX; }     # hmtx
+    if (tag == 1819239265) { return _PDF_TT_LOCA; }     # loca
+    if (tag == 1735162214) { return _PDF_TT_GLYF; }     # glyf
+    if (tag == 1668112752) { return _PDF_TT_CMAP; }     # cmap
+    if (tag == 1330851634) { return _PDF_TT_OS2; }      # OS/2
+    if (tag == 1886352244) { return _PDF_TT_POST; }     # post
+    if (tag == 1851878757) { return _PDF_TT_NAME; }     # name
+    if (tag == 1668707360) { return _PDF_TT_CVT; }      # cvt (with its space)
+    if (tag == 1718642541) { return _PDF_TT_FPGM; }     # fpgm
+    if (tag == 1886545264) { return _PDF_TT_PREP; }     # prep
+    return 0 - 1;
+}
+
+# The four-character tag of table index `k`, for messages and the subset's
+# directory.
+fn _pdft_tag_name(k): i64 {
+    if (k == _PDF_TT_HEAD) { return "head"; }
+    if (k == _PDF_TT_HHEA) { return "hhea"; }
+    if (k == _PDF_TT_MAXP) { return "maxp"; }
+    if (k == _PDF_TT_HMTX) { return "hmtx"; }
+    if (k == _PDF_TT_LOCA) { return "loca"; }
+    if (k == _PDF_TT_GLYF) { return "glyf"; }
+    if (k == _PDF_TT_CMAP) { return "cmap"; }
+    if (k == _PDF_TT_OS2)  { return "OS/2"; }
+    if (k == _PDF_TT_POST) { return "post"; }
+    if (k == _PDF_TT_NAME) { return "name"; }
+    if (k == _PDF_TT_CVT)  { return "cvt "; }
+    if (k == _PDF_TT_FPGM) { return "fpgm"; }
+    if (k == _PDF_TT_PREP) { return "prep"; }
+    return "????";
+}
+
+# Refuse a font load: set the last-error mirror and answer 0.
+fn _pdft_fail(msg: cstring): i64 {
+    _pdf_err_msg = msg;
+    _pdf_err_pos = 0 - 1;
+    return 0;
+}
+
+# Refuse a font load naming table `k`: "font: the 'glyf' table <what>". The
+# message is built into `a` because it names a runtime value; a refused
+# allocation falls back to a static message without the tag.
+fn _pdft_fail_tab(a, k, what: cstring): i64 {
+    var wl = strlen(what);
+    var msg = alloc_via(a, wl + 32);
+    if (msg == 0) { return _pdft_fail("font: a table is malformed"); }
+    memcpy(msg, "font: the '", 11);
+    memcpy(msg + 11, _pdft_tag_name(k), 4);
+    memcpy(msg + 15, "' table ", 8);
+    memcpy(msg + 23, what, wl);
+    store8(msg + 23 + wl, 0);
+    _pdf_err_msg = msg;
+    _pdf_err_pos = 0 - 1;
+    return 0;
+}
+
+# Byte range of glyph `g`'s outline in the font, as an absolute offset (into
+# out16 + 0) and length (out16 + 8). load validated every loca entry, so this
+# cannot leave the glyf table.
+fn _pdft_glyph_range(f, g, out16): i64 {
+    var p = load64(f + 8);
+    var lo = _pdft_toff(f, _PDF_TT_LOCA);
+    var o0 = 0;
+    var o1 = 0;
+    if (load64(f + 48) == 0) {
+        o0 = _pdft_u16(p, lo + g * 2) * 2;
+        o1 = _pdft_u16(p, lo + g * 2 + 2) * 2;
+    } else {
+        o0 = _pdft_u32(p, lo + g * 4);
+        o1 = _pdft_u32(p, lo + g * 4 + 4);
+    }
+    store64(out16, _pdft_toff(f, _PDF_TT_GLYF) + o0);
+    store64(out16 + 8, o1 - o0);
+    return 0;
+}
+
+# Walk composite glyph `g`'s components. With `out` 0 it only checks them; with
+# `out` a byte buffer holding a copy of the glyph it rewrites each component's
+# glyph index through `map` (the subset's old -> new table). Returns the number
+# of components, 0 for a simple or empty glyph, or 0 - 1 for a malformed one.
+#
+# A component record is flags (u16), glyphIndex (u16), two arguments (bytes or
+# words, flag 0x0001) and an optional transform: one F2Dot14 (0x0008), two
+# (0x0040) or four (0x0080). MORE_COMPONENTS (0x0020) chains them.
+fn _pdft_components(f, g, out, map): i64 {
+    var r: i64[2];
+    _pdft_glyph_range(f, g, &r);
+    var off = load64(&r);
+    var n = load64(&r + 8);
+    if (n < 10) { return 0; }
+    var p = load64(f + 8);
+    if (_pdft_s16(p, off) >= 0) { return 0; }
+    var at = 10;
+    var count = 0;
+    while (1 == 1) {
+        if (4 > n - at) { return 0 - 1; }
+        var fl = _pdft_u16(p, off + at);
+        var gi = _pdft_u16(p, off + at + 2);
+        if (gi >= load64(f + 32)) { return 0 - 1; }
+        if (out != 0) { _pdft_w16(out, at + 2, _pdft_u16(map, gi * 2)); }
+        var sz = 4 + 2;
+        if ((fl & 1) != 0) { sz = 4 + 4; }
+        if ((fl & 8) != 0) { sz = sz + 2; }
+        elif ((fl & 64) != 0) { sz = sz + 4; }
+        elif ((fl & 128) != 0) { sz = sz + 8; }
+        if (sz > n - at) { return 0 - 1; }
+        at = at + sz;
+        count = count + 1;
+        if ((fl & 32) == 0) { return count; }
+    }
+    return 0 - 1;
+}
+
+# 1 when glyph `g` and everything it names are well-formed composites or plain
+# outlines, no deeper than _PDF_TT_MAX_DEPTH; else 0. Checked BEFORE a run is
+# shown, so a malformed font refuses the run and never half-assigns a subset.
+#
+# `budget` points at the visits left. A composite may name thousands of
+# components and each may be a composite, so a depth cap alone allows an
+# exponential walk; _PDF_TT_MAX_VISIT visits per glyph is far past any real
+# font (two or three levels, a handful of parts) and bounds the hostile one.
+fn _pdft_glyph_ok(f, g, depth, budget): i64 {
+    if (depth > _PDF_TT_MAX_DEPTH) { return 0; }
+    if (load64(budget) <= 0) { return 0; }
+    store64(budget, load64(budget) - 1);
+    var nc = _pdft_components(f, g, 0, 0);
+    if (nc < 0) { return 0; }
+    if (nc == 0) { return 1; }
+    var r: i64[2];
+    _pdft_glyph_range(f, g, &r);
+    var p = load64(f + 8);
+    var off = load64(&r);
+    var at = 10;
+    var i = 0;
+    while (i < nc) {
+        var fl = _pdft_u16(p, off + at);
+        if (_pdft_glyph_ok(f, _pdft_u16(p, off + at + 2), depth + 1, budget) == 0) { return 0; }
+        var sz = 6;
+        if ((fl & 1) != 0) { sz = 8; }
+        if ((fl & 8) != 0) { sz = sz + 2; }
+        elif ((fl & 64) != 0) { sz = sz + 4; }
+        elif ((fl & 128) != 0) { sz = sz + 8; }
+        at = at + sz;
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Choose the cmap subtable: (3,10) or (0,4) format 12 first, then (3,1) or any
+# (0,x) format 4. Writes {format, abs offset, length} into the font. 1 or 0.
+fn _pdft_pick_cmap(f, p, n): i64 {
+    var co = _pdft_toff(f, _PDF_TT_CMAP);
+    var cl = _pdft_tlen(f, _PDF_TT_CMAP);
+    if (cl < 4) { return 0; }
+    var ns = _pdft_u16(p, co + 2);
+    if (ns * 8 > cl - 4) { return 0; }
+    var best = 0;
+    var bfmt = 0;
+    var boff = 0;
+    var i = 0;
+    while (i < ns) {
+        var rec = co + 4 + i * 8;
+        var plat = _pdft_u16(p, rec);
+        var enc = _pdft_u16(p, rec + 2);
+        var so = _pdft_u32(p, rec + 4);
+        var rank = 0;
+        if (so <= cl - 2) {
+            var fmt = _pdft_u16(p, co + so);
+            if (fmt == 12) {
+                if ((plat == 3 && enc == 10) || (plat == 0 && (enc == 4 || enc == 6))) { rank = 4; }
+            } elif (fmt == 4) {
+                if (plat == 3 && enc == 1) { rank = 2; }
+                elif (plat == 0) { rank = 1; }
+            }
+            if (rank > best) { best = rank; bfmt = fmt; boff = co + so; }
+        }
+        i = i + 1;
+    }
+    if (best == 0) { return 0; }
+    var avail = (co + cl) - boff;
+    store64(f + 56, bfmt);
+    store64(f + 64, boff);
+    store64(f + 72, avail);
+    return 1;
+}
+
+# Check the chosen subtable's arrays fit and are ordered the way the lookups'
+# binary searches need. 1 or 0.
+fn _pdft_cmap_ok(f, p): i64 {
+    var so = load64(f + 64);
+    var sl = load64(f + 72);
+    if (load64(f + 56) == 12) {
+        if (sl < 16) { return 0; }
+        var ng = _pdft_u32(p, so + 12);
+        if (ng > (sl - 16) / 12) { return 0; }
+        var prev = 0 - 1;
+        var i = 0;
+        while (i < ng) {
+            var s = _pdft_u32(p, so + 16 + i * 12);
+            var e = _pdft_u32(p, so + 16 + i * 12 + 4);
+            if (s > e || s <= prev) { return 0; }
+            prev = e;
+            i = i + 1;
+        }
+        return 1;
+    }
+    if (sl < 14) { return 0; }
+    var seg2 = _pdft_u16(p, so + 6);
+    if (seg2 == 0 || (seg2 % 2) != 0) { return 0; }
+    if (16 + seg2 * 4 > sl) { return 0; }
+    var ns = seg2 / 2;
+    var pe = 0 - 1;
+    var k = 0;
+    while (k < ns) {
+        var en = _pdft_u16(p, so + 14 + k * 2);
+        var st = _pdft_u16(p, so + 16 + seg2 + k * 2);
+        if (en <= pe || st > en) { return 0; }
+        pe = en;
+        k = k + 1;
+    }
+    return 1;
+}
+
+# Codepoint -> glyph index through the chosen cmap, 0 when the font has none
+# (glyph 0 is .notdef, never a character). A glyph index past numGlyphs is 0 too.
+fn _pdft_gid(f, cp): i64 {
+    if (cp < 0) { return 0; }
+    var p = load64(f + 8);
+    var so = load64(f + 64);
+    var sl = load64(f + 72);
+    var g = 0;
+    if (load64(f + 56) == 12) {
+        var lo = 0;
+        var hi = _pdft_u32(p, so + 12) - 1;
+        while (lo <= hi) {
+            var mid = (lo + hi) / 2;
+            var r = so + 16 + mid * 12;
+            var s = _pdft_u32(p, r);
+            var e = _pdft_u32(p, r + 4);
+            if (cp < s) { hi = mid - 1; }
+            elif (cp > e) { lo = mid + 1; }
+            else { g = _pdft_u32(p, r + 8) + (cp - s); lo = hi + 1; }
+        }
+    } else {
+        if (cp > 65535) { return 0; }
+        var seg2 = _pdft_u16(p, so + 6);
+        var lo4 = 0;
+        var hi4 = seg2 / 2 - 1;
+        var seg = 0 - 1;
+        while (lo4 <= hi4) {
+            var m = (lo4 + hi4) / 2;
+            if (_pdft_u16(p, so + 14 + m * 2) < cp) { lo4 = m + 1; }
+            else { seg = m; hi4 = m - 1; }
+        }
+        if (seg < 0) { return 0; }
+        var start = _pdft_u16(p, so + 16 + seg2 + seg * 2);
+        if (cp < start) { return 0; }
+        var delta = _pdft_u16(p, so + 16 + seg2 * 2 + seg * 2);
+        var ro_at = 16 + seg2 * 3 + seg * 2;
+        var ro = _pdft_u16(p, so + ro_at);
+        if (ro == 0) {
+            g = (cp + delta) & 65535;
+        } else {
+            var ga = ro_at + ro + (cp - start) * 2;
+            if (_pdft_in(sl, ga, 2) == 0) { return 0; }
+            g = _pdft_u16(p, so + ga);
+            if (g != 0) { g = (g + delta) & 65535; }
+        }
+    }
+    if (g >= load64(f + 32)) { return 0; }
+    return g;
+}
+
+# Advance width of glyph `g` in font units.
+fn _pdft_adv(f, g): i64 {
+    var p = load64(f + 8);
+    var ho = _pdft_toff(f, _PDF_TT_HMTX);
+    var nhm = load64(f + 40);
+    if (g < nhm) { return _pdft_u16(p, ho + g * 4); }
+    return _pdft_u16(p, ho + (nhm - 1) * 4);
+}
+
+# Left side bearing of glyph `g`, 0 when the font's hmtx stops short of it.
+fn _pdft_lsb(f, g): i64 {
+    var p = load64(f + 8);
+    var ho = _pdft_toff(f, _PDF_TT_HMTX);
+    var hl = _pdft_tlen(f, _PDF_TT_HMTX);
+    var nhm = load64(f + 40);
+    var at = g * 4 + 2;
+    if (g >= nhm) { at = nhm * 4 + (g - nhm) * 2; }
+    if (_pdft_in(hl, at, 2) == 0) { return 0; }
+    return _pdft_s16(p, ho + at);
+}
+
+# Glyph advance in 1/1000 em, rounded — exactly the integer the /W array gives
+# the viewer, so a measurement here and the glyph's placement on the page agree.
+fn _pdft_w1000(f, g): i64 {
+    var up = load64(f + 24);
+    return (_pdft_adv(f, g) * 1000 + up / 2) / up;
+}
+
+# A font-unit value in 1/1000 em, rounded half away from zero.
+fn _pdft_em(f, v): i64 {
+    var up = load64(f + 24);
+    if (v < 0) { return 0 - ((0 - v) * 1000 + up / 2) / up; }
+    return (v * 1000 + up / 2) / up;
+}
+
+# The PostScript name (name ID 6), sanitised to the bytes a PDF name may hold
+# without escapes and capped at 63, or "BayanFont" when the font has none.
+fn _pdft_psname_a(a, f, p): Str {
+    var no = _pdft_toff(f, _PDF_TT_NAME);
+    var nl = _pdft_tlen(f, _PDF_TT_NAME);
+    var buf = alloc_via(a, 72);
+    if (buf == 0) { return 0; }
+    var w = 0;
+    if (nl >= 6) {
+        var cnt = _pdft_u16(p, no + 2);
+        var sto = _pdft_u16(p, no + 4);
+        if (cnt * 12 <= nl - 6) {
+            var i = 0;
+            while (i < cnt && w == 0) {
+                var rec = no + 6 + i * 12;
+                var plat = _pdft_u16(p, rec);
+                var nid = _pdft_u16(p, rec + 6);
+                var ln = _pdft_u16(p, rec + 8);
+                var so = sto + _pdft_u16(p, rec + 10);
+                if (nid == 6 && (plat == 1 || plat == 3) && _pdft_in(nl, so, ln) == 1) {
+                    var step = 1;
+                    var j0 = 0;
+                    if (plat == 3) { step = 2; j0 = 1; }
+                    var j = j0;
+                    while (j < ln && w < 63) {
+                        var c = load8(p + no + so + j);
+                        if (plat == 3 && load8(p + no + so + j - 1) != 0) { c = 0; }
+                        if (c > 32 && c < 127 && _pdfe_is_delim(c) == 0 && c != 35) {
+                            store8(buf + w, c);
+                            w = w + 1;
+                        }
+                        j = j + step;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    if (w == 0) {
+        memcpy(buf, "BayanFont", 9);
+        w = 9;
+    }
+    store8(buf + w, 0);
+    return str_new_a(a, buf, w);
+}
+
+# Load a TrueType (glyf) font from `bytes`, allocating its record through `a`.
+# The bytes are BORROWED and must outlive every document that shows the font.
+# Returns the font handle, or 0 with the reason in bayan_pdf_last_error().
+#
+# A font handle goes wherever a standard-14 face id does: bayan_pdf_text_font,
+# bayan_pdf_text_at, bayan_pdf_text_width, bayan_pdf_wrap, bayan_pdf_measure,
+# bayan_pdf_wrap_fit, bayan_pdf_fontset_add and the flow layer. Text shown in
+# it is UTF-8 and is embedded as described above this section.
+fn bayan_pdf_ttf_load_a(a, bytes: Str): i64 {
+    if (bytes == 0) { return _pdft_fail("font: null bytes"); }
+    var p = str_data(bytes);
+    var n = str_len(bytes);
+    if (p == 0 || n < 12) { return _pdft_fail("font: too short to be a TrueType font"); }
+    if (n > _PDF_TT_MAX_LEN) { return _pdft_fail("font: larger than the 256 MiB a font may be"); }
+    var ver = _pdft_u32(p, 0);
+    if (ver == 1330926671) {
+        return _pdft_fail("font: CFF-flavoured OpenType ('OTTO') is not supported; use a TrueType (glyf) font");
+    }
+    if (ver == 1953784678) {
+        return _pdft_fail("font: a TrueType collection ('ttcf') is not supported; extract one font from it");
+    }
+    if (ver != 65536 && ver != 1953658213) {
+        return _pdft_fail("font: not a TrueType font (unknown sfnt version)");
+    }
+    var nt = _pdft_u16(p, 4);
+    if (nt == 0) { return _pdft_fail("font: the table directory is empty"); }
+    if (nt * 16 > n - 12) { return _pdft_fail("font: the table directory runs past the end of the font"); }
+    var f = alloc_via(a, _PDF_TTF_SIZE);
+    if (f == 0) { return _pdft_fail("font: out of memory loading a font"); }
+    var z = 0;
+    while (z < _PDF_TTF_SIZE) { store64(f + z, 0); z = z + 8; }
+    store64(f + 8, p);
+    store64(f + 16, n);
+    store64(f + 160, a);
+    var i = 0;
+    while (i < nt) {
+        var rec = 12 + i * 16;
+        var k = _pdft_tag_index(_pdft_u32(p, rec));
+        if (k >= 0) {
+            var to = _pdft_u32(p, rec + 8);
+            var tl = _pdft_u32(p, rec + 12);
+            if (_pdft_in(n, to, tl) == 0) { return _pdft_fail_tab(a, k, "runs past the end of the font"); }
+            if (_pdft_tlen(f, k) == 0) {
+                store64(f + 168 + k * 16, to);
+                store64(f + 168 + k * 16 + 8, tl);
+            }
+        }
+        i = i + 1;
+    }
+    var need = 0;
+    while (need <= _PDF_TT_CMAP) {
+        if (_pdft_tlen(f, need) == 0) {
+            return _pdft_fail_tab(a, need,
+              "is missing (a TrueType font needs head, hhea, maxp, hmtx, loca, glyf and cmap)");
+        }
+        need = need + 1;
+    }
+
+    # head: magic, unitsPerEm, bbox, indexToLocFormat.
+    var ho = _pdft_toff(f, _PDF_TT_HEAD);
+    if (_pdft_tlen(f, _PDF_TT_HEAD) < 54) { return _pdft_fail_tab(a, _PDF_TT_HEAD, "is shorter than 54 bytes"); }
+    if (_pdft_u32(p, ho + 12) != 1594834165) { return _pdft_fail_tab(a, _PDF_TT_HEAD, "has a bad magic number"); }
+    var up = _pdft_u16(p, ho + 18);
+    if (up < 16 || up > 16384) { return _pdft_fail_tab(a, _PDF_TT_HEAD, "states unitsPerEm outside 16..16384"); }
+    store64(f + 24, up);
+    store64(f + 104, _pdft_s16(p, ho + 36));
+    store64(f + 112, _pdft_s16(p, ho + 38));
+    store64(f + 120, _pdft_s16(p, ho + 40));
+    store64(f + 128, _pdft_s16(p, ho + 42));
+    var lf = _pdft_s16(p, ho + 50);
+    if (lf != 0 && lf != 1) {
+        return _pdft_fail_tab(a, _PDF_TT_HEAD, "states an indexToLocFormat that is neither 0 nor 1");
+    }
+    store64(f + 48, lf);
+
+    # maxp: numGlyphs.
+    if (_pdft_tlen(f, _PDF_TT_MAXP) < 6) { return _pdft_fail_tab(a, _PDF_TT_MAXP, "is shorter than 6 bytes"); }
+    var ng = _pdft_u16(p, _pdft_toff(f, _PDF_TT_MAXP) + 4);
+    if (ng < 1) { return _pdft_fail_tab(a, _PDF_TT_MAXP, "states no glyphs"); }
+    store64(f + 32, ng);
+
+    # hhea: metrics and numberOfHMetrics.
+    var hh = _pdft_toff(f, _PDF_TT_HHEA);
+    if (_pdft_tlen(f, _PDF_TT_HHEA) < 36) { return _pdft_fail_tab(a, _PDF_TT_HHEA, "is shorter than 36 bytes"); }
+    var nhm = _pdft_u16(p, hh + 34);
+    if (nhm < 1 || nhm > ng) { return _pdft_fail_tab(a, _PDF_TT_HHEA, "states numberOfHMetrics outside 1..numGlyphs"); }
+    store64(f + 40, nhm);
+    store64(f + 80, _pdft_s16(p, hh + 4));
+    store64(f + 88, _pdft_s16(p, hh + 6));
+    store64(f + 96, _pdft_s16(p, hh + 4));
+    if (nhm * 4 > _pdft_tlen(f, _PDF_TT_HMTX)) {
+        return _pdft_fail_tab(a, _PDF_TT_HMTX, "is shorter than numberOfHMetrics needs");
+    }
+
+    # loca: every entry ordered and inside glyf, so no later read can leave it.
+    var lo = _pdft_toff(f, _PDF_TT_LOCA);
+    var ll = _pdft_tlen(f, _PDF_TT_LOCA);
+    var gl = _pdft_tlen(f, _PDF_TT_GLYF);
+    var esz = 2;
+    if (lf == 1) { esz = 4; }
+    if ((ng + 1) * esz > ll) { return _pdft_fail_tab(a, _PDF_TT_LOCA, "is shorter than numGlyphs + 1 entries"); }
+    var prev = 0;
+    var g = 0;
+    while (g <= ng) {
+        var v = 0;
+        if (lf == 0) { v = _pdft_u16(p, lo + g * 2) * 2; }
+        else { v = _pdft_u32(p, lo + g * 4); }
+        if (v < prev || v > gl) {
+            return _pdft_fail_tab(a, _PDF_TT_LOCA, "has an entry out of order or past the 'glyf' table");
+        }
+        prev = v;
+        g = g + 1;
+    }
+
+    # cmap: a Unicode subtable bayan can read, its arrays inside the table.
+    if (_pdft_pick_cmap(f, p, n) == 0) {
+        return _pdft_fail_tab(a, _PDF_TT_CMAP, "has no Unicode subtable in format 4 or 12");
+    }
+    if (_pdft_cmap_ok(f, p) == 0) {
+        return _pdft_fail_tab(a, _PDF_TT_CMAP, "subtable is truncated or out of order");
+    }
+
+    # OS/2 (optional): the embedding licence, the cap height.
+    var oo = _pdft_toff(f, _PDF_TT_OS2);
+    var ol = _pdft_tlen(f, _PDF_TT_OS2);
+    if (ol >= 10) {
+        var fs = _pdft_u16(p, oo + 8);
+        if ((fs & 15) == 2) {
+            return _pdft_fail("font: its licence forbids embedding (OS/2 fsType 0x0002, restricted)");
+        }
+        if ((fs & 256) != 0) {
+            return _pdft_fail("font: its licence forbids subsetting (OS/2 fsType 0x0100)");
+        }
+        if ((fs & 512) != 0) {
+            return _pdft_fail("font: its licence allows bitmap embedding only (OS/2 fsType 0x0200)");
+        }
+        if (ol >= 90 && _pdft_u16(p, oo) >= 2) {
+            var ch = _pdft_s16(p, oo + 88);
+            if (ch > 0) { store64(f + 96, ch); }
+        }
+    }
+
+    # post (optional): the italic angle and fixed pitch.
+    var po = _pdft_toff(f, _PDF_TT_POST);
+    if (_pdft_tlen(f, _PDF_TT_POST) >= 16) {
+        var ia = _pdft_u32(p, po + 4);
+        if (ia >= 2147483648) { ia = ia - 4294967296; }
+        store64(f + 136, ia);
+        if (_pdft_u32(p, po + 12) != 0) { store64(f + 144, 1); }
+    }
+
+    var ps = _pdft_psname_a(a, f, p);
+    if (ps == 0) { return _pdft_fail("font: out of memory loading a font"); }
+    store64(f + 152, ps);
+    store64(f, _PDF_TTF_MAGIC);
+    return f;
+}
+
+# Load a TrueType font on the default allocator. See bayan_pdf_ttf_load_a.
+fn bayan_pdf_ttf_load(bytes: Str): i64 {
+    return bayan_pdf_ttf_load_a(default_alloc(), bytes);
+}
+
+# 1 when `f` is a loaded TrueType font handle.
+fn _pdft_is(f): i64 {
+    if (f < 65536) { return 0; }
+    if (load64(f) != _PDF_TTF_MAGIC) { return 0; }
+    return 1;
+}
+
+# Glyph count of a loaded font, or 0 for anything else.
+fn bayan_pdf_ttf_glyph_count(f): i64 {
+    if (_pdft_is(f) == 0) { return 0; }
+    return load64(f + 32);
+}
+
+# unitsPerEm of a loaded font, or 0 for anything else.
+fn bayan_pdf_ttf_units_per_em(f): i64 {
+    if (_pdft_is(f) == 0) { return 0; }
+    return load64(f + 24);
 }
 
 # === _pdfo_ — the PdfObj object-cell model ===================================
@@ -4330,20 +5201,36 @@ enum PdfError {
 #                  so one 15 MB stream named by 128 page references cost one
 #                  inflate and 128 scans (11.6 s from a 15.8 KB file); the walk
 #                  allows 1M references, and only this bound holds by the bytes.
-var _PDF_DOC_SIZE = 208;
+#   +208 wrerrs    diagnostics recorded BY the writer's own output calls
+#                  (bayan_pdf_to_bytes_a, bayan_pdf_write_file), which are
+#                  re-evaluated on every call. err_count - wrerrs is what the
+#                  document's CONTENT recorded, and from 1.11.2 a document whose
+#                  content recorded one is not written unless the caller said
+#                  so (bayan_pdf_set_allow_errors).
+#   +216 subst     the codepoint shown in place of one no font can show, or 0
+#                  for "refuse" (the default; bayan_pdf_set_substitute)
+#   +224 nsubst    how many codepoints were shown as `subst` (1.11.2)
+var _PDF_DOC_SIZE = 232;
 
-# PdfPage (64) — one page, SHARED. The reader fills `dict`; the writer fills
+# PdfPage (88) — one page, SHARED. The reader fills `dict`; the writer fills
 # `dict` + `content`. That sharing is what makes bayan_pdf_page_count /
 # _page / _page_dict / _page_number / _page_media_box ONE implementation each.
 #   +0 doc  +8 num  +16 dict  +24 content(sb*)  +32 fonts(vec<i64>)
 #   +40 in_text  +48 gdepth  +56 index
-var _PDF_PAGE_SIZE = 64;
+#   +64 tfont   the font handle the last bayan_pdf_text_font selected: a
+#               standard-14 id, a TrueType font or a font set (1.11.2)
+#   +72 tsize   its size in mpt
+#   +80 tsel    the CONCRETE font the last `Tf` in this text object named, or
+#               0 - 1 for none, so a font set switches faces only when it must
+var _PDF_PAGE_SIZE = 88;
 
-# PdfFont (40) — one document-scoped standard-14 font resource.
+# PdfFont (48) — one document-scoped font resource.
 #   +0 std_id  +8 objnum  +16 resname(Str*)  +24 ref cell  +32 resname(cstring)
+#   +40 emb    0 for a standard-14 face; a PdfEmb* for a TrueType font (1.11.2),
+#              whose std_id is then 0 - 1
 # +32 is the NUL-terminated buffer _pdfc_resname_a built, which the Str at +16
 # borrows; it is what a `key: cstring` parameter is given (1.5.11).
-var _PDF_FONT_SIZE = 40;
+var _PDF_FONT_SIZE = 48;
 
 # PdfObjStm (32) — one decoded /Type /ObjStm container.
 #   +0 container  +8 data(Str*)  +16 first  +24 index(vec<i64>, 2n entries)
@@ -4356,6 +5243,7 @@ var _PDF_F_SEALED   = 2;
 var _PDF_F_ID_SET   = 4;
 var _PDF_F_ENCRYPT  = 8;
 var _PDF_F_WALKED   = 16;
+var _PDF_F_ALLOW_ERR = 32;   # write a document whose content recorded an error (1.11.2)
 
 # The four page-tree attributes PDF 32000-1 Table 30 marks inheritable. A
 # reader that reads only the /Page dict reports "missing /MediaBox" on a large
@@ -6063,6 +6951,9 @@ fn _pdfp_page_new_a(a, doc, dict, num, index): i64 {
     store64(pg + 40, 0);
     store64(pg + 48, 0);
     store64(pg + 56, index);
+    store64(pg + 64, 0);
+    store64(pg + 72, 0);
+    store64(pg + 80, 0 - 1);
     return pg;
 }
 
@@ -7018,6 +7909,9 @@ fn bayan_pdf_add_page(doc, w_mpt, h_mpt): i64 {
     store64(pg + 40, 0);                              # in_text
     store64(pg + 48, 0);                              # gdepth
     store64(pg + 56, vec_len(pages));
+    store64(pg + 64, 0);                              # tfont: Helvetica until set
+    store64(pg + 72, 0);                              # tsize
+    store64(pg + 80, 0 - 1);                          # tsel: no Tf yet
     if (vec_push_a(a, pages, pg) < 0) {
         _pdfe_doc_err(doc, "out of memory adding a page", 0 - 1);
         return 0;
@@ -7038,11 +7932,16 @@ fn bayan_pdf_add_page(doc, w_mpt, h_mpt): i64 {
 #
 # PdfFont is 40 bytes: {std_id@0, objnum@8, resname Str*@16, ref cell@24,
 # resname cstring@32}.
+#
+# A TrueType font handle (1.11.2) registers the same way, keyed on the handle:
+# its PdfFont has std_id 0 - 1 and a PdfEmb at + 40 recording the glyphs this
+# document shows, which _pdfw_build_tree turns into the embedded subset.
 fn bayan_pdf_use_font(doc, pg, font_id): Str {
     if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return _pdfo_empty_bytes(); }
     if (pg == 0)            { return _pdfo_empty_bytes(); }
     if (load64(pg) != doc)  { return _pdfo_empty_bytes(); }
-    if (font_id < 0 || font_id >= PDF_FONT_COUNT) {
+    var kind = _pdfr_kind(font_id);
+    if (kind != _PDF_FK_STD && kind != _PDF_FK_TTF) {
         _pdfe_doc_err(doc, "unknown standard-14 font id", 0 - 1);
         return _pdfo_empty_bytes();
     }
@@ -7057,9 +7956,21 @@ fn bayan_pdf_use_font(doc, pg, font_id): Str {
     while (i < n) {
         var cand = vec_get(fonts, i);
         if (cand != 0) {
-            if (load64(cand) == font_id) { f = cand; break; }
+            if (kind == _PDF_FK_STD) {
+                if (load64(cand) == font_id) { f = cand; break; }
+            } elif (load64(cand) < 0) {
+                if (load64(load64(cand + 40)) == font_id) { f = cand; break; }
+            }
         }
         i = i + 1;
+    }
+    var emb = 0;
+    if (f == 0 && kind == _PDF_FK_TTF) {
+        emb = _pdft_emb_new_a(a, font_id);
+        if (emb == 0) {
+            _pdfe_doc_err(doc, "out of memory registering a font", 0 - 1);
+            return _pdfo_empty_bytes();
+        }
     }
     if (f == 0) {
         var k = load64(doc + 152);
@@ -7077,10 +7988,12 @@ fn bayan_pdf_use_font(doc, pg, font_id): Str {
             return _pdfo_empty_bytes();
         }
         store64(f,      font_id);
+        if (emb != 0) { store64(f, 0 - 1); }
         store64(f + 8,  0);
         store64(f + 16, nm);
         store64(f + 24, ref);
         store64(f + 32, cs);
+        store64(f + 40, emb);
         if (vec_push_a(a, fonts, f) < 0) {
             _pdfe_doc_err(doc, "out of memory registering a font", 0 - 1);
             return _pdfo_empty_bytes();
@@ -7128,6 +8041,7 @@ fn bayan_pdf_text_begin(pg): i64 {
     if (_pdfc_need_text(pg, 0) == 0) { return 0 - 1; }
     if (_pdfc_op0(pg, "BT") != 0) { return 0 - 1; }
     store64(pg + 40, 1);
+    store64(pg + 80, 0 - 1);          # a font set re-selects its faces per text object
     return 0;
 }
 
@@ -7145,16 +8059,27 @@ fn bayan_pdf_text_end(pg): i64 {
 # Select a face and size: `/Fk <size> Tf`. Registers the face on the document
 # and in this page's /Resources /Font as a side effect, so a caller can never
 # emit a Tf that names a resource the page does not declare.
+#
+# `font_id` may be a TrueType font or a font set (1.11.2). A set selects no
+# face here: each run shown in it emits the `Tf` of the member that shows it.
 fn bayan_pdf_text_font(pg, font_id, size_mpt): i64 {
     var doc = _pdfc_page_doc(pg);
     if (doc == 0) { return 0 - 1; }
     if (_pdfc_need_text(pg, 1) == 0) { return 0 - 1; }
-    if (font_id < 0 || font_id >= PDF_FONT_COUNT) {
+    var kind = _pdfr_kind(font_id);
+    if (kind == _PDF_FK_NONE) {
         return _pdfc_fail(pg, "unknown standard-14 font id");
     }
     if (size_mpt <= 0) {
         return _pdfc_fail(pg, "font size must be a positive number of milli-points");
     }
+    store64(pg + 64, font_id);
+    store64(pg + 72, size_mpt);
+    if (kind == _PDF_FK_SET) {
+        store64(pg + 80, 0 - 1);
+        return 0;
+    }
+    store64(pg + 80, font_id);
     var name = bayan_pdf_use_font(doc, pg, font_id);
     if (str_len(name) == 0) { return 0 - 1; }
     var a  = load64(doc + 16);
@@ -7240,6 +8165,17 @@ fn _pdfc_encode_a(doc, s: Str): Str {
     }
     var enc = bayan_pdf_winansi_a(load64(doc + 16), s, PDF_WINANSI_STRICT, 0);
     if (enc == 0) {
+        # The document's substitute (1.11.2), when it has one WinAnsi can show,
+        # stands in for each codepoint the encoding has no byte for.
+        var sub = _pdfg_cp_to_winansi(load64(doc + 216));
+        if (load64(doc + 216) != 0 && sub >= 32) {
+            var st[16];
+            enc = bayan_pdf_winansi_sub_a(load64(doc + 16), s, sub, &st);
+            if (enc != 0) {
+                store64(doc + 224, load64(doc + 224) + load64(&st));
+                return enc;
+            }
+        }
         var msg = _pdf_err_msg;
         if (msg == 0) { msg = "text cannot be encoded as WinAnsi"; }
         _pdfe_doc_err(doc, msg, _pdf_err_pos);
@@ -7250,12 +8186,16 @@ fn _pdfc_encode_a(doc, s: Str): Str {
 
 # Show a text run: `( ... ) Tj`. 0 - 1 outside BT..ET, on an embedded newline,
 # or on a codepoint WinAnsi cannot represent.
+#
+# In a TrueType font or a font set (1.11.2) the run is shown by _pdfr_show: a
+# codepoint no font in it has is refused the same way, naming the codepoint.
 fn bayan_pdf_text_show(pg, s: Str): i64 {
     var doc = _pdfc_page_doc(pg);
     if (doc == 0) { return 0 - 1; }
     # Checked here rather than through _pdfc_need_text so the message names the
     # operator: the test suite pins this exact string.
     if (load64(pg + 40) == 0) { return _pdfc_fail(pg, "show-text outside BT..ET"); }
+    if (_pdfr_kind(load64(pg + 64)) != _PDF_FK_STD) { return _pdfr_show(pg, s, 0); }
     var enc = _pdfc_encode_a(doc, s);
     if (enc == 0) { return 0 - 1; }
     var a  = load64(doc + 16);
@@ -7276,6 +8216,7 @@ fn bayan_pdf_text_show_line(pg, s: Str): i64 {
     var doc = _pdfc_page_doc(pg);
     if (doc == 0) { return 0 - 1; }
     if (load64(pg + 40) == 0) { return _pdfc_fail(pg, "show-text outside BT..ET"); }
+    if (_pdfr_kind(load64(pg + 64)) != _PDF_FK_STD) { return _pdfr_show(pg, s, 1); }
     var enc = _pdfc_encode_a(doc, s);
     if (enc == 0) { return 0 - 1; }
     var a  = load64(doc + 16);
@@ -7333,6 +8274,7 @@ fn bayan_pdf_grestore(pg): i64 {
     }
     if (_pdfc_op0(pg, "Q") != 0) { return 0 - 1; }
     store64(pg + 48, load64(pg + 48) - 1);
+    store64(pg + 80, 0 - 1);          # Q may restore an earlier font
     return 0;
 }
 
@@ -8841,6 +9783,888 @@ fn bayan_pdf_extract_text(doc): Str {
     return bayan_pdf_extract_text_a(default_alloc(), doc);
 }
 
+# === _pdfr_ — font handles, font sets, resolution, measurement (1.11.2) ======
+#
+# A `font` argument is one of three things, told apart here:
+#   - a standard-14 face id, 0..13 (PDF_FONT_*): WinAnsi text, as since 1.5.0;
+#   - a TrueType font from bayan_pdf_ttf_load: UTF-8 text, embedded;
+#   - a font SET from bayan_pdf_fontset_new: an ordered list of the other two.
+#     Each codepoint is shown in the first member that has a glyph for it, so a
+#     run moves to the next font only for the glyphs the first one lacks. One
+#     font covering Latin, symbols and CJK is rarely practical; a set is how a
+#     report puts `✓ login → 日本語` on one line.
+# A codepoint no member has is refused, loudly, unless the document has a
+# substitute (bayan_pdf_set_substitute).
+
+# Which kind of font handle `font` is. A value below 65536 that is not a face
+# id is no handle (no heap pointer is that small), so it is never dereferenced.
+fn _pdfr_kind(font): i64 {
+    if (font >= 0 && font < PDF_FONT_COUNT) { return _PDF_FK_STD; }
+    if (font < 65536) { return _PDF_FK_NONE; }
+    var m = load64(font);
+    if (m == _PDF_TTF_MAGIC) { return _PDF_FK_TTF; }
+    if (m == _PDF_FSET_MAGIC) { return _PDF_FK_SET; }
+    return _PDF_FK_NONE;
+}
+
+# A new, empty font set allocated through `a`. 0 on OOM.
+fn bayan_pdf_fontset_new_a(a): i64 {
+    var s = alloc_via(a, _PDF_FSET_SIZE);
+    if (s == 0) { return 0; }
+    var i = 0;
+    while (i < _PDF_FSET_SIZE) { store64(s + i, 0); i = i + 8; }
+    store64(s, _PDF_FSET_MAGIC);
+    return s;
+}
+
+# A new, empty font set on the default allocator.
+fn bayan_pdf_fontset_new(): i64 { return bayan_pdf_fontset_new_a(default_alloc()); }
+
+# Append `font` (a standard-14 id or a TrueType font, not another set) to the
+# set. 0, or 0 - 1 for a bad set, a bad font or a full set (16 members).
+fn bayan_pdf_fontset_add(set, font): i64 {
+    if (_pdfr_kind(set) != _PDF_FK_SET) { return 0 - 1; }
+    var k = _pdfr_kind(font);
+    if (k != _PDF_FK_STD && k != _PDF_FK_TTF) { return 0 - 1; }
+    var n = load64(set + 8);
+    if (n >= _PDF_FSET_MAX) { return 0 - 1; }
+    store64(set + 16 + n * 8, font);
+    store64(set + 8, n + 1);
+    return 0;
+}
+
+# 1 when the standard-14 face can show `cp`: it has a WinAnsi byte and is not
+# a control character.
+fn _pdfr_std_has(cp): i64 {
+    if (cp < 32) { return 0; }
+    if (_pdfg_cp_to_winansi(cp) < 32) { return 0; }
+    return 1;
+}
+
+# 1 when the CONCRETE font (a face id or a TrueType font) has a glyph for `cp`.
+fn _pdfr_has1(font, cp): i64 {
+    var k = _pdfr_kind(font);
+    if (k == _PDF_FK_STD) { return _pdfr_std_has(cp); }
+    if (k == _PDF_FK_TTF) {
+        if (_pdft_gid(font, cp) > 0) { return 1; }
+    }
+    return 0;
+}
+
+# The concrete font that shows `cp` in `font`: `font` itself, or a set's first
+# member with the glyph. 0 - 1 when none has it (0 is Helvetica, a real font).
+fn _pdfr_pick(font, cp): i64 {
+    var k = _pdfr_kind(font);
+    if (k == _PDF_FK_STD || k == _PDF_FK_TTF) {
+        if (_pdfr_has1(font, cp) == 1) { return font; }
+        return 0 - 1;
+    }
+    if (k != _PDF_FK_SET) { return 0 - 1; }
+    var n = load64(font + 8);
+    var i = 0;
+    while (i < n) {
+        var m = load64(font + 16 + i * 8);
+        if (_pdfr_has1(m, cp) == 1) { return m; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# True when `font` (any handle) can show the codepoint `cp`: a face id when
+# WinAnsi has it, a TrueType font when its cmap maps it, a set when any member
+# can. False for anything else.
+fn bayan_pdf_font_has(font, cp): bool {
+    if (_pdfr_pick(font, cp) < 0) { return false; }
+    return true;
+}
+
+# Width of `cp` in the CONCRETE font that shows it, 1/1000 em.
+fn _pdfr_w1(font, cp): i64 {
+    if (_pdfr_kind(font) == _PDF_FK_STD) { return _pdff_width(font, _pdfg_cp_to_winansi(cp)); }
+    return _pdft_w1000(font, _pdft_gid(font, cp));
+}
+
+# Width of `cp` in `font` (any handle), 1/1000 em, or 0 - 1 when nothing in it
+# has the glyph.
+fn _pdfr_cpw(font, cp): i64 {
+    var c = _pdfr_pick(font, cp);
+    if (c < 0) { return 0 - 1; }
+    return _pdfr_w1(c, cp);
+}
+
+# Width of `cp`, and for a codepoint no font has the width of '?' — what the
+# lenient measurers (bayan_pdf_text_width, bayan_pdf_wrap, wrap_fit) count it as,
+# since the show refuses it or shows a substitute in its place.
+fn _pdfr_cpw_lenient(font, cp): i64 {
+    var w = _pdfr_cpw(font, cp);
+    if (w >= 0) { return w; }
+    w = _pdfr_cpw(font, 63);
+    if (w < 0) { return 0; }
+    return w;
+}
+
+# Sum of the UTF-8 run's widths in 1/1000 em. `strict` 1 answers 0 - 1 for a
+# codepoint no font has or for malformed UTF-8; 0 counts each as '?'.
+fn _pdfr_run_w(font, p, n, strict): i64 {
+    var sum = 0;
+    var dec[16];
+    var i = 0;
+    while (i < n) {
+        var used = 1;
+        var w = 0;
+        if (_pdfg_utf8_next(p, n, i, &dec) == 0) {
+            if (strict == 1) { return 0 - 1; }
+            w = _pdfr_cpw_lenient(font, 63);
+        } else {
+            used = load64(&dec + 8);
+            if (strict == 1) {
+                w = _pdfr_cpw(font, load64(&dec));
+                if (w < 0) { return 0 - 1; }
+            } else {
+                w = _pdfr_cpw_lenient(font, load64(&dec));
+            }
+        }
+        sum = sum + w;
+        i = i + used;
+    }
+    return sum;
+}
+
+# Width of the UTF-8 text `s` in `font` (any handle) at `size_mpt`, in mpt.
+# 0 - 1 when a codepoint in it has no glyph in the font (or set), when the text
+# is not UTF-8, or when `font` is not a font. The same widths the page uses:
+# the standard-14 metrics, or a TrueType advance rounded to the 1/1000 em the
+# /W array states.
+fn bayan_pdf_measure(font, size_mpt, s: Str): i64 {
+    if (_pdfr_kind(font) == _PDF_FK_NONE) { return 0 - 1; }
+    if (s == 0) { return 0; }
+    var sum = _pdfr_run_w(font, str_data(s), str_len(s), 1);
+    if (sum < 0) { return 0 - 1; }
+    if (size_mpt <= 0 || sum == 0) { return 0; }
+    var r = _pdfe_muldiv(sum, size_mpt, 1000);
+    if (r < 0) { return 0 - 1; }
+    return r;
+}
+
+# --- the per-document subset of one TrueType font ----------------------------
+
+# PdfEmb (40) — what one document showed of one TrueType font.
+#   +0  ttf   the PdfTtf
+#   +8  map   2 bytes per glyph of the font: its number in the subset, 0 when
+#             unused (glyph 0 is .notdef, which is always subset glyph 0)
+#   +16 olds  vec: subset glyph -> the font's glyph
+#   +24 unis  vec: subset glyph -> the codepoint shown with it, 0 for none
+#             (a composite's component nothing maps)
+#   +32 a     the document's allocator
+#   +40 alias vec of {font glyph, codepoint, subset glyph} triples: a glyph a
+#             font maps from two codepoints (U+FB01 and a private-use one,
+#             say) is numbered once per codepoint, each number its own entry
+#             in the subset with the same outline, so each /ToUnicode line
+#             names the codepoint actually shown and extraction is exact
+
+# A new subset record for `f` in a document allocating through `a`. 0 on OOM.
+fn _pdft_emb_new_a(a, f): i64 {
+    var e = alloc_via(a, _PDF_EMB_SIZE);
+    if (e == 0) { return 0; }
+    var nb = load64(f + 32) * 2;
+    var map = alloc_via(a, nb + 8);
+    var olds = vec_new_a(a);
+    var unis = vec_new_a(a);
+    var alias = vec_new_a(a);
+    if (map == 0 || olds == 0 || unis == 0 || alias == 0) { return 0; }
+    var i = 0;
+    while (i < nb + 8) { store64(map + i, 0); i = i + 8; }
+    if (vec_push_a(a, olds, 0) < 0) { return 0; }
+    if (vec_push_a(a, unis, 0) < 0) { return 0; }
+    store64(e, f);
+    store64(e + 8, map);
+    store64(e + 16, olds);
+    store64(e + 24, unis);
+    store64(e + 32, a);
+    store64(e + 40, alias);
+    return e;
+}
+
+# The subset number of font glyph `g` shown for `cp` when that glyph's first
+# number names another codepoint: an earlier alias, or a new entry. 0 - 1 on
+# OOM or past 65,535 glyphs.
+fn _pdft_alias(e, g, cp): i64 {
+    var al = load64(e + 40);
+    var n = vec_len(al);
+    var i = 0;
+    while (i < n) {
+        if (vec_get(al, i) == g && vec_get(al, i + 1) == cp) { return vec_get(al, i + 2); }
+        i = i + 3;
+    }
+    var olds = load64(e + 16);
+    var k = vec_len(olds);
+    if (k >= 65535) { return 0 - 1; }
+    var a = load64(e + 32);
+    if (vec_push_a(a, olds, g) < 0) { return 0 - 1; }
+    if (vec_push_a(a, load64(e + 24), cp) < 0) { return 0 - 1; }
+    if (vec_push_a(a, al, g) < 0) { return 0 - 1; }
+    if (vec_push_a(a, al, cp) < 0) { return 0 - 1; }
+    if (vec_push_a(a, al, k) < 0) { return 0 - 1; }
+    return k;
+}
+
+# Number glyph `g` (shown for `cp`, or 0 for a component) in the subset, with
+# every component of a composite after it. Returns the subset number, or 0 - 1
+# on OOM or past 65,535 glyphs. The glyph was checked by _pdft_glyph_ok, so the
+# component walk here cannot leave the glyph.
+fn _pdft_assign(e, g, cp, depth): i64 {
+    if (g == 0) { return 0; }
+    var map = load64(e + 8);
+    var cur = _pdft_u16(map, g * 2);
+    var unis = load64(e + 24);
+    if (cur != 0) {
+        if (cp == 0) { return cur; }
+        var had = vec_get(unis, cur);
+        if (had == 0) { vec_set(unis, cur, cp); }
+        elif (had != cp) { return _pdft_alias(e, g, cp); }
+        return cur;
+    }
+    var olds = load64(e + 16);
+    var n = vec_len(olds);
+    if (n >= 65535) { return 0 - 1; }
+    var a = load64(e + 32);
+    if (vec_push_a(a, olds, g) < 0) { return 0 - 1; }
+    if (vec_push_a(a, unis, cp) < 0) { return 0 - 1; }
+    _pdft_w16(map, g * 2, n);
+    if (depth >= _PDF_TT_MAX_DEPTH) { return n; }
+    var f = load64(e);
+    var nc = _pdft_components(f, g, 0, 0);
+    if (nc <= 0) { return n; }
+    var r: i64[2];
+    _pdft_glyph_range(f, g, &r);
+    var p = load64(f + 8);
+    var off = load64(&r);
+    var at = 10;
+    var i = 0;
+    while (i < nc) {
+        var fl = _pdft_u16(p, off + at);
+        if (_pdft_assign(e, _pdft_u16(p, off + at + 2), 0, depth + 1) < 0) { return 0 - 1; }
+        var sz = 6;
+        if ((fl & 1) != 0) { sz = 8; }
+        if ((fl & 8) != 0) { sz = sz + 2; }
+        elif ((fl & 64) != 0) { sz = sz + 4; }
+        elif ((fl & 128) != 0) { sz = sz + 8; }
+        at = at + sz;
+        i = i + 1;
+    }
+    return n;
+}
+
+# Sum of the big-endian u32 words of buf[0, n), n a multiple of 4, mod 2^32: a
+# TrueType table checksum.
+fn _pdft_csum(buf, n): i64 {
+    var s = 0;
+    var i = 0;
+    while (i < n) {
+        s = (s + _pdft_u32(buf, i)) & 4294967295;
+        i = i + 4;
+    }
+    return s;
+}
+
+# The subset font program: the glyphs `e` numbered, every component remapped,
+# in a new sfnt with each checksum recomputed. A Str through `a`, or 0 on OOM.
+#
+# Tables, in the directory's tag order: cvt, fpgm (copied when the font has
+# them), glyf, head (checkSumAdjustment recomputed, long loca), hhea
+# (numberOfHMetrics = the subset's count), hmtx, loca, maxp (numGlyphs), post
+# (format 3: the angle, the underline and the pitch, no names), prep (copied).
+# No cmap: a CIDFontType2 with /CIDToGIDMap /Identity reaches its glyphs by
+# number, and the /ToUnicode CMap carries the text.
+fn _pdft_subset_a(a, e): Str {
+    var f = load64(e);
+    var p = load64(f + 8);
+    var olds = load64(e + 16);
+    var map = load64(e + 8);
+    var ng = vec_len(olds);
+    var r: i64[2];
+    var gsz = 0;
+    var i = 0;
+    while (i < ng) {
+        _pdft_glyph_range(f, vec_get(olds, i), &r);
+        gsz = gsz + ((load64(&r + 8) + 3) / 4) * 4;
+        i = i + 1;
+    }
+    var mlen = _pdft_tlen(f, _PDF_TT_MAXP);
+    if (mlen > 32) { mlen = 32; }
+    # The output tables in tag order: {table id, length}.
+    var ids: i64[10];
+    var lens: i64[10];
+    var nt = 0;
+    var order: i64[10];
+    store64(&order,      _PDF_TT_CVT);
+    store64(&order + 8,  _PDF_TT_FPGM);
+    store64(&order + 16, _PDF_TT_GLYF);
+    store64(&order + 24, _PDF_TT_HEAD);
+    store64(&order + 32, _PDF_TT_HHEA);
+    store64(&order + 40, _PDF_TT_HMTX);
+    store64(&order + 48, _PDF_TT_LOCA);
+    store64(&order + 56, _PDF_TT_MAXP);
+    store64(&order + 64, _PDF_TT_POST);
+    store64(&order + 72, _PDF_TT_PREP);
+    var k = 0;
+    while (k < 10) {
+        var id = load64(&order + k * 8);
+        var ln = 0;
+        if (id == _PDF_TT_GLYF) { ln = gsz; }
+        elif (id == _PDF_TT_HEAD) { ln = 54; }
+        elif (id == _PDF_TT_HHEA) { ln = 36; }
+        elif (id == _PDF_TT_HMTX) { ln = ng * 4; }
+        elif (id == _PDF_TT_LOCA) { ln = (ng + 1) * 4; }
+        elif (id == _PDF_TT_MAXP) { ln = mlen; }
+        elif (id == _PDF_TT_POST) { ln = 32; }
+        else { ln = _pdft_tlen(f, id); }
+        if (ln > 0) {
+            store64(&ids + nt * 8, id);
+            store64(&lens + nt * 8, ln);
+            nt = nt + 1;
+        }
+        k = k + 1;
+    }
+    var total = 12 + nt * 16;
+    var offs: i64[10];
+    k = 0;
+    while (k < nt) {
+        store64(&offs + k * 8, total);
+        total = total + ((load64(&lens + k * 8) + 3) / 4) * 4;
+        k = k + 1;
+    }
+    var buf = alloc_via(a, total + 8);
+    if (buf == 0) { return 0; }
+    var z = 0;
+    while (z < total + 8) { store64(buf + z, 0); z = z + 8; }
+    var head_at = 0;
+    k = 0;
+    while (k < nt) {
+        var id2 = load64(&ids + k * 8);
+        var o = load64(&offs + k * 8);
+        if (id2 == _PDF_TT_GLYF) {
+            var gl = o;
+            var lo = 0;
+            # loca is written alongside: find its offset in the directory.
+            var m = 0;
+            while (m < nt) {
+                if (load64(&ids + m * 8) == _PDF_TT_LOCA) { lo = load64(&offs + m * 8); }
+                m = m + 1;
+            }
+            var pos = 0;
+            var j = 0;
+            while (j < ng) {
+                _pdft_glyph_range(f, vec_get(olds, j), &r);
+                var gn = load64(&r + 8);
+                _pdft_w32(buf, lo + j * 4, pos);
+                if (gn > 0) {
+                    memcpy(buf + gl + pos, p + load64(&r), gn);
+                    _pdft_components(f, vec_get(olds, j), buf + gl + pos, map);
+                }
+                pos = pos + ((gn + 3) / 4) * 4;
+                j = j + 1;
+            }
+            _pdft_w32(buf, lo + ng * 4, pos);
+        } elif (id2 == _PDF_TT_HEAD) {
+            memcpy(buf + o, p + _pdft_toff(f, _PDF_TT_HEAD), 54);
+            _pdft_w32(buf, o + 8, 0);
+            _pdft_w16(buf, o + 50, 1);
+            head_at = o;
+        } elif (id2 == _PDF_TT_HHEA) {
+            memcpy(buf + o, p + _pdft_toff(f, _PDF_TT_HHEA), 36);
+            _pdft_w16(buf, o + 34, ng);
+        } elif (id2 == _PDF_TT_HMTX) {
+            var h = 0;
+            while (h < ng) {
+                var og = vec_get(olds, h);
+                _pdft_w16(buf, o + h * 4, _pdft_adv(f, og));
+                _pdft_w16(buf, o + h * 4 + 2, _pdft_lsb(f, og) & 65535);
+                h = h + 1;
+            }
+        } elif (id2 == _PDF_TT_MAXP) {
+            memcpy(buf + o, p + _pdft_toff(f, _PDF_TT_MAXP), mlen);
+            _pdft_w16(buf, o + 4, ng);
+        } elif (id2 == _PDF_TT_POST) {
+            _pdft_w32(buf, o, 196608);                              # format 3.0
+            _pdft_w32(buf, o + 4, load64(f + 136) & 4294967295);
+            var po = _pdft_toff(f, _PDF_TT_POST);
+            if (_pdft_tlen(f, _PDF_TT_POST) >= 12) {
+                memcpy(buf + o + 8, p + po + 8, 4);                 # underline position, thickness
+            }
+            _pdft_w32(buf, o + 12, load64(f + 144));
+        } elif (id2 != _PDF_TT_LOCA) {
+            memcpy(buf + o, p + _pdft_toff(f, id2), load64(&lens + k * 8));
+        }
+        k = k + 1;
+    }
+    # The offset table and the directory.
+    var es = 0;
+    var pw = 1;
+    while (pw * 2 <= nt) { pw = pw * 2; es = es + 1; }
+    var sr = pw * 16;
+    _pdft_w32(buf, 0, 65536);
+    _pdft_w16(buf, 4, nt);
+    _pdft_w16(buf, 6, sr);
+    _pdft_w16(buf, 8, es);
+    _pdft_w16(buf, 10, nt * 16 - sr);
+    k = 0;
+    while (k < nt) {
+        var d = 12 + k * 16;
+        var tid = load64(&ids + k * 8);
+        var to = load64(&offs + k * 8);
+        var tl = load64(&lens + k * 8);
+        memcpy(buf + d, _pdft_tag_name(tid), 4);
+        _pdft_w32(buf, d + 4, _pdft_csum(buf + to, ((tl + 3) / 4) * 4));
+        _pdft_w32(buf, d + 8, to);
+        _pdft_w32(buf, d + 12, tl);
+        k = k + 1;
+    }
+    var adj = (2981146554 - _pdft_csum(buf, total)) & 4294967295;
+    _pdft_w32(buf, head_at + 8, adj);
+    return str_new_a(a, buf, total);
+}
+
+# --- the embedded font's objects, built when the file is -----------------------
+
+# Append `v` as four uppercase hex digits.
+fn _pdft_hex4(a, sb, v): i64 {
+    var rc = 0;
+    rc = rc + _pdfw_putc(a, sb, _pdfw_hexdig(v / 4096));
+    rc = rc + _pdfw_putc(a, sb, _pdfw_hexdig(v / 256));
+    rc = rc + _pdfw_putc(a, sb, _pdfw_hexdig(v / 16));
+    rc = rc + _pdfw_putc(a, sb, _pdfw_hexdig(v));
+    if (rc != 0) { return 0 - 1; }
+    return 0;
+}
+
+# Append `<code> <UTF-16BE of cp>` and a newline: one bfchar line. A codepoint
+# past the BMP is its surrogate pair.
+fn _pdft_bfchar(a, sb, code, cp): i64 {
+    var rc = 0;
+    rc = rc + _pdfw_putc(a, sb, 60);
+    rc = rc + _pdft_hex4(a, sb, code);
+    rc = rc + _pdfw_kw(a, sb, "> <");
+    if (cp < 65536) {
+        rc = rc + _pdft_hex4(a, sb, cp);
+    } else {
+        var v = cp - 65536;
+        rc = rc + _pdft_hex4(a, sb, 55296 + v / 1024);
+        rc = rc + _pdft_hex4(a, sb, 56320 + v % 1024);
+    }
+    rc = rc + _pdfw_kw(a, sb, ">\n");
+    if (rc != 0) { return 0 - 1; }
+    return 0;
+}
+
+# The /ToUnicode CMap: each subset glyph shown for a codepoint maps back to it,
+# in bfchar blocks of at most 100 (PDF 32000-1 §9.10.3). A glyph reached from
+# two codepoints has a subset number for each (_pdft_alias), so each extracts as
+# the one shown. A component nothing maps has no line.
+fn _pdft_tounicode_a(a, e): Str {
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { return 0; }
+    var rc = 0;
+    rc = rc + _pdfw_kw(a, sb, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
+    rc = rc + _pdfw_kw(a, sb, "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+    rc = rc + _pdfw_kw(a, sb, "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n");
+    rc = rc + _pdfw_kw(a, sb, "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    var unis = load64(e + 24);
+    var n = vec_len(unis);
+    var i = 1;
+    while (i < n) {
+        # One block: count the mapped glyphs it will hold, then write them.
+        var j = i;
+        var cnt = 0;
+        while (j < n && cnt < 100) {
+            if (vec_get(unis, j) != 0) { cnt = cnt + 1; }
+            j = j + 1;
+        }
+        if (cnt > 0) {
+            rc = rc + _pdfw_num(a, sb, cnt);
+            rc = rc + _pdfw_kw(a, sb, " beginbfchar\n");
+            var k = i;
+            while (k < j) {
+                var cp = vec_get(unis, k);
+                if (cp != 0) { rc = rc + _pdft_bfchar(a, sb, k, cp); }
+                k = k + 1;
+            }
+            rc = rc + _pdfw_kw(a, sb, "endbfchar\n");
+        }
+        i = j;
+    }
+    rc = rc + _pdfw_kw(a, sb, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend");
+    if (rc != 0) { return 0; }
+    return str_builder_build_a(a, sb);
+}
+
+# Set d[key] = an integer; 0 or 0 - 1.
+fn _pdft_set_num(a, d, key: cstring, v): i64 {
+    var o = bayan_pdf_obj_int_new_a(a, v);
+    if (o == 0) { return 0 - 1; }
+    return bayan_pdf_obj_dict_set_a(a, d, key, o);
+}
+
+# Set d[key] = a name; 0 or 0 - 1.
+fn _pdft_set_name(a, d, key: cstring, v: cstring): i64 {
+    var o = bayan_pdf_obj_name_new_a(a, v);
+    if (o == 0) { return 0 - 1; }
+    return bayan_pdf_obj_dict_set_a(a, d, key, o);
+}
+
+# Set d[key] = a reference to object `num`; 0 or 0 - 1.
+fn _pdft_set_ref(a, d, key: cstring, num): i64 {
+    var o = bayan_pdf_obj_ref_new_a(a, num, 0);
+    if (o == 0) { return 0 - 1; }
+    return bayan_pdf_obj_dict_set_a(a, d, key, o);
+}
+
+# "ABCDEF+PSName": a subset tag of six capitals drawn from a hash of the subset
+# program (so an unchanged document keeps its name, and two subsets of one font
+# in one file never share one), a plus, the PostScript name. A NUL-terminated
+# buffer through `a`, or 0.
+fn _pdft_basefont_a(a, prog: Str, ps: Str): i64 {
+    var pn = str_len(ps);
+    var buf = alloc_via(a, pn + 8);
+    if (buf == 0) { return 0; }
+    var h = _pdfw_fnv(str_data(prog), str_len(prog), 2166136261) & 9223372036854775807;
+    var i = 0;
+    while (i < 6) {
+        store8(buf + i, 65 + h % 26);
+        h = h / 26;
+        i = i + 1;
+    }
+    store8(buf + 6, 43);
+    memcpy(buf + 7, str_data(ps), pn);
+    store8(buf + 7 + pn, 0);
+    return buf;
+}
+
+# Emit one embedded font — its FontFile2 program, FontDescriptor, CIDFontType2
+# dictionary, /ToUnicode CMap and the Type0 font the pages name — and return
+# the Type0's object number, or 0 with the reason recorded.
+#
+#   << /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Name /Encoding /Identity-H
+#      /DescendantFonts [c 0 R] /ToUnicode u 0 R >>
+#   c: << /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Name
+#         /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>
+#         /FontDescriptor d 0 R /DW 1000 /W [0 [w0 w1 ...]] /CIDToGIDMap /Identity >>
+#   d: << /Type /FontDescriptor /FontName /ABCDEF+Name /Flags 4 /FontBBox [..]
+#         /ItalicAngle a /Ascent .. /Descent .. /CapHeight .. /StemV 80 /FontFile2 p 0 R >>
+#
+# The CID of a glyph IS its subset number (Identity-H codes in the content
+# stream, /CIDToGIDMap /Identity in the font), so there is no second numbering
+# to keep in step. Each /W width is the advance in 1/1000 em, rounded — the
+# value bayan_pdf_measure uses, so what was measured is what is drawn.
+fn _pdft_emit_a(a, doc, e): i64 {
+    var f = load64(e);
+    var prog = _pdft_subset_a(a, e);
+    var tou = _pdft_tounicode_a(a, e);
+    if (prog == 0 || tou == 0) {
+        _pdfe_doc_err(doc, "out of memory building an embedded font", 0 - 1);
+        return 0;
+    }
+    var bf = _pdft_basefont_a(a, prog, load64(f + 152));
+    if (bf == 0) {
+        _pdfe_doc_err(doc, "out of memory building an embedded font", 0 - 1);
+        return 0;
+    }
+    var rc = 0;
+
+    # The font program, compressed when the document is.
+    var ffd = bayan_pdf_obj_dict_new_a(a);
+    if (ffd == 0) { return 0; }
+    rc = rc + _pdft_set_num(a, ffd, "Length1", str_len(prog));
+    var data = prog;
+    if ((load64(doc + 120) & _PDF_F_COMPRESS) != 0) {
+        var zz = _pdfz_deflate_a(a, doc, str_data(prog), str_len(prog));
+        if (zz == 0) { return 0; }
+        data = zz;
+        rc = rc + _pdft_set_name(a, ffd, "Filter", "FlateDecode");
+    }
+    var ffs = bayan_pdf_obj_stream_new_a(a, ffd, data);
+    if (ffs == 0 || rc != 0) { return 0; }
+    var ffn = _pdfw_push_obj(a, doc, ffs);
+    if (ffn == 0) { return 0; }
+
+    # The descriptor.
+    var dd = bayan_pdf_obj_dict_new_a(a);
+    var bb = bayan_pdf_obj_array_new_a(a);
+    if (dd == 0 || bb == 0) { return 0; }
+    rc = rc + _pdft_set_name(a, dd, "Type", "FontDescriptor");
+    rc = rc + _pdft_set_name(a, dd, "FontName", bf);
+    var fl = 4;
+    if (load64(f + 144) != 0) { fl = fl + 1; }
+    if (load64(f + 136) != 0) { fl = fl + 64; }
+    rc = rc + _pdft_set_num(a, dd, "Flags", fl);
+    var bi = 0;
+    while (bi < 4) {
+        var bo = bayan_pdf_obj_int_new_a(a, _pdft_em(f, load64(f + 104 + bi * 8)));
+        if (bo == 0) { return 0; }
+        rc = rc + bayan_pdf_obj_array_push_a(a, bb, bo);
+        bi = bi + 1;
+    }
+    rc = rc + bayan_pdf_obj_dict_set_a(a, dd, "FontBBox", bb);
+    var ia = load64(f + 136);
+    var ian = 0;
+    if (ia < 0) { ian = 0 - ((0 - ia) + 32768) / 65536; }
+    else { ian = (ia + 32768) / 65536; }
+    rc = rc + _pdft_set_num(a, dd, "ItalicAngle", ian);
+    rc = rc + _pdft_set_num(a, dd, "Ascent", _pdft_em(f, load64(f + 80)));
+    rc = rc + _pdft_set_num(a, dd, "Descent", _pdft_em(f, load64(f + 88)));
+    rc = rc + _pdft_set_num(a, dd, "CapHeight", _pdft_em(f, load64(f + 96)));
+    rc = rc + _pdft_set_num(a, dd, "StemV", 80);
+    rc = rc + _pdft_set_ref(a, dd, "FontFile2", ffn);
+    if (rc != 0) { return 0; }
+    var ddn = _pdfw_push_obj(a, doc, dd);
+    if (ddn == 0) { return 0; }
+
+    # The CIDFontType2 dictionary and its /W.
+    var cd = bayan_pdf_obj_dict_new_a(a);
+    var si = bayan_pdf_obj_dict_new_a(a);
+    var wa = bayan_pdf_obj_array_new_a(a);
+    var wl = bayan_pdf_obj_array_new_a(a);
+    var z0 = bayan_pdf_obj_int_new_a(a, 0);
+    var reg = bayan_pdf_obj_string_new_a(a, str_from_a(a, "Adobe"));
+    var ord = bayan_pdf_obj_string_new_a(a, str_from_a(a, "Identity"));
+    if (cd == 0 || si == 0 || wa == 0 || wl == 0 || z0 == 0 || reg == 0 || ord == 0) { return 0; }
+    rc = rc + bayan_pdf_obj_dict_set_a(a, si, "Registry", reg);
+    rc = rc + bayan_pdf_obj_dict_set_a(a, si, "Ordering", ord);
+    rc = rc + _pdft_set_num(a, si, "Supplement", 0);
+    var olds = load64(e + 16);
+    var ng = vec_len(olds);
+    var wi = 0;
+    while (wi < ng) {
+        var wo = bayan_pdf_obj_int_new_a(a, _pdft_w1000(f, vec_get(olds, wi)));
+        if (wo == 0) { return 0; }
+        rc = rc + bayan_pdf_obj_array_push_a(a, wl, wo);
+        wi = wi + 1;
+    }
+    rc = rc + bayan_pdf_obj_array_push_a(a, wa, z0);
+    rc = rc + bayan_pdf_obj_array_push_a(a, wa, wl);
+    rc = rc + _pdft_set_name(a, cd, "Type", "Font");
+    rc = rc + _pdft_set_name(a, cd, "Subtype", "CIDFontType2");
+    rc = rc + _pdft_set_name(a, cd, "BaseFont", bf);
+    rc = rc + bayan_pdf_obj_dict_set_a(a, cd, "CIDSystemInfo", si);
+    rc = rc + _pdft_set_ref(a, cd, "FontDescriptor", ddn);
+    rc = rc + _pdft_set_num(a, cd, "DW", 1000);
+    rc = rc + bayan_pdf_obj_dict_set_a(a, cd, "W", wa);
+    rc = rc + _pdft_set_name(a, cd, "CIDToGIDMap", "Identity");
+    if (rc != 0) { return 0; }
+    var cdn = _pdfw_push_obj(a, doc, cd);
+    if (cdn == 0) { return 0; }
+
+    # The /ToUnicode stream.
+    var ud = bayan_pdf_obj_dict_new_a(a);
+    if (ud == 0) { return 0; }
+    var udata = tou;
+    if ((load64(doc + 120) & _PDF_F_COMPRESS) != 0) {
+        var uz = _pdfz_deflate_a(a, doc, str_data(tou), str_len(tou));
+        if (uz == 0) { return 0; }
+        udata = uz;
+        if (_pdft_set_name(a, ud, "Filter", "FlateDecode") != 0) { return 0; }
+    }
+    var us = bayan_pdf_obj_stream_new_a(a, ud, udata);
+    if (us == 0) { return 0; }
+    var usn = _pdfw_push_obj(a, doc, us);
+    if (usn == 0) { return 0; }
+
+    # The Type0 font the pages name.
+    var t0 = bayan_pdf_obj_dict_new_a(a);
+    var df = bayan_pdf_obj_array_new_a(a);
+    var dref = bayan_pdf_obj_ref_new_a(a, cdn, 0);
+    if (t0 == 0 || df == 0 || dref == 0) { return 0; }
+    rc = rc + bayan_pdf_obj_array_push_a(a, df, dref);
+    rc = rc + _pdft_set_name(a, t0, "Type", "Font");
+    rc = rc + _pdft_set_name(a, t0, "Subtype", "Type0");
+    rc = rc + _pdft_set_name(a, t0, "BaseFont", bf);
+    rc = rc + _pdft_set_name(a, t0, "Encoding", "Identity-H");
+    rc = rc + bayan_pdf_obj_dict_set_a(a, t0, "DescendantFonts", df);
+    rc = rc + _pdft_set_ref(a, t0, "ToUnicode", usn);
+    if (rc != 0) { return 0; }
+    return _pdfw_push_obj(a, doc, t0);
+}
+
+# The subset record of TrueType font `f` in the document, or 0 when no page
+# has shown it yet.
+fn _pdft_emb_of(doc, f): i64 {
+    var fonts = load64(doc + 40);
+    var n = vec_len(fonts);
+    var i = 0;
+    while (i < n) {
+        var fr = vec_get(fonts, i);
+        if (fr != 0) {
+            if (load64(fr) < 0) {
+                var e = load64(fr + 40);
+                if (e != 0) {
+                    if (load64(e) == f) { return e; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# --- showing text in any font handle ----------------------------------------------
+
+# Record "codepoint U+<hex> has no glyph in the font" on the document and
+# return 0 - 1.
+fn _pdfr_err_noglyph(doc, cp): i64 {
+    var a = load64(doc + 16);
+    var msg = alloc_via(a, 64);
+    if (msg == 0) {
+        _pdfe_doc_err(doc, "a codepoint has no glyph in the font", 0 - 1);
+        return 0 - 1;
+    }
+    memcpy(msg, "codepoint U+", 12);
+    var n = 12 + _pdfg_hex4(msg + 12, cp);
+    memcpy(msg + n, " has no glyph in the font", 25);
+    store8(msg + n + 25, 0);
+    _pdfe_doc_err(doc, msg, 0 - 1);
+    return 0 - 1;
+}
+
+# Show the UTF-8 run `s` in the page's current font handle (+64) at its size
+# (+72), inside BT..ET: `Tj` per stretch of one concrete font, each preceded by
+# a `Tf` when that font is not the one last selected (+80). With `line` 1 a
+# `T*` comes first, which is what `'` means.
+#
+# Two passes. The first decodes, resolves every codepoint to the font that
+# shows it (a set's first member with the glyph; the document's substitute for
+# one none has; else a refusal naming the codepoint) and checks each TrueType
+# glyph's outline, so a refused run emits NOTHING and numbers no glyph. The
+# second writes: WinAnsi bytes in a literal string for a standard-14 face,
+# two-byte subset numbers in a hex string for a TrueType font.
+fn _pdfr_show(pg, s: Str, line): i64 {
+    var doc = _pdfc_page_doc(pg);
+    if (doc == 0) { return 0 - 1; }
+    if (load64(pg + 40) == 0) { return _pdfc_fail(pg, "show-text outside BT..ET"); }
+    if (s == 0) { return _pdfc_fail(pg, "show-text of a null string"); }
+    var a = load64(doc + 16);
+    var font = load64(pg + 64);
+    var size = load64(pg + 72);
+    var p = str_data(s);
+    var n = str_len(s);
+    var items = vec_new_a(a);
+    if (items == 0) { return _pdfc_fail(pg, "out of memory building the content stream"); }
+    var subst = load64(doc + 216);
+    var nsub = 0;
+    var dec[16];
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c == 10 || c == 13) {
+            _pdfe_doc_err(doc, "newline in show-text; use bayan_pdf_text_show_line or the flow layer", i);
+            return 0 - 1;
+        }
+        if (_pdfg_utf8_next(p, n, i, &dec) == 0) {
+            _pdfe_doc_err(doc, "malformed UTF-8 in show-text", i);
+            return 0 - 1;
+        }
+        var cp = load64(&dec);
+        var cf = _pdfr_pick(font, cp);
+        if (cf < 0 && subst != 0) {
+            cf = _pdfr_pick(font, subst);
+            if (cf >= 0) { cp = subst; nsub = nsub + 1; }
+        }
+        if (cf < 0) { return _pdfr_err_noglyph(doc, load64(&dec)); }
+        if (_pdfr_kind(cf) == _PDF_FK_TTF) {
+            var budget = _PDF_TT_MAX_VISIT;
+            if (_pdft_glyph_ok(cf, _pdft_gid(cf, cp), 0, &budget) == 0) {
+                _pdfe_doc_err(doc, "font: a glyph's composite outline is malformed or nested too deep", i);
+                return 0 - 1;
+            }
+        }
+        if (vec_push_a(a, items, cf) < 0) { return _pdfc_fail(pg, "out of memory building the content stream"); }
+        if (vec_push_a(a, items, cp) < 0) { return _pdfc_fail(pg, "out of memory building the content stream"); }
+        i = i + load64(&dec + 8);
+    }
+    if (line == 1) {
+        if (_pdfc_op0(pg, "T*") != 0) { return 0 - 1; }
+    }
+    var sb = load64(pg + 24);
+    var cnt = vec_len(items) / 2;
+    var j = 0;
+    while (j < cnt) {
+        var cfj = vec_get(items, j * 2);
+        var e = j;
+        while (e < cnt && vec_get(items, e * 2) == cfj) { e = e + 1; }
+        var rc = 0;
+        if (load64(pg + 80) != cfj) {
+            var name = bayan_pdf_use_font(doc, pg, cfj);
+            if (str_len(name) == 0) { return 0 - 1; }
+            rc = rc + _pdfc_sp(pg);
+            rc = rc + _pdfw_name_a(a, sb, name);
+            rc = rc + _pdfw_putc(a, sb, 32);
+            rc = rc + _pdfc_arg(a, sb, size);
+            rc = rc + _pdfw_kw(a, sb, "Tf");
+            store64(pg + 80, cfj);
+        }
+        rc = rc + _pdfc_sp(pg);
+        if (_pdfr_kind(cfj) == _PDF_FK_STD) {
+            var wb = alloc_via(a, e - j + 1);
+            if (wb == 0) { return _pdfc_fail(pg, "out of memory building the content stream"); }
+            var k = j;
+            while (k < e) {
+                store8(wb + (k - j), _pdfg_cp_to_winansi(vec_get(items, k * 2 + 1)));
+                k = k + 1;
+            }
+            var ws = str_new_a(a, wb, e - j);
+            if (ws == 0) { return _pdfc_fail(pg, "out of memory building the content stream"); }
+            rc = rc + _pdfw_litstr_a(a, sb, ws);
+        } else {
+            var emb = _pdft_emb_of(doc, cfj);
+            if (emb == 0) { return _pdfc_fail(pg, "internal: a TrueType font shown with no subset record"); }
+            rc = rc + _pdfw_putc(a, sb, 60);
+            var k2 = j;
+            while (k2 < e) {
+                var cpk = vec_get(items, k2 * 2 + 1);
+                var ngid = _pdft_assign(emb, _pdft_gid(cfj, cpk), cpk, 0);
+                if (ngid < 0) { return _pdfc_fail(pg, "font: out of memory or past 65,535 glyphs numbering a subset"); }
+                rc = rc + _pdft_hex4(a, sb, ngid);
+                k2 = k2 + 1;
+            }
+            rc = rc + _pdfw_putc(a, sb, 62);
+        }
+        rc = rc + _pdfw_putc(a, sb, 32);
+        rc = rc + _pdfw_kw(a, sb, "Tj");
+        if (rc != 0) { return _pdfc_fail(pg, "out of memory building the content stream"); }
+        j = e;
+    }
+    store64(doc + 224, load64(doc + 224) + nsub);
+    return 0;
+}
+
+# Show codepoint `cp` in place of one no font in the run can show (`cp` 0, the
+# default, refuses such a run). The substitute must itself be a visible
+# character: 0 - 1 for a control character, a surrogate or a value past
+# U+10FFFF. bayan_pdf_substitute_count says how many were shown.
+#
+# For a report: pick a mark a reader cannot take for the text. `?` (what
+# PDF_WINANSI_SUBSTITUTE emits) is an ordinary character, and on a check result
+# it changes what the report says; U+00A4 `¤` is in every standard-14 text face,
+# and a TrueType font can supply U+FFFD.
+fn bayan_pdf_set_substitute(doc, cp): i64 {
+    if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return 0 - 1; }
+    if (cp != 0) {
+        if (cp < 32 || (cp >= 127 && cp < 160) || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+            _pdfe_doc_err(doc,
+              "the substitute must be a visible character (not a control, a surrogate or past U+10FFFF)",
+              0 - 1);
+            return 0 - 1;
+        }
+    }
+    store64(doc + 216, cp);
+    return 0;
+}
+
+# How many codepoints the document has shown as its substitute.
+fn bayan_pdf_substitute_count(doc): i64 {
+    if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return 0; }
+    return load64(doc + 224);
+}
+
 # === _pdfw_ — document assembly: objects, xref table, trailer, self-check ====
 #
 # Section 15 turned a PdfObj into PDF syntax. This section turns a PdfDoc into
@@ -9142,7 +10966,13 @@ fn _pdfw_build_tree(a, doc): i64 {
         while (i < nfo) {
             var fr = vec_get(fonts, i);
             if (fr == 0) { return 0 - 1; }
-            var fnum = _pdfw_font_obj(a, doc, load64(fr));
+            var fnum = 0;
+            if (load64(fr) < 0) {
+                # A TrueType font (1.11.2): the subset this document showed.
+                fnum = _pdft_emit_a(a, doc, load64(fr + 40));
+            } else {
+                fnum = _pdfw_font_obj(a, doc, load64(fr));
+            }
             if (fnum == 0) { return 0 - 1; }
             store64(fr + 8, fnum);
             var ref = load64(fr + 24);
@@ -9496,9 +11326,7 @@ fn _pdfw_selfcheck(doc, bytes: Str, offsets, n): i64 {
 # It is also the exact reason a predicted offset cannot work here: the header is
 # 15 bytes, not the 9 that "%PDF-1.4\n" alone would be. Every offset below is
 # read from _pdfw_pos(sb) immediately before the object it belongs to.
-fn bayan_pdf_to_bytes_a(a, doc): Str {
-    if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return _pdfo_empty_bytes(); }
-
+fn _pdfw_file_a(a, doc): Str {
     var pages = load64(doc + 32);
     var np = 0;
     if (pages != 0) { np = vec_len(pages); }
@@ -9616,6 +11444,59 @@ fn bayan_pdf_to_bytes_a(a, doc): Str {
     return out;
 }
 
+# 1 when the document's CONTENT recorded a diagnostic and the caller has not
+# opted out with bayan_pdf_set_allow_errors, with the last-error mirror set to
+# that diagnostic; else 0.
+#
+# Through 1.11.1 a refused run vanished from a file that reported success:
+# bayan_pdf_text_at answered 0 - 1 for `checkout ✗ failed`, recorded "codepoint
+# U+2717 has no WinAnsi encoding", and bayan_pdf_write_file then answered 0
+# with every other line on the page. A caller had to know to read
+# bayan_pdf_doc_error_count first, and one that forgot wrote a valid file with
+# a line missing. Errors the writer's own output calls recorded (no pages yet, a
+# failed open) are re-evaluated on every call and do not count (+208).
+fn _pdfw_refuses(doc): i64 {
+    if ((load64(doc + 120) & _PDF_F_ALLOW_ERR) != 0) { return 0; }
+    if (load64(doc + 144) - load64(doc + 208) <= 0) { return 0; }
+    _pdf_err_msg = load64(doc + 128);
+    if (_pdf_err_msg == 0) { _pdf_err_msg = "the document recorded an error"; }
+    _pdf_err_pos = load64(doc + 136);
+    return 1;
+}
+
+# Serialise the whole document to PDF bytes, allocating through `a`. Returns
+# the empty Str on any refusal, with the reason in bayan_pdf_doc_error and the
+# last-error mirror.
+#
+# From 1.11.2 the first refusal is a document whose content recorded an error:
+# a run that was refused, a newline in a show-text, an unknown font, anything
+# bayan_pdf_doc_error_count counts. The file would have been missing what the
+# refused call was asked to draw. bayan_pdf_set_allow_errors(doc, 1) writes it
+# anyway, for a caller that has read the count and decided.
+fn bayan_pdf_to_bytes_a(a, doc): Str {
+    if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return _pdfo_empty_bytes(); }
+    if (_pdfw_refuses(doc) == 1) { return _pdfo_empty_bytes(); }
+    var before = load64(doc + 144);
+    var out = _pdfw_file_a(a, doc);
+    store64(doc + 208, load64(doc + 208) + (load64(doc + 144) - before));
+    return out;
+}
+
+# Write the document even though its content recorded an error (`on` 1), or
+# refuse such a document (`on` 0, the default). 0, or 0 - 1 on a bad handle or
+# an `on` other than 0 or 1.
+fn bayan_pdf_set_allow_errors(doc, on): i64 {
+    if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return 0 - 1; }
+    var f = load64(doc + 120);
+    if (on == 0) {
+        store64(doc + 120, f - (f & _PDF_F_ALLOW_ERR));
+        return 0;
+    }
+    if (on != 1) { return 0 - 1; }
+    store64(doc + 120, f | _PDF_F_ALLOW_ERR);
+    return 0;
+}
+
 # Serialise the whole document to PDF bytes.
 #
 # The bare form routes through the DOCUMENT's allocator rather than blindly
@@ -9648,21 +11529,25 @@ fn bayan_pdf_to_bytes(doc): Str {
 # and open a garbage path (G1).
 fn bayan_pdf_write_file(doc, path: cstring): i64 {
     if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return 0 - 1; }
-    if (path == 0) {
-        _pdfe_doc_err(doc, "null output path", 0 - 1);
-        return 0 - 1;
-    }
+    if (path == 0) { return _pdfw_out_err(doc, "null output path"); }
     var bytes = bayan_pdf_to_bytes(doc);
     var n = str_len(bytes);
     if (n == 0) { return 0 - 1; }        # to_bytes already recorded the reason
     var w = file_write_all(path, str_data(bytes), n);
     if (w < 0) {
-        _pdfe_doc_err(doc, "could not open the output file for writing", 0 - 1);
-        return 0 - 1;
+        return _pdfw_out_err(doc, "could not open the output file for writing");
     }
     if (w != n) {
-        _pdfe_doc_err(doc, "short write: the output file is incomplete (disk full?)", 0 - 1);
-        return 0 - 1;
+        return _pdfw_out_err(doc, "short write: the output file is incomplete (disk full?)");
     }
     return 0;
+}
+
+# Record a failure of the writer's own output call, which the next call
+# re-evaluates and so does not count against the document's content (+208).
+# Returns 0 - 1.
+fn _pdfw_out_err(doc, msg: cstring): i64 {
+    _pdfe_doc_err(doc, msg, 0 - 1);
+    store64(doc + 208, load64(doc + 208) + 1);
+    return 0 - 1;
 }

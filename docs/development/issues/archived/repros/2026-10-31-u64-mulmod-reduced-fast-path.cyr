@@ -1,0 +1,675 @@
+# bayan_u64_mulmod reduces both operands with a hardware division on every
+# call (x86_64: two signed `%` since 1.5.2; aarch64: two udiv/msub since
+# 1.5.10), even when the caller has already reduced them. Miller-Rabin, Pollard
+# rho and RSA always have, and so does bayan_u64_powmod's own loop: its base is
+# reduced up front and every product it feeds back is a remainder.
+#
+# Self-proving: the exit code is the number of wrong rows -- 0 when every row
+# is right. There are two kinds of row.
+#
+#   correctness (4 rows) -- each candidate below against _u64_mulmod_wide, the
+#     full-product + shift-subtract path that is right for every input (and is
+#     itself checked against Python's integers by tests/vectors.tcyr); the
+#     powmods against a left-to-right reference built on _u64_mulmod_wide.
+#     Edge grids, then 20,000 seeded random cases per row over moduli of 1 to
+#     64 bits. A row is wrong on any mismatch.
+#   speed (2 rows) -- per-call time on reduced operands, interleaved, median of
+#     11 rounds, against fix B, the unguarded reduced-operand mulmod. A row is
+#     wrong above 1.30x. The mulmod row times the bayan call a reduced caller
+#     can make: bayan_u64_mulmod, or bayan_u64_mulmod_reduced when built with
+#     -D BAYAN_MULMOD_REDUCED. The powmod row times bayan_u64_powmod.
+#
+# The candidates:
+#   fix A  bayan_u64_mulmod (1.11.1) with one more x86 asm block in front: it
+#          tests a < m and b < m as unsigned (cmp/jae) and, when both hold,
+#          does the mul/div and sets a `done` local. Otherwise 1.11.1's guards
+#          and reductions run as before, so it is right for every input and
+#          keeps its signature. x86_64 only: elsewhere it is bayan_u64_mulmod.
+#   fix B  bayan_u64_mulmod_reduced(a, b, m): requires a, b < m read as
+#          unsigned (so m != 0); takes any m below 2^64. x86_64: 1.5.1's
+#          mul/div block with no guard. aarch64: bayan's 1.5.10 block without its
+#          two udiv/msub reductions, which its own comment calls redundant for
+#          reduced operands. Elsewhere _u64_mulmod_wide. A caller that breaks the
+#          precondition on x86 can take SIGFPE (the quotient overflows DIV).
+# Both powmod copies are bayan_u64_powmod at 1.11.1, shift call included, with
+# only the two loop calls changed; so this file measures nothing that
+# 2026-10-31-u64-powmod-shift-call-per-bit measures. In the loop both operands
+# are always reduced: the base is reduced up front, result starts at 1 < m,
+# and every product is a remainder.
+#
+# The rows at the end are information, not counted: a 31-bit modulus, a
+# Fermat-test powmod, the shape of abaco's is_prime (12 fixed Miller-Rabin
+# witnesses through powmod), a pure-Cyrius guard (`if (x >= m) { x = x % m; }`
+# after 1.11.1's sign checks) and a plain-Cyrius `(a * b) % m` call, the floor
+# any mulmod pays.
+#
+# Filed with docs/development/issues/2026-10-31-u64-mulmod-reduced-fast-path.md.
+#
+# Build and run from the bayan repo root, pinned to one core:
+#   CYRIUS_DCE=1 cyrius build docs/development/issues/repros/2026-10-31-u64-mulmod-reduced-fast-path.cyr /tmp/mulmod_red
+#   taskset -c 3 /tmp/mulmod_red; echo "exit=$?"   # -> 2 on bayan 1.11.1: both speed rows
+# With fix A in bayan_u64_mulmod it exits 0. With bayan_u64_mulmod_reduced
+# added and powmod's loop calling it, it exits 0 built with
+# -D BAYAN_MULMOD_REDUCED. About 30 s on x86_64.
+#   cyrius build --aarch64 <same file> /tmp/mulmod_red_a64 && qemu-aarch64 /tmp/mulmod_red_a64
+# runs the correctness rows on aarch64 too (fix B's block); its speed rows are
+# qemu's cost model, not a measurement.
+#
+# Every input is an integer bit pattern or comes from a seeded splitmix64, so
+# the program means the same thing on every toolchain. Includes src/ directly
+# rather than lib/bayan.cyr so it exercises the working source.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/fmt.cyr"
+include "lib/chrono.cyr"
+
+include "src/u128.cyr"
+
+var _bad = 0;
+var _sink = 0;
+
+# ---- seeded splitmix64 (Steele, Lea, Flood 2014) ----
+var _rs = 0x0123456789ABCDEF;
+fn _lsr(x, n) { if (n == 0) { return x; } return (x >> n) & ((1 << (64 - n)) - 1); }
+fn rnd() {
+    _rs = _rs + 0x9E3779B97F4A7C15;
+    var z = _rs;
+    z = (z ^ _lsr(z, 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ _lsr(z, 27)) * 0x94D049BB133111EB;
+    return z ^ _lsr(z, 31);
+}
+# Random u64 whose bit length is exactly L (1..64).
+fn rnd_bits(L) { return _lsr(rnd(), 64 - L) | (1 << (L - 1)); }
+# Random u64 below m (m != 0), through the reference path.
+fn rnd_below(m) { return _u64_mulmod_wide(rnd(), 1, m); }
+
+fn verdict(ok) {
+    if (ok == 1) { print("  ok    ", 8); } else { _bad = _bad + 1; print("  WRONG ", 8); }
+    return 0;
+}
+
+# ---- fix A: bayan_u64_mulmod (1.11.1) behind an unsigned reduced-operand test ----
+fn _fixa_mulmod(a, b, m) {
+    var result = 0;
+    var done = 0;
+    # `result` and `done` must stay local indices 3 and 4: the x86 blocks
+    # address [rbp-32] and [rbp-40].
+    #ifdef CYRIUS_ARCH_X86
+    # a, b < m read as unsigned (so m != 0): a * b < m * 2^64, the quotient
+    # fits in 64 bits and DIV cannot fault, for every m. Assembled with GNU as
+    # 2.47 and read back with objdump; both jae land on the end of the block.
+    asm {
+        0x48; 0x8B; 0x4D; 0xE8;   #       mov  rcx, [rbp-24]   ; m
+        0x48; 0x39; 0x4D; 0xF8;   #       cmp  [rbp-8], rcx    ; a - m
+        0x73; 0x1D;               #       jae  end             ; a >= m
+        0x48; 0x39; 0x4D; 0xF0;   #       cmp  [rbp-16], rcx   ; b - m
+        0x73; 0x17;               #       jae  end             ; b >= m
+        0x48; 0x8B; 0x45; 0xF8;   #       mov  rax, [rbp-8]    ; a
+        0x48; 0xF7; 0x65; 0xF0;   #       mul  qword [rbp-16]  ; rdx:rax = a*b
+        0x48; 0xF7; 0xF1;         #       div  rcx             ; rdx = rem
+        0x48; 0x89; 0x55; 0xE0;   #       mov  [rbp-32], rdx   ; result
+        0x48; 0xC7; 0x45; 0xD8; 0x01; 0x00; 0x00; 0x00;   # mov qword [rbp-40], 1 ; done
+    }                             # end:
+    if (done == 1) { return result; }
+    # Not both reduced: 1.11.1's path, unchanged.
+    if (m == 0) { return 0; }
+    var wide = 0;
+    if (m < 0) { wide = 1; }
+    if (a < 0) { wide = 1; }
+    if (b < 0) { wide = 1; }
+    if (wide == 1) { return _u64_mulmod_wide(a, b, m); }
+    a = a % m;
+    b = b % m;
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;   # mov rax, [rbp-8]    ; a
+        0x48; 0xF7; 0x65; 0xF0;   # mul qword [rbp-16]  ; rdx:rax = a*b
+        0x48; 0xF7; 0x75; 0xE8;   # div qword [rbp-24]  ; rax=quot rdx=rem
+        0x48; 0x89; 0x55; 0xE0;   # mov [rbp-32], rdx   ; result = rem
+    }
+    #else
+    result = bayan_u64_mulmod(a, b, m);
+    #endif
+    return result;
+}
+
+# ---- information: a pure-Cyrius guard, 1.11.1 with `x % m` only when x >= m ----
+fn _cmp_mulmod(a, b, m) {
+    var result = 0;
+    if (m == 0) { return 0; }
+    #ifdef CYRIUS_ARCH_X86
+    var wide = 0;
+    if (m < 0) { wide = 1; }
+    if (a < 0) { wide = 1; }
+    if (b < 0) { wide = 1; }
+    if (wide == 1) { return _u64_mulmod_wide(a, b, m); }
+    # 0 <= a, b and 0 < m < 2^63: the signed compare is the unsigned one.
+    if (a >= m) { a = a % m; }
+    if (b >= m) { b = b % m; }
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;   # mov rax, [rbp-8]    ; a
+        0x48; 0xF7; 0x65; 0xF0;   # mul qword [rbp-16]  ; rdx:rax = a*b
+        0x48; 0xF7; 0x75; 0xE8;   # div qword [rbp-24]  ; rax=quot rdx=rem
+        0x48; 0x89; 0x55; 0xE0;   # mov [rbp-32], rdx   ; result = rem
+    }
+    #else
+    result = bayan_u64_mulmod(a, b, m);
+    #endif
+    return result;
+}
+
+# ---- fix B: the reduced-operand mulmod. Requires a, b < m (unsigned). ----
+fn _fixb_mulmod_reduced(a, b, m) {
+    var result = 0;
+    # `result` must stay local index 3: both blocks address it ([rbp-32] /
+    # [x29, #-32]). a, b < m gives a * b < m * 2^64, so the quotient fits in 64
+    # bits (x86 DIV) and the high word is below m (the two-digit division).
+    #ifdef CYRIUS_ARCH_X86
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;   # mov rax, [rbp-8]    ; a
+        0x48; 0xF7; 0x65; 0xF0;   # mul qword [rbp-16]  ; rdx:rax = a*b
+        0x48; 0xF7; 0x75; 0xE8;   # div qword [rbp-24]  ; rax=quot rdx=rem
+        0x48; 0x89; 0x55; 0xE0;   # mov [rbp-32], rdx   ; result = rem
+    }
+    #else
+    #ifdef CYRIUS_ARCH_AARCH64
+    # bayan 1.11.1's block (src/u128.cyr) from `mul` on: only the two
+    # udiv/msub reductions are gone. Every branch is PC-relative and both its
+    # ends are past the cut, so no offset changes.
+    asm {
+        param_load(x0, 0);        # a
+        param_load(x1, 1);        # b
+        param_load(x2, 2);        # m
+        0x03; 0x7C; 0x01; 0x9B;   #      mul   x3, x0, x1         ; u0 = lo
+        0x04; 0x7C; 0xC1; 0x9B;   #      umulh x4, x0, x1         ; u1 = hi < m
+        0x45; 0x10; 0xC0; 0xDA;   #      clz   x5, x2             ; s
+        0x42; 0x20; 0xC5; 0x9A;   #      lsl   x2, x2, x5         ; v = m << s
+        0x46; 0xFC; 0x60; 0xD3;   #      lsr   x6, x2, #32        ; vn1
+        0x47; 0x7C; 0x40; 0x92;   #      and   x7, x2, #0xffffffff ; vn0
+        0x88; 0x20; 0xC5; 0x9A;   #      lsl   x8, x4, x5
+        0xE9; 0x03; 0x05; 0xCB;   #      neg   x9, x5
+        0x69; 0x24; 0xC9; 0x9A;   #      lsr   x9, x3, x9         ; u0 >> (64 - s)
+        0xBF; 0x00; 0x00; 0xF1;   #      cmp   x5, #0
+        0xE9; 0x03; 0x89; 0x9A;   #      csel  x9, xzr, x9, eq    ; 0 when s == 0
+        0x08; 0x01; 0x09; 0xAA;   #      orr   x8, x8, x9         ; un32
+        0x6A; 0x20; 0xC5; 0x9A;   #      lsl   x10, x3, x5        ; un10
+        0x4B; 0xFD; 0x60; 0xD3;   #      lsr   x11, x10, #32      ; un1
+        0x4A; 0x7D; 0x40; 0x92;   #      and   x10, x10, #0xffffffff ; un0
+        0x2F; 0x00; 0xC0; 0xD2;   #      mov   x15, #0x100000000  ; b = 2^32
+        0x0C; 0x09; 0xC6; 0x9A;   #      udiv  x12, x8, x6        ; q1
+        0x8D; 0xA1; 0x06; 0x9B;   #      msub  x13, x12, x6, x8   ; rhat
+        0x9F; 0x01; 0x0F; 0xEB;   # L1:  cmp   x12, x15
+        0xC2; 0x00; 0x00; 0x54;   #      b.hs  L2                 ; q1 >= b
+        0x8E; 0x7D; 0x07; 0x9B;   #      mul   x14, x12, x7
+        0xA9; 0x7D; 0x60; 0xD3;   #      lsl   x9, x13, #32
+        0x29; 0x01; 0x0B; 0xAA;   #      orr   x9, x9, x11
+        0xDF; 0x01; 0x09; 0xEB;   #      cmp   x14, x9
+        0xA9; 0x00; 0x00; 0x54;   #      b.ls  L3                 ; q1*vn0 <= b*rhat+un1
+        0x8C; 0x05; 0x00; 0xD1;   # L2:  sub   x12, x12, #1
+        0xAD; 0x01; 0x06; 0x8B;   #      add   x13, x13, x6
+        0xBF; 0x01; 0x0F; 0xEB;   #      cmp   x13, x15
+        0xC3; 0xFE; 0xFF; 0x54;   #      b.lo  L1
+        0x09; 0x7D; 0x60; 0xD3;   # L3:  lsl   x9, x8, #32
+        0x29; 0x01; 0x0B; 0xAA;   #      orr   x9, x9, x11
+        0x89; 0xA5; 0x02; 0x9B;   #      msub  x9, x12, x2, x9    ; un21
+        0x2C; 0x09; 0xC6; 0x9A;   #      udiv  x12, x9, x6        ; q0
+        0x8D; 0xA5; 0x06; 0x9B;   #      msub  x13, x12, x6, x9   ; rhat
+        0x9F; 0x01; 0x0F; 0xEB;   # L4:  cmp   x12, x15
+        0xC2; 0x00; 0x00; 0x54;   #      b.hs  L5                 ; q0 >= b
+        0x8E; 0x7D; 0x07; 0x9B;   #      mul   x14, x12, x7
+        0xA8; 0x7D; 0x60; 0xD3;   #      lsl   x8, x13, #32
+        0x08; 0x01; 0x0A; 0xAA;   #      orr   x8, x8, x10
+        0xDF; 0x01; 0x08; 0xEB;   #      cmp   x14, x8
+        0xA9; 0x00; 0x00; 0x54;   #      b.ls  L6                 ; q0*vn0 <= b*rhat+un0
+        0x8C; 0x05; 0x00; 0xD1;   # L5:  sub   x12, x12, #1
+        0xAD; 0x01; 0x06; 0x8B;   #      add   x13, x13, x6
+        0xBF; 0x01; 0x0F; 0xEB;   #      cmp   x13, x15
+        0xC3; 0xFE; 0xFF; 0x54;   #      b.lo  L4
+        0x28; 0x7D; 0x60; 0xD3;   # L6:  lsl   x8, x9, #32
+        0x08; 0x01; 0x0A; 0xAA;   #      orr   x8, x8, x10
+        0x88; 0xA1; 0x02; 0x9B;   #      msub  x8, x12, x2, x8
+        0x08; 0x25; 0xC5; 0x9A;   #      lsr   x8, x8, x5         ; remainder
+        0xA8; 0x03; 0x1E; 0xF8;   #      stur  x8, [x29, #-32]    ; result
+    }
+    #else
+    result = _u64_mulmod_wide(a, b, m);
+    #endif
+    #endif
+    return result;
+}
+
+# The bayan call a reduced caller can make.
+fn _api_mulmod_reduced(a, b, m) {
+    #ifdef BAYAN_MULMOD_REDUCED
+    return bayan_u64_mulmod_reduced(a, b, m);
+    #else
+    return bayan_u64_mulmod(a, b, m);
+    #endif
+}
+
+# ---- powmod copies: bayan_u64_powmod (1.11.1) with the loop's mulmod swapped ----
+fn _fixa_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var result = 1;
+    if (base >= 0 && m > 0) { base = base % m; }
+    else { base = bayan_u64_mulmod(base, 1, m); }
+    while (exp != 0) {
+        if ((exp & 1) == 1) {
+            result = _fixa_mulmod(result, base, m);
+        }
+        exp = _u128_lshr64(exp, 1);
+        if (exp != 0) {
+            base = _fixa_mulmod(base, base, m);
+        }
+    }
+    return result;
+}
+
+fn _fixb_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var result = 1;
+    if (base >= 0 && m > 0) { base = base % m; }
+    else { base = bayan_u64_mulmod(base, 1, m); }
+    # From here base < m and result = 1 < m, and each product is a remainder.
+    while (exp != 0) {
+        if ((exp & 1) == 1) {
+            result = _fixb_mulmod_reduced(result, base, m);
+        }
+        exp = _u128_lshr64(exp, 1);
+        if (exp != 0) {
+            base = _fixb_mulmod_reduced(base, base, m);
+        }
+    }
+    return result;
+}
+
+fn _cmp_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var result = 1;
+    if (base >= 0 && m > 0) { base = base % m; }
+    else { base = bayan_u64_mulmod(base, 1, m); }
+    while (exp != 0) {
+        if ((exp & 1) == 1) {
+            result = _cmp_mulmod(result, base, m);
+        }
+        exp = _u128_lshr64(exp, 1);
+        if (exp != 0) {
+            base = _cmp_mulmod(base, base, m);
+        }
+    }
+    return result;
+}
+
+# Reference: left to right over all 64 bits, every product through the wide path.
+fn _ref_powmod(base, exp, m) {
+    if (m == 0) { return 0; }
+    if (m == 1) { return 0; }
+    var r = 1;
+    var b = _u64_mulmod_wide(base, 1, m);
+    var i = 63;
+    while (i >= 0) {
+        r = _u64_mulmod_wide(r, r, m);
+        if ((exp & (1 << i)) != 0) { r = _u64_mulmod_wide(r, b, m); }
+        i = i - 1;
+    }
+    return r;
+}
+
+# ---- correctness ----
+var EDGE_M[176];   # 22 moduli
+var EDGE_X[80];    # 10 operands
+
+fn edge_init() {
+    var em = &EDGE_M;
+    store64(em + 0, 0x1);                 store64(em + 8, 0x2);
+    store64(em + 16, 0x3);                store64(em + 24, 0xB504F333);         # 3037000499 = isqrt(2^63 - 1)
+    store64(em + 32, 0xB504F334);         store64(em + 40, 0xB504F335);
+    store64(em + 48, 0xFFFFFFFB);         store64(em + 56, 0xFFFFFFFF);
+    store64(em + 64, 0x100000000);        store64(em + 72, 0x100000001);
+    store64(em + 80, 0x1FFFFFFFF);        store64(em + 88, 0x1FFFFFFFFFFF91);  # 2^53 - 111
+    store64(em + 96, 0x3FFFFFFFFFFFFFFF); store64(em + 104, 0x4000000000000001);
+    store64(em + 112, 0x7FFFFFFFFFFFFFFF); store64(em + 120, 0x8000000000000000);
+    store64(em + 128, 0x8000000000000001); store64(em + 136, 0x80000000FFFFFFFF);
+    store64(em + 144, 0xFFFFFFFF00000001); store64(em + 152, 0xFFFFFFFFFFFFFFC5);
+    store64(em + 160, 0xFFFFFFFFFFFFFFFE); store64(em + 168, 0xFFFFFFFFFFFFFFFF);
+    var ex = &EDGE_X;
+    store64(ex + 0, 0x0);                 store64(ex + 8, 0x1);
+    store64(ex + 16, 0x2);                store64(ex + 24, 0xB504F333);
+    store64(ex + 32, 0xFFFFFFFF);         store64(ex + 40, 0x100000000);
+    store64(ex + 48, 0x7FFFFFFFFFFFFFFF); store64(ex + 56, 0x8000000000000000);
+    store64(ex + 64, 0xFFFFFFFFFFFFFFFE); store64(ex + 72, 0xFFFFFFFFFFFFFFFF);
+    return 0;
+}
+
+# Operand j of 13 for modulus m: the ten above, then m - 1, m, m + 1.
+fn edge_x(j, m) {
+    if (j < 10) { return load64(&EDGE_X + j * 8); }
+    return m + j - 11;
+}
+
+# kind 0: fix B on reduced operands (each edge operand reduced, and m - 1,
+#         m - 2, 1, 0 kept; 20,000 random reduced triples).
+# kind 1: fix A (and the pure-Cyrius guard) on every operand, reduced or not
+#         (the full grid; 20,000 random triples, half unreduced).
+# kind 2: bayan_u64_mulmod_reduced on reduced operands (-D BAYAN_MULMOD_REDUCED).
+fn mulmod_row(kind, label) {
+    var n = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 22) {
+        var m = load64(&EDGE_M + i * 8);
+        var j = 0;
+        while (j < 13) {
+            var a = edge_x(j, m);
+            var k = 0;
+            while (k < 13) {
+                var b = edge_x(k, m);
+                var got = 0;
+                var want = 0;
+                if (kind == 1) {
+                    got = _fixa_mulmod(a, b, m);
+                    want = _u64_mulmod_wide(a, b, m);
+                    if (_cmp_mulmod(a, b, m) != want) { bad = bad + 1; }
+                } else {
+                    var ra = _u64_mulmod_wide(a, 1, m);
+                    var rb = _u64_mulmod_wide(b, 1, m);
+                    if (kind == 0) { got = _fixb_mulmod_reduced(ra, rb, m); }
+                    #ifdef BAYAN_MULMOD_REDUCED
+                    if (kind == 2) { got = bayan_u64_mulmod_reduced(ra, rb, m); }
+                    #endif
+                    want = _u64_mulmod_wide(ra, rb, m);
+                }
+                n = n + 1;
+                if (got != want) { bad = bad + 1; }
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    _rs = 0x0123456789ABCDEF;      # the same random triples for every kind
+    var t = 0;
+    while (t < 20000) {
+        var m = rnd_bits(1 + _lsr(rnd(), 1) % 64);
+        var a = rnd();
+        var b = rnd();
+        if (kind != 1 || (t & 1) == 0) { a = _u64_mulmod_wide(a, 1, m); b = _u64_mulmod_wide(b, 1, m); }
+        var got = 0;
+        if (kind == 0) { got = _fixb_mulmod_reduced(a, b, m); }
+        if (kind == 1) {
+            got = _fixa_mulmod(a, b, m);
+            if (_cmp_mulmod(a, b, m) != _u64_mulmod_wide(a, b, m)) { bad = bad + 1; }
+        }
+        #ifdef BAYAN_MULMOD_REDUCED
+        if (kind == 2) { got = bayan_u64_mulmod_reduced(a, b, m); }
+        #endif
+        n = n + 1;
+        if (got != _u64_mulmod_wide(a, b, m)) { bad = bad + 1; }
+        t = t + 1;
+    }
+    verdict(bad == 0);
+    print(label, strlen(label)); fmt_int(n); print(" triples, mismatches ", 21); fmt_int(bad); println("");
+    return 0;
+}
+
+# The three powmod copies against the reference: every edge modulus, base and
+# exponent from the operand list, then 20,000 random triples (raw base, raw
+# exponent, the exponent's top bit set in half).
+fn powmod_row(label) {
+    var n = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < 22) {
+        var m = load64(&EDGE_M + i * 8);
+        var j = 0;
+        while (j < 13) {
+            var b = edge_x(j, m);
+            var k = 0;
+            while (k < 13) {
+                var e = edge_x(k, m);
+                var want = _ref_powmod(b, e, m);
+                n = n + 3;
+                if (_fixa_powmod(b, e, m) != want) { bad = bad + 1; }
+                if (_fixb_powmod(b, e, m) != want) { bad = bad + 1; }
+                if (_cmp_powmod(b, e, m) != want) { bad = bad + 1; }
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    _rs = 0x0FEDCBA987654321;
+    var t = 0;
+    while (t < 20000) {
+        var m = rnd_bits(1 + _lsr(rnd(), 1) % 64);
+        var b = rnd();
+        var e = rnd();
+        if ((t & 1) == 0) { e = e & 0x7FFFFFFFFFFFFFFF; } else { e = e | 0x8000000000000000; }
+        var want = _ref_powmod(b, e, m);
+        n = n + 3;
+        if (_fixa_powmod(b, e, m) != want) { bad = bad + 1; }
+        if (_fixb_powmod(b, e, m) != want) { bad = bad + 1; }
+        if (_cmp_powmod(b, e, m) != want) { bad = bad + 1; }
+        t = t + 1;
+    }
+    verdict(bad == 0);
+    print(label, strlen(label)); fmt_int(n); print(" cases, mismatches ", 19); fmt_int(bad); println("");
+    return 0;
+}
+
+# ---- timing ----
+fn _floor_mulmod(a, b, m) { return (a * b) % m; }
+
+# kinds: 0 the bayan call, 1 fix A, 2 fix B, 3 pure-Cyrius guard, 4 floor --
+# as mulmod(x, b, m); 5..8 the same as powmod(x + 2, b, m): bayan_u64_powmod
+# and the copies on fix A, fix B and the guard.
+fn _run(kind, n, a, b, m) {
+    var x = a;
+    var i = 0;
+    if (kind == 0) { while (i < n) { x = _api_mulmod_reduced(x, b, m); i = i + 1; } }
+    if (kind == 1) { while (i < n) { x = _fixa_mulmod(x, b, m); i = i + 1; } }
+    if (kind == 2) { while (i < n) { x = _fixb_mulmod_reduced(x, b, m); i = i + 1; } }
+    if (kind == 3) { while (i < n) { x = _cmp_mulmod(x, b, m); i = i + 1; } }
+    if (kind == 4) { while (i < n) { x = _floor_mulmod(x, b, m); i = i + 1; } }
+    if (kind == 5) { while (i < n) { x = bayan_u64_powmod(x + 2, b, m); i = i + 1; } }
+    if (kind == 6) { while (i < n) { x = _fixa_powmod(x + 2, b, m); i = i + 1; } }
+    if (kind == 7) { while (i < n) { x = _fixb_powmod(x + 2, b, m); i = i + 1; } }
+    if (kind == 8) { while (i < n) { x = _cmp_powmod(x + 2, b, m); i = i + 1; } }
+    _sink = _sink + x;
+    return 0;
+}
+
+enum Rounds { ROUNDS = 11; }
+var RT[792];       # round times, ns: 9 kinds x 11 rounds
+var MED[72];       # median round per kind, ns
+var _sorted[88];
+
+# The median of kind k's rounds (insertion sort of a copy).
+fn median_round(k) {
+    var i = 0;
+    while (i < ROUNDS) {
+        var v = load64(&RT + (k * ROUNDS + i) * 8);
+        var j = i;
+        while (j > 0 && load64(&_sorted + (j - 1) * 8) > v) {
+            store64(&_sorted + j * 8, load64(&_sorted + (j - 1) * 8));
+            j = j - 1;
+        }
+        store64(&_sorted + j * 8, v);
+        i = i + 1;
+    }
+    return load64(&_sorted + (ROUNDS / 2) * 8);
+}
+
+# n calls per round, 11 rounds, kinds lo..hi interleaved within each round.
+fn time_kinds(lo, hi, n, a, b, m) {
+    var r = 0;
+    while (r < ROUNDS) {
+        var k = lo;
+        while (k <= hi) {
+            var t0 = clock_now_ns();
+            _run(k, n, a, b, m);
+            store64(&RT + (k * ROUNDS + r) * 8, clock_now_ns() - t0);
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    var q = lo;
+    while (q <= hi) { store64(&MED + q * 8, median_round(q)); q = q + 1; }
+    return 0;
+}
+
+fn print_ns(ps) {
+    fmt_int(ps / 1000); print(".", 1);
+    fmt_int((ps % 1000) / 100);
+    print(" ns", 3);
+    return 0;
+}
+
+fn print_x(milli) {
+    fmt_int(milli / 1000); print(".", 1);
+    var f = milli % 1000;
+    if (f < 100) { print("0", 1); }
+    if (f < 10) { print("0", 1); }
+    fmt_int(f); print("x", 1);
+    return 0;
+}
+
+fn line(label, kind, n, ref) {
+    var t = load64(&MED + kind * 8);
+    print(label, strlen(label)); print_ns((t * 1000) / n); print("/call  ", 7);
+    print_x((t * 1000) / ref); println(" fix B");
+    return 0;
+}
+
+# counted: 1 for a speed row, 0 for information.
+fn mulmod_speed(counted, label, n, a, b, m) {
+    time_kinds(0, 4, n, a, b, m);
+    var ref = load64(&MED + 16);
+    var ratio = (load64(&MED + 0) * 1000) / ref;
+    if (counted == 1) { verdict(ratio <= 1300); } else { print("        ", 8); }
+    print(label, strlen(label)); println("");
+    #ifdef BAYAN_MULMOD_REDUCED
+    line("        bayan_u64_mulmod_reduced   ", 0, n, ref);
+    #else
+    line("        bayan_u64_mulmod (1.11.1)  ", 0, n, ref);
+    #endif
+    line("        fix A (unsigned test, asm) ", 1, n, ref);
+    line("        fix B (no guard)           ", 2, n, ref);
+    line("        guard: if (x >= m) x %= m  ", 3, n, ref);
+    line("        floor: (a*b)%m helper call ", 4, n, ref);
+    return 0;
+}
+
+fn powmod_speed(counted, label, n, a, e, m) {
+    time_kinds(5, 8, n, a, e, m);
+    var ref = load64(&MED + 56);
+    var ratio = (load64(&MED + 40) * 1000) / ref;
+    if (counted == 1) { verdict(ratio <= 1300); } else { print("        ", 8); }
+    print(label, strlen(label)); println("");
+    line("        bayan_u64_powmod (1.11.1)  ", 5, n, ref);
+    line("        powmod on fix A            ", 6, n, ref);
+    line("        powmod on fix B            ", 7, n, ref);
+    line("        powmod on the guard        ", 8, n, ref);
+    print("        ", 8); fmt_int(n); print(" calls: bayan ", 14); fmt_int(load64(&MED + 40) / 1000000);
+    print(" ms, on fix A ", 14); fmt_int(load64(&MED + 48) / 1000000);
+    print(" ms, on fix B ", 14); fmt_int(ref / 1000000); println(" ms");
+    return 0;
+}
+
+# ---- Miller-Rabin, the shape of abaco's is_prime (src/ntheory.cyr) ----
+fn _pm(kind, b, e, m) {
+    if (kind == 0) { return bayan_u64_powmod(b, e, m); }
+    if (kind == 1) { return _fixa_powmod(b, e, m); }
+    return _fixb_powmod(b, e, m);
+}
+fn _mr_round(kind, n, d, r, a) {
+    if (a >= n) { return 0; }
+    var x = _pm(kind, a, d, n);
+    if (x == 1) { return 0; }
+    if (x == n - 1) { return 0; }
+    var j = 1;
+    while (j < r) {
+        x = _pm(kind, x, 2, n);
+        if (x == n - 1) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+var MR_W[96];
+fn mr_is_prime(kind, n) {
+    var d = n - 1;
+    var r = 0;
+    while (d % 2 == 0) { d = d / 2; r = r + 1; }
+    var i = 0;
+    while (i < 12) {
+        if (_mr_round(kind, n, d, r, load64(&MR_W + i * 8)) == 1) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn mr_row(label, p, reps) {
+    var w = &MR_W;
+    store64(w + 0, 2);   store64(w + 8, 3);   store64(w + 16, 5);  store64(w + 24, 7);
+    store64(w + 32, 11); store64(w + 40, 13); store64(w + 48, 17); store64(w + 56, 19);
+    store64(w + 64, 23); store64(w + 72, 29); store64(w + 80, 31); store64(w + 88, 37);
+    var hits = 0;
+    var r = 0;
+    while (r < ROUNDS) {
+        var k = 0;
+        while (k < 3) {
+            var t0 = clock_now_ns();
+            var i = 0;
+            while (i < reps) { hits = hits + mr_is_prime(k, p); i = i + 1; }
+            store64(&RT + (k * ROUNDS + r) * 8, clock_now_ns() - t0);
+            k = k + 1;
+        }
+        r = r + 1;
+    }
+    var cur = median_round(0);
+    var fa = median_round(1);
+    var fb = median_round(2);
+    print(label, strlen(label)); print("bayan ", 6); fmt_int(cur / 1000);
+    print(" us (", 5); print_x((cur * 1000) / fb);
+    print("), on fix A ", 12); fmt_int(fa / 1000);
+    print(" us (", 5); print_x((fa * 1000) / fb);
+    print("), on fix B ", 12); fmt_int(fb / 1000); print(" us; ", 5);
+    fmt_int(hits); print(" of ", 4); fmt_int(3 * ROUNDS * reps); println(" say prime");
+    return 0;
+}
+
+fn main() {
+    edge_init();
+    println("correctness: against _u64_mulmod_wide / a left-to-right powmod");
+    mulmod_row(0, "fix B, reduced operands        ");
+    mulmod_row(1, "fix A and guard, any operands  ");
+    #ifdef BAYAN_MULMOD_REDUCED
+    mulmod_row(2, "bayan_u64_mulmod_reduced       ");
+    #endif
+    powmod_row("powmod on fix A, fix B, guard  ");
+
+    println("speed: reduced operands, interleaved, median of 11 rounds; wrong above 1.30x fix B");
+    # A 62-bit modulus, as in a Miller-Rabin test of a 62-bit candidate.
+    mulmod_speed(1, "mulmod(x, b, m), m = 0x2E4F7A1C9B3D5E87", 3000000, 0x1A2B3C4D5E6F7081, 0x2C3D4E5F60718293, 0x2E4F7A1C9B3D5E87);
+    # The 30-bit exponent against 1e9 + 7 of abaco's mod_pow bench.
+    powmod_speed(1, "powmod(x, 1000000006, 1000000007)", 300000, 3, 1000000006, 1000000007);
+
+    println("information (not counted)");
+    mulmod_speed(0, "mulmod(x, b, m), m = 1000000007", 3000000, 123456789, 987654321, 1000000007);
+    powmod_speed(0, "powmod(x, m - 1, m), m = 0x2E4F7A1C9B3D5E87", 150000, 3, 0x2E4F7A1C9B3D5E86, 0x2E4F7A1C9B3D5E87);
+    # 9007199254740881 = 2^53 - 111 (prime); 999999999989 (prime, abaco's
+    # is_prime_large bench input). 33 rounds of reps calls each.
+    mr_row("        is_prime shape, 2^53-111 x2000  ", 9007199254740881, 2000);
+    mr_row("        is_prime shape, 999999999989 x2000  ", 999999999989, 2000);
+
+    print("rows wrong: ", 12); fmt_int(_bad); println("");
+    if (_sink == 7) { println(""); }
+    return _bad;
+}
+
+var r = main();
+sys_exit_group(r);

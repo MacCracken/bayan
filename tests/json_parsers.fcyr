@@ -427,6 +427,7 @@ fn main(): i64 {
     bayan_json_stream_on(g_h, JS_EV_FLOAT, &cb_val2);
     bayan_json_stream_on(g_h, JS_EV_BOOL, &cb_val2);
     bayan_json_stream_on(g_h, JS_EV_INT, &cb_int);
+    bayan_json_stream_on(g_h, JS_EV_UINT, &cb_val2);
     var from = 0;
     var to = ITERS;
     if (argc() > 1) {

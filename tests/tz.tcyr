@@ -1,0 +1,457 @@
+# tz.tcyr — bayan_tz_*: TZif files, POSIX TZ strings and the local-zone loader (1.11.2).
+#
+# src/tz.cyr came from darshini 1.8.3's src/tz.cyr. Its oracle is glibc, and scripts/tz-parity.sh
+# holds it to `date(1)` and `zdump(8)` over every zone on the host. These rows pin what that
+# script cannot reach or cannot see: TZif files built here byte by byte (a v1 file, a v2 file and
+# its footer rule, each refusal the parser makes, every truncation of a valid file), POSIX strings
+# in every form with their offsets and isdst as GNU date gives them (2026-12-07, coreutils 9.12),
+# the ranges this module refuses where darshini wrapped, the loader's file rules (size cap, not
+# a regular file, a FIFO) and each allocation point refused alone.
+#
+# The whole bundle is included because _compat.cyr's tz_init / tz_offset aliases are pinned here
+# too, and _compat references every bayan_* name.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/mmap.cyr"
+include "lib/assert.cyr"
+
+include "src/base64.cyr"
+include "src/csv.cyr"
+include "src/u128.cyr"
+include "src/bigint.cyr"
+include "src/toml.cyr"
+include "src/cyml.cyr"
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/yaml.cyr"
+include "src/toml_tree.cyr"
+include "src/pdf.cyr"
+include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
+include "src/markdown.cyr"
+include "src/tz.cyr"
+include "src/_compat.cyr"
+
+alloc_init();
+
+# ---- a TZif writer -------------------------------------------------------------------------
+
+var TW = alloc(70000);   # the file being built
+var tw_n = 0;
+
+fn tw_u8(v): i64 { store8(TW + tw_n, v & 255); tw_n = tw_n + 1; return 0; }
+fn tw_be32(v): i64 {
+    tw_u8(v >> 24); tw_u8(v >> 16); tw_u8(v >> 8); tw_u8(v);
+    return 0;
+}
+fn tw_be64(v): i64 { tw_be32(v >> 32); tw_be32(v); return 0; }
+fn tw_bytes(s, n): i64 { memcpy(TW + tw_n, s, n); tw_n = tw_n + n; return 0; }
+# A 44-byte header: magic, version byte, 15 zeros, the six counts.
+fn tw_hdr(ver, isut, isstd, leap, timecnt, typecnt, charcnt): i64 {
+    tw_bytes("TZif", 4);
+    tw_u8(ver);
+    var i = 0;
+    while (i < 15) { tw_u8(0); i = i + 1; }
+    tw_be32(isut); tw_be32(isstd); tw_be32(leap); tw_be32(timecnt); tw_be32(typecnt); tw_be32(charcnt);
+    return 0;
+}
+# A ttinfo record: utoff, isdst, abbreviation index.
+fn tw_type(utoff, isdst, idx): i64 { tw_be32(utoff); tw_u8(isdst); tw_u8(idx); return 0; }
+
+# A version-1 file: EST (type 0) and EDT (type 1); EDT from 1000000000 (2001-09-09), EST again
+# from 1100000000 (2004-11-09).
+fn tw_v1(): i64 {
+    tw_n = 0;
+    tw_hdr(0, 0, 0, 0, 2, 2, 8);
+    tw_be32(1000000000); tw_be32(1100000000);
+    tw_u8(1); tw_u8(0);
+    tw_type(0 - 18000, 0, 0); tw_type(0 - 14400, 1, 4);
+    tw_bytes("EST\0EDT\0", 8);
+    return tw_n;
+}
+
+# A version-2 file: a v1 block, then the 64-bit block (one transition at 0 to EST, from LMT),
+# then the footer "\n<footer>\n". With footer 0 there is no footer at all.
+fn tw_v2(footer, flen): i64 {
+    tw_n = 0;
+    tw_hdr(50, 0, 0, 0, 0, 1, 4);
+    tw_type(0, 0, 0);
+    tw_bytes("LMT\0", 4);
+    tw_hdr(50, 2, 2, 0, 1, 2, 8);
+    tw_be64(0);
+    tw_u8(1);
+    tw_type(0 - 17762, 0, 0); tw_type(0 - 18000, 0, 4);
+    tw_bytes("LMT\0EST\0", 8);
+    tw_u8(0); tw_u8(1);                  # isstd
+    tw_u8(0); tw_u8(1);                  # isut
+    if (footer != 0) {
+        tw_u8(10);
+        tw_bytes(footer, flen);
+        tw_u8(10);
+    }
+    return tw_n;
+}
+
+var zz = 0;
+var zn = 0;
+
+test_group("tz: a version-1 TZif file (1.11.2)");
+zn = tw_v1();
+zz = bayan_tz_parse_tzif(TW, zn);
+assert(zz != 0, "tz v1: parses");
+assert_eq(bayan_tz_zone_offset(zz, 999999999), 0 - 18000, "tz v1: before the first transition, the first non-DST type");
+assert_eq(bayan_tz_zone_isdst(zz, 999999999), 0, "tz v1: and its isdst");
+assert_eq(bayan_tz_zone_offset(zz, 1000000000), 0 - 14400, "tz v1: at the first transition, EDT");
+assert_eq(bayan_tz_zone_isdst(zz, 1000000000), 1, "tz v1: isdst 1");
+assert_eq(bayan_tz_zone_offset(zz, 1099999999), 0 - 14400, "tz v1: a second before the next");
+assert_eq(bayan_tz_zone_offset(zz, 1100000000), 0 - 18000, "tz v1: at the last transition, EST");
+assert_eq(bayan_tz_zone_offset(zz, 4000000000), 0 - 18000, "tz v1: past it, no footer, the last type");
+assert_eq(bayan_tz_zone_isdst(zz, 4000000000), 0, "tz v1: isdst 0 there");
+assert_eq(bayan_tz_zone_offset(zz, 0 - 4000000000), 0 - 18000, "tz v1: long before, the first non-DST type");
+# Type 0 DST: before the first transition the first non-DST type is type 1.
+store8(TW + 44 + 8 + 2 + 4, 1);          # type 0 isdst = 1
+store8(TW + 44 + 8 + 2 + 10, 0);         # type 1 isdst = 0
+zz = bayan_tz_parse_tzif(TW, zn);
+assert_eq(bayan_tz_zone_offset(zz, 0), 0 - 14400, "tz v1: type 0 is DST, so before the first transition type 1 answers");
+assert_eq(bayan_tz_zone_isdst(zz, 0), 0, "tz v1: type 1's isdst");
+store8(TW + 44 + 8 + 2 + 10, 1);         # both DST: type 0 answers, with its isdst
+zz = bayan_tz_parse_tzif(TW, zn);
+assert_eq(bayan_tz_zone_offset(zz, 0), 0 - 18000, "tz v1: no non-DST type, so type 0");
+assert_eq(bayan_tz_zone_isdst(zz, 0), 1, "tz v1: type 0's isdst, 1");
+# 32-bit times are signed.
+zn = tw_v1();
+store8(TW + 44, 128); store8(TW + 45, 0); store8(TW + 46, 0); store8(TW + 47, 0);
+zz = bayan_tz_parse_tzif(TW, zn);
+assert_eq(bayan_tz_zone_offset(zz, 0 - 2147483648), 0 - 14400, "tz v1: a 32-bit time 0x80000000 is -2^31");
+assert_eq(bayan_tz_zone_offset(zz, 0 - 2147483649), 0 - 18000, "tz v1: a second before it, the first non-DST type");
+
+test_group("tz: a version-2 TZif file and its footer rule (1.11.2)");
+zn = tw_v2("EST5EDT,M3.2.0,M11.1.0", 22);
+zz = bayan_tz_parse_tzif(TW, zn);
+assert(zz != 0, "tz v2: parses");
+assert_eq(bayan_tz_zone_offset(zz, 0 - 1), 0 - 17762, "tz v2: the 64-bit block: LMT before 0");
+assert_eq(bayan_tz_zone_offset(zz, 1710053999), 0 - 18000, "tz v2: past the last transition the footer answers: EST");
+assert_eq(bayan_tz_zone_offset(zz, 1710054000), 0 - 14400, "tz v2: the footer's DST start, 2024-03-10 07:00 UTC");
+assert_eq(bayan_tz_zone_isdst(zz, 1710054000), 1, "tz v2: isdst 1 under the footer");
+assert_eq(bayan_tz_zone_offset(zz, 1730613600), 0 - 18000, "tz v2: the footer's DST end");
+assert_eq(bayan_tz_zone_offset(zz, 32519318400), 0 - 14400, "tz v2: the footer in the year 3000's summer");
+zn = tw_v2("garbage", 7);
+zz = bayan_tz_parse_tzif(TW, zn);
+assert(zz != 0, "tz v2: a footer that is not a rule still parses");
+assert_eq(bayan_tz_zone_offset(zz, 1720000000), 0 - 18000, "tz v2: with no rule, the last type answers");
+zn = tw_v2("", 0);
+zz = bayan_tz_parse_tzif(TW, zn);
+assert_eq(bayan_tz_zone_offset(zz, 1720000000), 0 - 18000, "tz v2: an empty footer is no rule");
+zn = tw_v2(0, 0);
+zz = bayan_tz_parse_tzif(TW, zn);
+assert_eq(bayan_tz_zone_offset(zz, 1720000000), 0 - 18000, "tz v2: no footer is no rule");
+zn = tw_v2("EST5EDT,M3.2.0,M11.1.0", 22);
+zz = bayan_tz_parse_tzif(TW, zn - 1);
+assert_eq(bayan_tz_zone_offset(zz, 1720000000), 0 - 14400, "tz v2: a footer missing its last newline still reads");
+# Every truncation of the file before the end of its data is refused; from there on it parses.
+# Each cut is placed flush against a PROT_NONE page, so a read past it is a fault, not a read of
+# whatever follows.
+var TZ_FENCE = mmap_anon(8192) + 4096;
+assert_eq(cyr_mprotect(TZ_FENCE, 4096, 0), 0, "tz v2: (the fence page)");
+var tz_data_end = zn - 24;               # the footer is "\n" + 22 + "\n"
+var tz_cut = 0;
+var tz_cut_bad = 0;
+var tz_got = 0;
+while (tz_cut <= zn) {
+    memcpy(TZ_FENCE - tz_cut, TW, tz_cut);
+    tz_got = bayan_tz_parse_tzif(TZ_FENCE - tz_cut, tz_cut);
+    if (tz_cut < tz_data_end && tz_got != 0) { tz_cut_bad = tz_cut_bad + 1; }
+    if (tz_cut >= tz_data_end && tz_got == 0) { tz_cut_bad = tz_cut_bad + 1; }
+    tz_cut = tz_cut + 1;
+}
+assert_eq(tz_cut_bad, 0, "tz v2: each of its truncations is refused exactly when its data is cut");
+
+test_group("tz: what the TZif parser refuses (1.11.2)");
+assert_eq(bayan_tz_parse_tzif(0, 100), 0, "tz refuse: a null buffer");
+zn = tw_v1();
+assert_eq(bayan_tz_parse_tzif(TW, 43), 0, "tz refuse: shorter than a header");
+store8(TW, 116);
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: not TZif");
+zn = tw_v1();
+store8(TW + 44 + 8, 2);                  # a transition naming type 2 of 2
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: a transition naming a type the file has not");
+zn = tw_v1();
+store8(TW + 44 + 8 + 2 + 4, 2);          # isdst 2
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: an isdst that is neither 0 nor 1 (glibc refuses it)");
+store8(TW + 44 + 8 + 2 + 4, 1);
+assert(bayan_tz_parse_tzif(TW, zn) != 0, "tz refuse: (isdst 1 is accepted)");
+zn = tw_v1();
+store8(TW + 39, 0);                      # typecnt 0
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: no types");
+tw_n = 0;
+tw_hdr(0, 0, 0, 0, 0, 0, 0);
+assert_eq(bayan_tz_parse_tzif(TW, tw_n), 0, "tz refuse: no types and no transitions (RFC 9636: typecnt is not zero)");
+zn = tw_v1();
+store8(TW + 32, 127);                    # timecnt 0x7F000002: far past the bytes
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: a count past the bytes");
+zn = tw_v1();
+store8(TW + 28, 255); store8(TW + 29, 255); store8(TW + 30, 255); store8(TW + 31, 255);
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: a leap count of 2^32 - 1");
+zn = tw_v2(0, 0);
+store8(TW + 44 + 6 + 4, 116);            # the second header's magic
+assert_eq(bayan_tz_parse_tzif(TW, zn), 0, "tz refuse: a v2 file whose second header is not TZif");
+zn = tw_v2(0, 0);
+store8(TW + 43, 200);                    # v1 charcnt 200: the v1 block runs past the file
+memcpy(TZ_FENCE - zn, TW, zn);
+assert_eq(bayan_tz_parse_tzif(TZ_FENCE - zn, zn), 0, "tz refuse: a v1 block longer than the file (at a PROT_NONE page)");
+zn = tw_v2(0, 0);
+assert_eq(bayan_tz_parse_tzif(TW, 44 + 10 + 43), 0, "tz refuse: a v2 file cut inside its second header");
+
+test_group("tz: POSIX TZ strings, every form, against GNU date (1.11.2)");
+var tz_p = bayan_tz_parse_posix("EST5EDT,M3.2.0,M11.1.0", 22);
+assert_eq(bayan_tz_zone_offset(tz_p, 1710053999), 0 - 18000, "tz posix Mm.w.d: EST a second before the start");
+assert_eq(bayan_tz_zone_offset(tz_p, 1710054000), 0 - 14400, "tz posix Mm.w.d: EDT at 2024-03-10 07:00 UTC");
+assert_eq(bayan_tz_zone_isdst(tz_p, 1710054000), 1, "tz posix Mm.w.d: isdst 1");
+assert_eq(bayan_tz_zone_offset(tz_p, 1730613599), 0 - 14400, "tz posix Mm.w.d: EDT a second before the end");
+assert_eq(bayan_tz_zone_offset(tz_p, 1730613600), 0 - 18000, "tz posix Mm.w.d: EST at 2024-11-03 06:00 UTC");
+assert_eq(bayan_tz_zone_isdst(tz_p, 1730613600), 0, "tz posix Mm.w.d: isdst 0");
+assert_eq(bayan_tz_zone_offset(tz_p, 0 - 86400), 0 - 18000, "tz posix: a northern rule before 1970 is standard time (glibc)");
+assert_eq(bayan_tz_zone_offset(tz_p, 0 - 15897600), 0 - 18000, "tz posix: even in July 1969 (glibc's 1970 floor)");
+assert_eq(bayan_tz_zone_offset(bayan_tz_parse_posix("AEST-10AEDT,M10.1.0,M4.1.0/3", 28), 0 - 15897600), 39600,
+  "tz posix: a southern rule in July 1969 is DST (the same floor)");
+tz_p = bayan_tz_parse_posix("<+0330>-3:30", 12);
+assert_eq(bayan_tz_zone_offset(tz_p, 1700000000), 12600, "tz posix: a quoted name, a half-hour offset east");
+tz_p = bayan_tz_parse_posix("AEST-10AEDT,M10.1.0,M4.1.0/3", 28);
+assert_eq(bayan_tz_zone_offset(tz_p, 1704067200), 39600, "tz posix southern: AEDT in January");
+assert_eq(bayan_tz_zone_isdst(tz_p, 1704067200), 1, "tz posix southern: isdst 1");
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 36000, "tz posix southern: AEST in July");
+assert_eq(bayan_tz_zone_offset(tz_p, 0 - 86400), 39600, "tz posix southern: DST before 1970 too (glibc)");
+tz_p = bayan_tz_parse_posix("IST-1GMT0,M10.5.0,M3.5.0/1", 26);
+assert_eq(bayan_tz_zone_offset(tz_p, 1704067200), 0, "tz posix negative DST: GMT in January");
+assert_eq(bayan_tz_zone_isdst(tz_p, 1704067200), 1, "tz posix negative DST: which is the DST half");
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 3600, "tz posix negative DST: IST in July");
+tz_p = bayan_tz_parse_posix("AAA3BBB,J60/2,300/3", 19);
+assert_eq(bayan_tz_zone_offset(tz_p, 1709265600), 0 - 10800, "tz posix Jn: J60 is March 1 even in a leap year");
+assert_eq(bayan_tz_zone_offset(tz_p, 1709269200), 0 - 7200, "tz posix Jn: its 02:00 local");
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 0 - 7200, "tz posix: BBB in July");
+assert_eq(bayan_tz_zone_offset(tz_p, 1735603200), 0 - 10800, "tz posix n: day 300 (counting Feb 29) ends it");
+tz_p = bayan_tz_parse_posix("EST5EDT4,0/0,J365/25", 20);
+assert_eq(bayan_tz_zone_offset(tz_p, 1704067200), 0 - 18000, "tz posix permanent DST: not yet at 00:00 UTC Jan 1");
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 0 - 14400, "tz posix permanent DST: in July");
+tz_p = bayan_tz_parse_posix("AAA3BBB,M3.2.0/-2,M11.1.0/26", 28);
+assert_eq(bayan_tz_zone_offset(tz_p, 1710046800), 0 - 7200, "tz posix: a negative rule time");
+tz_p = bayan_tz_parse_posix("EST99", 5);
+assert_eq(bayan_tz_zone_offset(tz_p, 0), 0 - 86400, "tz posix: an offset's hours stop at 24");
+tz_p = bayan_tz_parse_posix("AAA5:30:15", 10);
+assert_eq(bayan_tz_zone_offset(tz_p, 0), 0 - 19815, "tz posix: an offset with seconds");
+tz_p = bayan_tz_parse_posix("AAA5:99:99", 10);
+assert_eq(bayan_tz_zone_offset(tz_p, 0), 0 - 21599, "tz posix: minutes and seconds stop at 59");
+tz_p = bayan_tz_parse_posix("<ABC>5", 6);
+assert_eq(bayan_tz_zone_offset(tz_p, 0), 0 - 18000, "tz posix: a three-character quoted name");
+tz_p = bayan_tz_parse_posix("XST8XDT", 7);
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 0 - 25200, "tz posix: DST with no dates takes the US rules");
+assert_eq(bayan_tz_zone_isdst(tz_p, 1719792000), 1, "tz posix: (isdst 1 in July)");
+tz_p = bayan_tz_parse_posix("XST8XDT7", 8);
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 0 - 25200, "tz posix: an explicit DST offset");
+tz_p = bayan_tz_parse_posix("EST5EDTignored", 7);
+assert_eq(bayan_tz_zone_offset(tz_p, 1719792000), 0 - 14400, "tz posix: the length given is the string; bytes past it are not read");
+tz_p = bayan_tz_parse_posix("EST5EDT,J00000000000000000060,300", 33);
+assert(tz_p != 0, "tz posix: leading zeros are a number's, as strtoul reads them");
+
+test_group("tz: what the POSIX parser refuses (1.11.2)");
+assert_eq(bayan_tz_parse_posix("", 0), 0, "tz posix refuse: empty");
+assert_eq(bayan_tz_parse_posix(0, 5), 0, "tz posix refuse: null");
+assert_eq(bayan_tz_parse_posix("ES5", 3), 0, "tz posix refuse: a name of two letters");
+assert_eq(bayan_tz_parse_posix("<A>5", 4), 0, "tz posix refuse: a quoted name of one character");
+assert_eq(bayan_tz_parse_posix("<+0530", 6), 0, "tz posix refuse: an unterminated quoted name");
+assert_eq(bayan_tz_parse_posix("EST", 3), 0, "tz posix refuse: no offset");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.2.0", 14), 0, "tz posix refuse: a start with no end");
+assert_eq(bayan_tz_parse_posix("EST5,", 5), 0, "tz posix refuse: a trailing comma");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.2.0,M11.1.0x", 23), 0, "tz posix refuse: bytes after the end date");
+assert_eq(bayan_tz_parse_posix("EST5EDT,J0,J10", 14), 0, "tz posix refuse: J0 (Jn is 1..365)");
+assert_eq(bayan_tz_parse_posix("EST5EDT,J366,J10", 16), 0, "tz posix refuse: J366");
+assert_eq(bayan_tz_parse_posix("EST5EDT,366,10", 14), 0, "tz posix refuse: n of 366 (n is 0..365)");
+assert_eq(bayan_tz_parse_posix("EST5EDT,J18446744073709551676,J10", 33), 0, "tz posix refuse: a J day that wraps to 60 in 64 bits (darshini read J60)");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M13.1.0,M11.1.0", 23), 0, "tz posix refuse: month 13");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M0.1.0,M11.1.0", 22), 0, "tz posix refuse: month 0");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.0.0,M11.1.0", 22), 0, "tz posix refuse: week 0");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.6.0,M11.1.0", 22), 0, "tz posix refuse: week 6");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.2.7,M11.1.0", 22), 0, "tz posix refuse: weekday 7");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.2,M11.1.0", 20), 0, "tz posix refuse: Mm.w with no day");
+assert_eq(bayan_tz_parse_posix("EST5EDT,M3.2.0/,M11.1.0", 23), 0, "tz posix refuse: a '/' with no time");
+assert(bayan_tz_parse_posix("EST5EDT,J365,J1", 15) != 0, "tz posix refuse: (J365 and J1 are in range)");
+assert(bayan_tz_parse_posix("EST5EDT,0,365", 13) != 0, "tz posix refuse: (n of 0 and 365 are in range)");
+assert(bayan_tz_parse_posix("EST5EDT,M12.5.6,M1.1.0", 22) != 0, "tz posix refuse: (M12.5.6 and M1.1.0 are in range)");
+
+test_group("tz: the loader's file rules (1.11.2)");
+assert_eq(bayan_tz_load(""), 0, "tz load: TZ empty is UTC");
+assert_eq(bayan_tz_load(":"), 0, "tz load: TZ ':' is UTC");
+assert_eq(bayan_tz_load("/"), 0, "tz load: a directory is not a zone (and '/' is no POSIX string)");
+assert_eq(bayan_tz_load("/dev/null"), 0, "tz load: a device is not a zone");
+assert_eq(bayan_tz_load("/no/such/zone/file"), 0, "tz load: an absent file, and no POSIX string either");
+var tz_ld = bayan_tz_load(":EST5EDT,M3.2.0,M11.1.0");
+assert_eq(bayan_tz_zone_offset(tz_ld, 1710054000), 0 - 14400, "tz load: a POSIX string after one ':'");
+tz_ld = bayan_tz_load("::EST5");
+assert_eq(tz_ld, 0, "tz load: only one ':' is dropped");
+# A zone file of our own, by absolute path.
+var tz_path = alloc(64);
+var tz_pl = 0;
+memcpy(tz_path, "/tmp/bayan-tz-", 14);
+tz_pl = 14 + fmt_int_buf(sys_getpid(), tz_path + 14);
+memcpy(tz_path + tz_pl, ".tzif", 6);
+zn = tw_v2("EST5EDT,M3.2.0,M11.1.0", 22);
+assert_eq(file_write_all(tz_path, TW, zn), zn, "tz load: (the fixture is written)");
+tz_ld = bayan_tz_load(tz_path);
+assert(tz_ld != 0, "tz load: an absolute path to a TZif file");
+assert_eq(bayan_tz_zone_offset(tz_ld, 1710054000), 0 - 14400, "tz load: answers as the parsed bytes do");
+assert_eq(bayan_tz_zone_offset(tz_ld, 0 - 1), 0 - 17762, "tz load: its transitions too");
+var tz_colon = alloc(80);
+store8(tz_colon, 58);
+memcpy(tz_colon + 1, tz_path, tz_pl + 6);
+assert_eq(bayan_tz_zone_offset(bayan_tz_load(tz_colon), 0 - 1), 0 - 17762, "tz load: ':' and an absolute path");
+# The size cap: 65,536 bytes loads (trailing bytes after a v1 file's data are ignored), 65,537
+# does not.
+zn = tw_v1();
+memset(TW + zn, 0, 65537 - zn);
+assert_eq(file_write_all(tz_path, TW, 65536), 65536, "tz load: (a 64 KiB fixture)");
+assert(bayan_tz_load(tz_path) != 0, "tz load: a file of exactly 65,536 bytes loads");
+assert_eq(file_write_all(tz_path, TW, 65537), 65537, "tz load: (a 64 KiB + 1 fixture)");
+assert_eq(bayan_tz_load(tz_path), 0, "tz load: a file over 65,536 bytes is refused, not cut");
+assert(bayan_tz_parse_tzif(TW, 65537) != 0, "tz load: (the same bytes parse when handed over)");
+assert_eq(file_write_all(tz_path, TW, 0), 0, "tz load: (an empty fixture)");
+assert_eq(bayan_tz_load(tz_path), 0, "tz load: an empty file is refused");
+sys_unlinkat(0 - 100, tz_path, 0);
+# A FIFO: stat says size 0, so it is never opened (an open with no writer would block).
+assert_eq(sys_mknodat(0 - 100, tz_path, 0x1000 | 0x1A4, 0), 0, "tz load: (a FIFO fixture)");
+assert_eq(bayan_tz_load(tz_path), 0, "tz load: a FIFO is UTC, at once");
+sys_unlinkat(0 - 100, tz_path, 0);
+# TZ unset reads /etc/localtime; a host without one reads UTC.
+assert_eq(bayan_tz_zone_offset(bayan_tz_load(0), 1720000000), bayan_tz_zone_offset(bayan_tz_load("/etc/localtime"), 1720000000),
+  "tz load: TZ unset is /etc/localtime");
+
+test_group("tz: bayan_tz_init and darshini's names (1.11.2)");
+# The process's own TZ decides the zone; whatever it is, the module state must answer as a
+# direct load of the same value does.
+assert_eq(bayan_tz_init(), 0, "tz init: returns 0");
+var tz_env = bayan_tz_load(getenv("TZ"));
+var tz_i = 0;
+var tz_bad = 0;
+while (tz_i < 40) {
+    var tz_t = 0 - 4000000000 + tz_i * 400000000;
+    if (bayan_tz_offset(tz_t) != bayan_tz_zone_offset(tz_env, tz_t)) { tz_bad = tz_bad + 1; }
+    if (bayan_tz_isdst(tz_t) != bayan_tz_zone_isdst(tz_env, tz_t)) { tz_bad = tz_bad + 1; }
+    tz_i = tz_i + 1;
+}
+assert_eq(tz_bad, 0, "tz init: bayan_tz_offset / _isdst answer as bayan_tz_load(getenv(\"TZ\")) does");
+assert_eq(bayan_tz_zone() != 0, tz_env != 0, "tz init: bayan_tz_zone is the loaded zone, or 0 for UTC");
+assert_eq(tz_init(), 0, "tz compat: tz_init returns 0, and may be called again");
+assert_eq(tz_init(), 0, "tz compat: (again)");
+assert_eq(tz_offset(1720000000), bayan_tz_offset(1720000000), "tz compat: tz_offset is bayan_tz_offset");
+assert_eq(bayan_tz_zone_offset(0, 1720000000), 0, "tz: a zone of 0 is UTC");
+assert_eq(bayan_tz_zone_isdst(0, 1720000000), 0, "tz: and never daylight time");
+
+test_group("tz: each allocation point refused alone returns 0 and gives back the rest (1.11.2)");
+var ta_nth = 0;
+var ta_calls = 0;
+var ta_ptr = alloc(8 * 4096);
+var ta_n = 0;
+fn _ta_alloc(state, size): i64 {
+    ta_calls = ta_calls + 1;
+    if (ta_calls == ta_nth) { return 0; }
+    var p = alloc(size);
+    store64(ta_ptr + ta_n * 8, p);
+    ta_n = ta_n + 1;
+    return p;
+}
+fn _ta_free(state, ptr): i64 {
+    var i = 0;
+    while (i < ta_n) {
+        if (load64(ta_ptr + i * 8) == ptr) { store64(ta_ptr + i * 8, 0); return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn _ta_live(): i64 {
+    var k = 0;
+    var i = 0;
+    while (i < ta_n) {
+        if (load64(ta_ptr + i * 8) != 0) { k = k + 1; }
+        i = i + 1;
+    }
+    return k;
+}
+var TA = allocator_new(&_ta_alloc, &_bump_realloc, &_ta_free, &_bump_reset, 0);
+# The TZif parse with its footer rule: the zone, six tables, the rule.
+zn = tw_v2("EST5EDT,M3.2.0,M11.1.0", 22);
+ta_nth = 0; ta_calls = 0; ta_n = 0;
+var ta_z = bayan_tz_parse_tzif_a(TA, TW, zn);
+assert(ta_z != 0, "tz alloc: the counting allocator grants a whole parse");
+var ta_points = ta_calls;
+assert_eq(ta_points, 8, "tz alloc: a TZif parse with a footer allocates 8 blocks");
+bayan_tz_zone_free_a(TA, ta_z);
+assert_eq(_ta_live(), 0, "tz alloc: bayan_tz_zone_free_a gives every block back");
+var ta_k = 1;
+var ta_partial = 0;
+var ta_held = 0;
+while (ta_k <= 7) {
+    ta_nth = ta_k; ta_calls = 0; ta_n = 0;
+    if (bayan_tz_parse_tzif_a(TA, TW, zn) != 0) { ta_partial = ta_partial + 1; }
+    ta_held = ta_held + _ta_live();
+    ta_k = ta_k + 1;
+}
+assert_eq(ta_partial, 0, "tz alloc: each of the zone and its six tables, refused, returns 0");
+assert_eq(ta_held, 0, "tz alloc: and gives back what it had taken");
+# The eighth is the footer's rule: refused, the zone has no rule, as for a footer that is not one.
+ta_nth = 8; ta_calls = 0; ta_n = 0;
+ta_z = bayan_tz_parse_tzif_a(TA, TW, zn);
+assert(ta_z != 0, "tz alloc: a refused footer rule leaves a zone without one");
+assert_eq(bayan_tz_zone_offset(ta_z, 1720000000), 0 - 18000, "tz alloc: (whose last type answers)");
+# A refused file costs nothing.
+ta_nth = 0; ta_calls = 0; ta_n = 0;
+store8(TW + 44 + 10 + 44 + 8 + 1 + 4, 7);   # the 64-bit block's type 0: isdst 7
+assert_eq(bayan_tz_parse_tzif_a(TA, TW, zn), 0, "tz alloc: (a bad isdst is refused)");
+assert_eq(ta_calls, 0, "tz alloc: before any allocation");
+# The POSIX parse: the rule, then the zone.
+ta_nth = 0; ta_calls = 0; ta_n = 0;
+assert(bayan_tz_parse_posix_a(TA, "EST5EDT,M3.2.0,M11.1.0", 22) != 0, "tz alloc: a POSIX parse");
+assert_eq(ta_calls, 2, "tz alloc: allocates the rule and the zone");
+ta_k = 1;
+ta_partial = 0;
+ta_held = 0;
+while (ta_k <= 2) {
+    ta_nth = ta_k; ta_calls = 0; ta_n = 0;
+    if (bayan_tz_parse_posix_a(TA, "EST5EDT,M3.2.0,M11.1.0", 22) != 0) { ta_partial = ta_partial + 1; }
+    ta_held = ta_held + _ta_live();
+    ta_k = ta_k + 1;
+}
+assert_eq(ta_partial, 0, "tz alloc: either refused, the POSIX parse returns 0");
+assert_eq(ta_held, 0, "tz alloc: and holds nothing");
+# The loader: a file read, its path, a refused read buffer falls back to the POSIX parse.
+zn = tw_v2("EST5EDT,M3.2.0,M11.1.0", 22);
+file_write_all(tz_path, TW, zn);
+ta_nth = 0; ta_calls = 0; ta_n = 0;
+ta_z = bayan_tz_load_a(TA, tz_path);
+assert(ta_z != 0, "tz alloc: a load through the allocator");
+assert_eq(ta_calls, 9, "tz alloc: the file's buffer, then the parse's 8");
+assert_eq(_ta_live(), 8, "tz alloc: the file's buffer goes back once parsed");
+ta_k = 1;
+ta_partial = 0;
+while (ta_k <= 8) {
+    ta_nth = ta_k; ta_calls = 0; ta_n = 0;
+    if (bayan_tz_load_a(TA, tz_path) != 0) { ta_partial = ta_partial + 1; }
+    if (_ta_live() != 0) { ta_held = ta_held + 1; }
+    ta_k = ta_k + 1;
+}
+assert_eq(ta_partial, 0, "tz alloc: each refused allocation of a load returns 0 (a path is no POSIX string)");
+assert_eq(ta_held, 0, "tz alloc: and holds nothing");
+sys_unlinkat(0 - 100, tz_path, 0);
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

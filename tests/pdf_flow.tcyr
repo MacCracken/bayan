@@ -1,0 +1,312 @@
+# pdf_flow.tcyr — the flow and table layer (src/pdf_flow.cyr, 1.11.2).
+#
+# Gap 5 of docs/development/issues/2026-11-05-pdf-writer-gaps-for-a-qa-report.md:
+# paragraphs, headings, rules and page breaks with a running page-numbered
+# footer, and tables whose cells wrap by measure, whose rows break across pages
+# and whose header repeats on each page. Every row reads the written file back
+# through bayan's own reader: pages, text, and where on the page it landed.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/pdf.cyr"
+include "src/pdf_flow.cyr"
+
+alloc_init();
+
+var A4W = bayan_pdf_page_size_w(PDF_PAGE_A4);
+var A4H = bayan_pdf_page_size_h(PDF_PAGE_A4);
+
+fn pf_slurp(path): Str {
+    var n: i64[1];
+    var buf = file_read_whole(path, &n);
+    if (buf == 0) { return 0; }
+    return str_new(buf, load64(&n));
+}
+
+# Count `needle` in `hay`.
+fn pf_count(hay: Str, needle): i64 {
+    var n = 0;
+    var p = str_data(hay);
+    var hn = str_len(hay);
+    var k = strlen(needle);
+    var i = 0;
+    while (i + k <= hn) {
+        if (memeq(p + i, needle, k) == 1) { n = n + 1; i = i + k; }
+        else { i = i + 1; }
+    }
+    return n;
+}
+
+# The written document, read back.
+fn pf_back(doc): i64 { return bayan_pdf_parse(bayan_pdf_to_bytes(doc)); }
+
+# ============================================================================
+test_group("flow: set-up refusals");
+var d0 = bayan_pdf_new();
+assert_eq(bayan_pdf_flow_new(0, A4W, A4H), 0, "flow: needs a document");
+assert_eq(bayan_pdf_flow_new(d0, 0, A4H), 0, "flow: and a page size");
+var f0 = bayan_pdf_flow_new(d0, A4W, A4H);
+assert_neq(f0, 0, "flow: new");
+assert_eq(bayan_pdf_flow_page(f0), 0, "flow: no page before the first content");
+assert_eq(bayan_pdf_flow_page_count(f0), 0, "flow: (none counted)");
+assert_eq(bayan_pdf_flow_set_margins(f0, 0 - 1, 0, 0, 0), 0 - 1, "flow: a negative margin is refused");
+assert_eq(bayan_pdf_flow_set_margins(f0, 300000, 0, 300000, 0), 0 - 1, "flow: margins that leave no column too");
+assert_eq(bayan_pdf_flow_set_margins(f0, 0, 500000, 0, 400000), 0 - 1, "flow: and margins that leave no height");
+assert_eq(bayan_pdf_flow_set_margins(f0, 50000, 60000, 50000, 60000), 0, "flow: set_margins");
+assert_eq(bayan_pdf_flow_set_font(f0, PDF_FONT_TIMES_ROMAN, 0, 12000), 0 - 1, "flow: a zero size is refused");
+assert_eq(bayan_pdf_flow_set_font(f0, PDF_FONT_TIMES_ROMAN, 12000, 10000), 0 - 1, "flow: and a leading below the size");
+assert_eq(bayan_pdf_flow_set_font(f0, PDF_FONT_TIMES_ROMAN, 10000, 13000), 0, "flow: set_font");
+assert_eq(bayan_pdf_flow_set_heading_font(f0, PDF_FONT_TIMES_BOLD), 0, "flow: set_heading_font");
+assert_eq(bayan_pdf_flow_set_footer(f0, str_from("x"), 0), 0 - 1, "flow: a zero footer size is refused");
+assert_eq(bayan_pdf_flow_heading(f0, str_from("x"), 4), 0 - 1, "flow: a heading level past 3 is refused");
+assert_eq(bayan_pdf_flow_paragraph(f0, 0), 0 - 1, "flow: a null paragraph is refused");
+assert_eq(bayan_pdf_flow_space(f0, 0 - 1), 0 - 1, "flow: negative space is refused");
+assert_eq(bayan_pdf_flow_paragraph(4242, str_from("x")), 0 - 1, "flow: a non-flow is refused");
+assert_eq(bayan_pdf_flow_y(4242), 0, "flow: (y of a non-flow is 0)");
+assert_eq(bayan_pdf_flow_page_count(4242), 0, "flow: (and its page count)");
+assert_eq(bayan_pdf_flow_page(4242), 0, "flow: (and its page)");
+assert_eq(bayan_pdf_flow_rule(4242), 0 - 1, "flow: (rule)");
+assert_eq(bayan_pdf_flow_page_break(4242), 0 - 1, "flow: (page_break)");
+assert_eq(bayan_pdf_flow_finish(4242), 0 - 1, "flow: (finish)");
+assert_eq(bayan_pdf_flow_set_heading_font(4242, 0), 0 - 1, "flow: (set_heading_font)");
+assert_eq(bayan_pdf_flow_set_footer(4242, 0, 9000), 0 - 1, "flow: (set_footer)");
+assert_eq(bayan_pdf_flow_set_font(4242, 0, 9000, 9000), 0 - 1, "flow: (set_font)");
+assert_eq(bayan_pdf_flow_set_margins(4242, 0, 0, 0, 0), 0 - 1, "flow: (set_margins)");
+assert_eq(bayan_pdf_flow_space(4242, 0), 0 - 1, "flow: (space)");
+assert_eq(bayan_pdf_flow_heading(4242, str_from("x"), 1), 0 - 1, "flow: (heading)");
+
+# ============================================================================
+test_group("flow: paragraphs break across pages; the footer numbers them");
+var d1 = bayan_pdf_new();
+var f1 = bayan_pdf_flow_new(d1, A4W, A4H);
+assert_eq(bayan_pdf_flow_set_footer(f1, str_from("page {page} of {pages}"), 9000), 0, "flow: set_footer");
+assert_eq(bayan_pdf_flow_heading(f1, str_from("QA report"), 1), 0, "flow: a heading");
+assert_eq(bayan_pdf_flow_page_count(f1), 1, "flow: the first content made a page");
+var f1_top = A4H - 72000;
+assert_lt(bayan_pdf_flow_y(f1), f1_top, "flow: and moved the cursor down");
+assert_eq(bayan_pdf_flow_rule(f1), 0, "flow: a rule");
+var f1_i = 0;
+var f1_rc = 0;
+while (f1_i < 40) {
+    f1_rc = f1_rc + bayan_pdf_flow_paragraph(f1,
+      str_from("Each paragraph is wrapped by measure and broken across pages between its lines, so the report never computes a coordinate. https://staging.example.com/a/very/long/url/that/must/be/broken/at/the/column/edge/0123456789abcdef"));
+    f1_i = f1_i + 1;
+}
+assert_eq(f1_rc, 0, "flow: forty paragraphs, none refused");
+assert_gt(bayan_pdf_flow_page_count(f1), 2, "flow: they ran onto more pages");
+var f1_pages = bayan_pdf_flow_page_count(f1);
+assert_gte(bayan_pdf_flow_y(f1), 72000 - 20000, "flow: the cursor never ends far below the bottom margin");
+assert_eq(bayan_pdf_flow_page_break(f1), 0, "flow: an explicit page break");
+assert_eq(bayan_pdf_flow_page_count(f1), f1_pages + 1, "flow: adds a page");
+assert_eq(bayan_pdf_flow_paragraph(f1, str_from("Last page.\nA second line.")), 0, "flow: a paragraph with a newline");
+assert_eq(bayan_pdf_flow_space(f1, 12000), 0, "flow: space");
+assert_eq(bayan_pdf_flow_finish(f1), 0, "flow: finish draws the footers");
+assert_eq(bayan_pdf_flow_finish(f1), 0, "flow: a second finish draws nothing more");
+var b1 = pf_back(d1);
+assert_neq(b1, 0, "flow: the document is written and reads back");
+var b1n = bayan_pdf_page_count(b1);
+assert_eq(b1n, f1_pages + 1, "flow: with every page");
+var b1t = bayan_pdf_extract_text(b1);
+assert_eq(pf_count(b1t, "page 1 of "), 1, "flow: the footer numbers page 1");
+var b1last = bayan_pdf_page_extract_text(b1, bayan_pdf_page(b1, b1n - 1));
+var b1want = str_builder_new();
+str_builder_add_cstr(b1want, "page ");
+str_builder_add_int(b1want, b1n);
+str_builder_add_cstr(b1want, " of ");
+str_builder_add_int(b1want, b1n);
+assert_eq(str_contains(b1last, str_builder_build(b1want)), 1, "flow: and the last page is page n of n");
+assert_eq(str_contains_cstr(b1last, "Last page.\n\nA second line."), 1, "flow: a newline in a paragraph is a line break");
+assert_eq(pf_count(b1t, "Each paragraph is wrapped"), 40, "flow: no paragraph is lost");
+# The URL is broken at the column edge (and once across a page, around that
+# page's footer), so its pieces are joined back first, footer lines left out.
+fn pf_unbreak(s: Str): Str {
+    var sb = str_builder_new();
+    var p = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        var e = i;
+        while (e < n && load8(p + e) != 10) { e = e + 1; }
+        if (!(e - i >= 5 && memeq(p + i, "page ", 5) == 1)) {
+            var k = i;
+            while (k < e) { str_builder_putc(sb, load8(p + k)); k = k + 1; }
+        }
+        i = e + 1;
+    }
+    return str_builder_build(sb);
+}
+assert_eq(pf_count(pf_unbreak(b1t), "/column/edge/0123456789abcdef"), 40, "flow: nor any of its long URL");
+
+# Every text position on every page lies inside the margins: the column, and
+# above the bottom margin (the footer below it is the exception, at 36 pt).
+fn pf_tm_ok(doc, pg): i64 {
+    var c = bayan_pdf_page_content(doc, pg);
+    var p = str_data(c);
+    var n = str_len(c);
+    var bad = 0;
+    var i = 0;
+    while (i + 11 < n) {
+        if (memeq(p + i, "1 0 0 1 ", 8) == 1) {
+            var j = i + 8;
+            var x = 0;
+            while (load8(p + j) >= 48 && load8(p + j) <= 57) { x = x * 10 + load8(p + j) - 48; j = j + 1; }
+            while (load8(p + j) != 32) { j = j + 1; }
+            j = j + 1;
+            var y = 0;
+            while (load8(p + j) >= 48 && load8(p + j) <= 57) { y = y * 10 + load8(p + j) - 48; j = j + 1; }
+            if (x < 72 || x > 523) { bad = bad + 1; }
+            if (y != 36 && (y < 72 || y > 770)) { bad = bad + 1; }
+            i = j;
+        } else { i = i + 1; }
+    }
+    return bad;
+}
+var b1bad = 0;
+var b1k = 0;
+while (b1k < b1n) { b1bad = b1bad + pf_tm_ok(b1, bayan_pdf_page(b1, b1k)); b1k = b1k + 1; }
+assert_eq(b1bad, 0, "flow: every line lands inside the margins");
+
+# A heading is kept with the line that follows it.
+# The cursor is put 30 pt above the bottom margin: room for the level-2 heading's
+# own 19.8 pt line, not for it and the body line that should follow it.
+var d2 = bayan_pdf_new();
+var f2 = bayan_pdf_flow_new(d2, A4W, A4H);
+while (bayan_pdf_flow_y(f2) > 130000 || bayan_pdf_flow_page(f2) == 0) {
+    bayan_pdf_flow_paragraph(f2, str_from("filler"));
+}
+bayan_pdf_flow_space(f2, bayan_pdf_flow_y(f2) - 72000 - 30000);
+assert_eq(bayan_pdf_flow_y(f2), 102000, "flow: (the cursor is 30 pt above the bottom margin)");
+var f2_pages = bayan_pdf_flow_page_count(f2);
+assert_eq(bayan_pdf_flow_heading(f2, str_from("Results"), 2), 0, "flow: a heading near the foot");
+assert_eq(bayan_pdf_flow_page_count(f2), f2_pages + 1, "flow: starts the next page rather than stranding itself");
+assert_eq(bayan_pdf_flow_heading(f2, str_from("Sub"), 3), 0, "flow: a level-3 heading");
+
+# Content taller than a whole page, on a page that holds nothing yet, starts
+# there: moving on would only leave a blank page behind (and again on the next).
+var d2b = bayan_pdf_new();
+var f2b = bayan_pdf_flow_new(d2b, A4W, A4H);
+var f2b_sb = str_builder_new();
+var f2b_i = 0;
+while (f2b_i < 400) { str_builder_add_cstr(f2b_sb, "heading words "); f2b_i = f2b_i + 1; }
+bayan_pdf_flow_paragraph(f2b, str_from("before the break"));
+bayan_pdf_flow_page_break(f2b);
+assert_eq(bayan_pdf_flow_heading(f2b, str_builder_build(f2b_sb), 1), 0, "flow: a heading taller than a page");
+var b2b = pf_back(d2b);
+assert_eq(str_contains_cstr(bayan_pdf_page_extract_text(b2b, bayan_pdf_page(b2b, 1)), "heading words"), 1,
+  "flow: starts on the fresh page the break made, which is not left blank");
+
+# A refused line is recorded, the flow goes on, and the document refuses to write.
+var d3 = bayan_pdf_new();
+var f3 = bayan_pdf_flow_new(d3, A4W, A4H);
+assert_eq(bayan_pdf_flow_paragraph(f3, str_from("✓ passed")), 0 - 1, "flow: a line Helvetica cannot show is refused");
+assert_eq(bayan_pdf_flow_paragraph(f3, str_from("the next paragraph")), 0, "flow: the next one is drawn");
+assert_eq(bayan_pdf_flow_finish(f3), 0 - 1, "flow: finish reports the refusal");
+assert_eq(str_len(bayan_pdf_to_bytes(d3)), 0, "flow: and the document is not written");
+
+# A flow in a font set shows what Helvetica cannot.
+var SANS = bayan_pdf_ttf_load(pf_slurp("tests/fixtures/fonts/bayan-test-sans.ttf"));
+var CJK = bayan_pdf_ttf_load(pf_slurp("tests/fixtures/fonts/bayan-test-cjk.ttf"));
+var SET = bayan_pdf_fontset_new();
+bayan_pdf_fontset_add(SET, PDF_FONT_HELVETICA);
+bayan_pdf_fontset_add(SET, SANS);
+bayan_pdf_fontset_add(SET, CJK);
+var d4 = bayan_pdf_new();
+var f4 = bayan_pdf_flow_new(d4, A4W, A4H);
+bayan_pdf_flow_set_font(f4, SET, 11000, 14000);
+bayan_pdf_flow_set_heading_font(f4, SET);
+assert_eq(bayan_pdf_flow_heading(f4, str_from("✓ 日本語のページ"), 1), 0, "flow: a heading in a set");
+assert_eq(bayan_pdf_flow_paragraph(f4, str_from("checkout ✗ failed → retry, p99 ≥ 200 ms, Привет")), 0, "flow: a paragraph in a set");
+var b4 = pf_back(d4);
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(b4), "✓ 日本語のページ\n\ncheckout ✗ failed → retry, p99 ≥ 200 ms, Привет"), 1,
+  "flow: and it reads back");
+
+# ============================================================================
+test_group("table: cells wrap, rows break across pages, the header repeats");
+var d5 = bayan_pdf_new();
+var f5 = bayan_pdf_flow_new(d5, A4W, A4H);
+assert_eq(bayan_pdf_table_new(f5, 0), 0, "table: needs a column");
+assert_eq(bayan_pdf_table_new(f5, 33), 0, "table: and at most 32");
+assert_eq(bayan_pdf_table_new(4242, 2), 0, "table: and a flow");
+var t5 = bayan_pdf_table_new(f5, 3);
+assert_neq(t5, 0, "table: new");
+assert_eq(bayan_pdf_table_set_width(t5, 0, 80000), 0, "table: set_width");
+assert_eq(bayan_pdf_table_set_width(t5, 1, 251000), 0, "table: (second)");
+assert_eq(bayan_pdf_table_set_width(t5, 2, 120000), 0, "table: (third)");
+assert_eq(bayan_pdf_table_set_width(t5, 3, 1000), 0 - 1, "table: a column past the last is refused");
+assert_eq(bayan_pdf_table_set_width(t5, 0, 6000), 0 - 1, "table: and a width inside its padding");
+assert_eq(bayan_pdf_table_set_width(4242, 0, 9000), 0 - 1, "table: (and a non-table)");
+bayan_pdf_table_cell(t5, str_from("Check"));
+bayan_pdf_table_cell(t5, str_from("Detail"));
+bayan_pdf_table_cell(t5, str_from("Result"));
+assert_eq(bayan_pdf_table_cell(t5, str_from("extra")), 0 - 1, "table: a fourth cell in a three-column row is refused");
+assert_eq(bayan_pdf_table_cell(4242, str_from("x")), 0 - 1, "table: (a cell of a non-table)");
+assert_eq(bayan_pdf_table_end_header(t5), 0, "table: the header row");
+var t5_i = 0;
+var t5_rc = 0;
+while (t5_i < 60) {
+    bayan_pdf_table_cell(t5, str_from("login"));
+    bayan_pdf_table_cell(t5, str_from("The detail cell wraps by measure inside its column: https://example.com/a/path/long/enough/to/break/0123456789"));
+    if (t5_i == 7) {
+        bayan_pdf_table_cell(t5, 0);
+    } else {
+        bayan_pdf_table_cell(t5, str_from("passed"));
+    }
+    t5_rc = t5_rc + bayan_pdf_table_end_row(t5);
+    t5_i = t5_i + 1;
+}
+assert_eq(t5_rc, 0, "table: sixty rows, none refused");
+bayan_pdf_table_cell(t5, str_from("short row"));
+assert_eq(bayan_pdf_table_end_row(t5), 0, "table: a row with cells missing");
+assert_eq(bayan_pdf_table_rows(t5), 62, "table: 62 rows drawn, the header included once");
+assert_eq(bayan_pdf_table_rows(4242), 0, "table: (rows of a non-table)");
+assert_eq(bayan_pdf_table_end(t5), 0, "table: end");
+assert_eq(bayan_pdf_table_end(4242), 0 - 1, "table: (end of a non-table)");
+assert_eq(bayan_pdf_table_end_row(4242), 0 - 1, "table: (end_row of a non-table)");
+assert_eq(bayan_pdf_table_end_header(4242), 0 - 1, "table: (end_header of a non-table)");
+assert_eq(bayan_pdf_flow_paragraph(f5, str_from("after the table")), 0, "table: the flow continues after it");
+var t5_pages = bayan_pdf_flow_page_count(f5);
+assert_gt(t5_pages, 2, "table: it ran onto several pages");
+var b5 = pf_back(d5);
+var b5t = bayan_pdf_extract_text(b5);
+assert_eq(pf_count(b5t, "Detail"), t5_pages, "table: the header is on every page it reached");
+assert_eq(pf_count(b5t, "0123456789"), 60, "table: no row's wrapped cell lost its end");
+assert_eq(pf_count(b5t, "passed"), 59, "table: an empty cell is empty");
+assert_eq(pf_count(b5t, "short row"), 1, "table: and a short row is drawn");
+assert_eq(str_contains_cstr(b5t, "after the table"), 1, "table: (with the flow after it)");
+var b5bad = 0;
+var b5k = 0;
+while (b5k < bayan_pdf_page_count(b5)) { b5bad = b5bad + pf_tm_ok(b5, bayan_pdf_page(b5, b5k)); b5k = b5k + 1; }
+assert_eq(b5bad, 0, "table: every cell's text lands inside the margins");
+
+# A row taller than a whole page splits between lines, the rest continuing
+# under the repeated header on the next page.
+var d6 = bayan_pdf_new();
+var f6 = bayan_pdf_flow_new(d6, A4W, A4H);
+var t6 = bayan_pdf_table_new(f6, 2);
+bayan_pdf_table_cell(t6, str_from("Step"));
+bayan_pdf_table_cell(t6, str_from("Log"));
+bayan_pdf_table_end_header(t6);
+var log = str_builder_new();
+var li = 0;
+while (li < 120) { str_builder_add_cstr(log, "log line "); str_builder_add_int(log, li); str_builder_add_cstr(log, "\n"); li = li + 1; }
+bayan_pdf_table_cell(t6, str_from("run"));
+bayan_pdf_table_cell(t6, str_builder_build(log));
+assert_eq(bayan_pdf_table_end_row(t6), 0, "table: a 120-line cell");
+assert_gte(bayan_pdf_flow_page_count(f6), 3, "table: splits across pages");
+var b6t = bayan_pdf_extract_text(pf_back(d6));
+assert_eq(pf_count(b6t, "log line "), 120, "table: every line of it is drawn");
+assert_eq(pf_count(b6t, "Log"), bayan_pdf_flow_page_count(f6), "table: under a header on each page");
+assert_eq(str_contains_cstr(b6t, "log line 119"), 1, "table: to the last");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

@@ -26,11 +26,20 @@ include "lib/fnptr.cyr"
 include "lib/args.cyr"
 
 include "src/pdf.cyr"
+include "src/pdf_flow.cyr"
 
 var LEFT   = 72000;    # 72 pt margin, in milli-points
 var COLUMN = 451000;   # 595 - 72 - 72 pt of usable column width
 
 fn say(m: cstring): i64 { print(m, strlen(m)); return 0; }
+
+# A font file's bytes; the loaded font borrows them.
+fn slurp(path): Str {
+    var n: i64[1];
+    var buf = file_read_whole(path, &n);
+    if (buf == 0) { return 0; }
+    return str_new(buf, load64(&n));
+}
 
 fn die(doc, what: cstring): i64 {
     say("pdf_fixture: ");
@@ -109,6 +118,15 @@ fn main(): i64 {
     y = y - 16000;
     bayan_pdf_text_at(p1, PDF_FONT_HELVETICA, 11000, LEFT, y,
       str_from("Non-ASCII: Resume, cafe, naive - en dash, em dash"));
+    # Every character WinAnsi puts at 0x80..0x9F, where it and Latin-1 differ.
+    # scripts/pdfcheck.py decoded these as Latin-1 C1 controls until 1.11.2 and
+    # printed nothing for them; CI now diffs its text against bayan's reader.
+    y = y - 16000;
+    bayan_pdf_text_at(p1, PDF_FONT_HELVETICA, 11000, LEFT, y,
+      str_from("CP1252: € ‚ ƒ „ … † ‡ ˆ ‰ Š ‹ Œ Ž ‘ ’ “ ” • – — ˜ ™ š › œ ž Ÿ"));
+    y = y - 16000;
+    bayan_pdf_text_at(p1, PDF_FONT_HELVETICA, 11000, LEFT, y,
+      str_from("Latin-1: Résumé, naïve, ½, ©, ¤, ÿ"));
 
     # --- page 2: a monospaced block, proving the Courier faces ---
     var p2 = bayan_pdf_add_page(doc, w, h);
@@ -130,10 +148,60 @@ fn main(): i64 {
     para(p2, PDF_FONT_TIMES_ITALIC, 11000, cy, 16000,
       str_from("Every byte offset in the cross-reference table is measured from the output builder immediately before the object it names is appended, never predicted from a running sum, and each one is re-checked against the bytes it points at before these bytes are returned."));
 
+    # --- pages 3+: the flow and table layer, in a font set over the embedded
+    # TrueType fixtures (1.11.2). The fonts are bayan's own, from
+    # scripts/gen-test-fonts.py; the subsets they embed are part of the bytes the
+    # two targets must agree on. ---
+    var sans = bayan_pdf_ttf_load(slurp("tests/fixtures/fonts/bayan-test-sans.ttf"));
+    var cjk = bayan_pdf_ttf_load(slurp("tests/fixtures/fonts/bayan-test-cjk.ttf"));
+    if (sans == 0 || cjk == 0) { return die(0, "the fixture fonts did not load"); }
+    var set = bayan_pdf_fontset_new();
+    bayan_pdf_fontset_add(set, PDF_FONT_HELVETICA);
+    bayan_pdf_fontset_add(set, sans);
+    bayan_pdf_fontset_add(set, cjk);
+    var fl = bayan_pdf_flow_new(doc, w, h);
+    bayan_pdf_flow_set_font(fl, set, 10000, 13000);
+    bayan_pdf_flow_set_heading_font(fl, set);
+    bayan_pdf_flow_set_footer(fl, str_from("flow page {page} of {pages}"), 8000);
+    bayan_pdf_flow_heading(fl, str_from("Embedded fonts ✓ 日本語"), 1);
+    bayan_pdf_flow_paragraph(fl,
+      str_from("checkout ✗ failed → retry; p99 ≥ 200 ms; Δ; Привет; é Ё 😀. A long token https://staging.example.com/api/v1/really/long/path/token=0123456789abcdef0123456789abcdef0123456789abcdef breaks at the column."));
+    bayan_pdf_flow_rule(fl);
+    var t = bayan_pdf_table_new(fl, 3);
+    bayan_pdf_table_set_width(t, 0, 90000);
+    bayan_pdf_table_set_width(t, 1, 271000);
+    bayan_pdf_table_set_width(t, 2, 90000);
+    bayan_pdf_table_cell(t, str_from("Check"));
+    bayan_pdf_table_cell(t, str_from("Detail"));
+    bayan_pdf_table_cell(t, str_from("Result"));
+    bayan_pdf_table_end_header(t);
+    var ti = 0;
+    while (ti < 45) {
+        bayan_pdf_table_cell(t, str_from("login"));
+        bayan_pdf_table_cell(t, str_from("Visited the page, waited for the redirect → dashboard (ページ) rendered."));
+        if (ti % 5 == 2) { bayan_pdf_table_cell(t, str_from("✗ failed")); }
+        else { bayan_pdf_table_cell(t, str_from("✓ passed")); }
+        bayan_pdf_table_end_row(t);
+        ti = ti + 1;
+    }
+    bayan_pdf_table_end(t);
+    if (bayan_pdf_flow_finish(fl) != 0) { return die(doc, "the flow refused a line"); }
+
     # --- serialise ---
     var r = bayan_pdf_write_file(doc, out);
     if (r != 0) { return die(doc, "write_file"); }
     if (bayan_pdf_doc_error_count(doc) != 0) { return die(doc, "writer recorded an error"); }
+
+    # With a second argument, write bayan's own extraction of the file there:
+    # CI diffs it against scripts/pdfcheck.py --text-only.
+    if (argc() > 2) {
+        var back = bayan_pdf_parse_file(out);
+        if (back == 0) { return die(0, "the written file does not parse back"); }
+        var txt = bayan_pdf_extract_text(back);
+        if (file_write_all(argv(2), str_data(txt), str_len(txt)) != str_len(txt)) {
+            return die(0, "could not write the extracted text");
+        }
+    }
 
     say("pdf_fixture: wrote ");
     say(out);

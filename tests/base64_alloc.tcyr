@@ -1,0 +1,176 @@
+# tests/base64_alloc.tcyr — base64's allocator and caller-buffer forms (1.11.2).
+#
+# selah's MCP server decodes a screenshot per request, several MB each, and every decode stayed on
+# the global bump heap for the life of the process (issue 2026-11-14). Each encoder and decoder now
+# has an `_a` form, through an Allocator, and an `_into` form, into the caller's buffer. They give
+# the original's answers and refusals, and an `_a` decode that refuses gives back what it took.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+
+include "src/base64.cyr"
+
+alloc_init();
+
+# A seeded byte source.
+var RNG = 0x9E3779B97F4A7C15;
+fn _rnd(): i64 {
+    RNG = RNG ^ (RNG << 13);
+    RNG = RNG ^ (RNG >> 7);
+    RNG = RNG ^ (RNG << 17);
+    return RNG;
+}
+
+# An allocator that counts the blocks it has out (alloc +1, free -1) and refuses the n-th request.
+var TK_OUT = 0;
+var TK_N = 0;
+var TK_C = 0;
+fn _tk_alloc(state, size): i64 {
+    TK_C = TK_C + 1;
+    if (TK_C == TK_N) { return 0; }
+    var p = alloc(size);
+    if (p != 0) { TK_OUT = TK_OUT + 1; }
+    return p;
+}
+fn _tk_free(state, p): i64 {
+    if (p != 0) { TK_OUT = TK_OUT - 1; }
+    return 0;
+}
+var TK = allocator_new(&_tk_alloc, &_test_realloc, &_tk_free, &_test_reset, alloc(24));
+fn _tk_arm(n): i64 { TK_N = n; TK_C = 0; TK_OUT = 0; return 0; }
+
+test_group("base64: the lengths");
+assert_eq(bayan_base64_encode_len(0), 0, "encode_len(0)");
+assert_eq(bayan_base64_encode_len(1), 4, "encode_len(1) is one padded group");
+assert_eq(bayan_base64_encode_len(3), 4, "encode_len(3)");
+assert_eq(bayan_base64_encode_len(4), 8, "encode_len(4)");
+assert_eq(bayan_base64_encode_len(0 - 3), 0, "encode_len of a negative count is 0");
+assert_eq(bayan_base64url_encode_len(1), 2, "url encode_len(1): two characters, no padding");
+assert_eq(bayan_base64url_encode_len(2), 3, "url encode_len(2)");
+assert_eq(bayan_base64url_encode_len(3), 4, "url encode_len(3)");
+assert_eq(bayan_base64url_encode_len(0 - 1), 0, "url encode_len of a negative count is 0");
+
+test_group("base64: every form gives the original's answer");
+var src[80];
+var bad = 0;
+var n = 0;
+while (n <= 64) {
+    var i = 0;
+    while (i < n) { store8(&src + i, _rnd() & 255); i = i + 1; }
+    var e0 = bayan_base64_encode(&src, n);
+    var e1 = bayan_base64_encode_a(default_alloc(), &src, n);
+    var u0 = bayan_base64url_encode(&src, n);
+    var u1 = bayan_base64url_encode_a(default_alloc(), &src, n);
+    if (streq(e0, e1) == 0 || streq(u0, u1) == 0) { bad = bad + 1; }
+    if (strlen(e0) != bayan_base64_encode_len(n) || strlen(u0) != bayan_base64url_encode_len(n)) { bad = bad + 1; }
+    var eb[96];
+    var ub[96];
+    if (bayan_base64_encode_into(&src, n, &eb, 96) != strlen(e0)) { bad = bad + 1; }
+    elif (memeq(&eb, e0, strlen(e0)) == 0) { bad = bad + 1; }
+    if (bayan_base64url_encode_into(&src, n, &ub, 96) != strlen(u0)) { bad = bad + 1; }
+    elif (memeq(&ub, u0, strlen(u0)) == 0) { bad = bad + 1; }
+    var d0 = bayan_base64_decode(e0, strlen(e0));
+    var d1 = bayan_base64_decode_a(default_alloc(), e0, strlen(e0));
+    var v0 = bayan_base64url_decode(u0, strlen(u0));
+    var v1 = bayan_base64url_decode_a(default_alloc(), u0, strlen(u0));
+    if (d0 == 0 || d1 == 0 || v0 == 0 || v1 == 0) { bad = bad + 1; }
+    elif (load64(d0 + 8) != n || load64(d1 + 8) != n || load64(v1 + 8) != n) { bad = bad + 1; }
+    elif (memeq(load64(d1), &src, n) == 0 || memeq(load64(v1), &src, n) == 0) { bad = bad + 1; }
+    elif (load8(load64(d1) + n) != 0) { bad = bad + 1; }
+    var db[80];
+    if (bayan_base64_decode_into(e0, strlen(e0), &db, 80) != n) { bad = bad + 1; }
+    elif (memeq(&db, &src, n) == 0) { bad = bad + 1; }
+    if (bayan_base64url_decode_into(u0, strlen(u0), &db, 80) != n) { bad = bad + 1; }
+    elif (memeq(&db, &src, n) == 0) { bad = bad + 1; }
+    n = n + 1;
+}
+assert_eq(bad, 0, "65 lengths of seeded bytes: every form, both alphabets, the same bytes");
+assert_eq(streq(bayan_base64_last_error(), ""), 1, "a decode that succeeds clears the reason");
+
+test_group("base64: the forms refuse alike");
+fn _same_refusal(enc, url): i64 {
+    var n = strlen(enc);
+    var r0 = 0;
+    var r1 = 0;
+    var r2 = 0;
+    var db[64];
+    if (url == 0) { r0 = bayan_base64_decode(enc, n); } else { r0 = bayan_base64url_decode(enc, n); }
+    var m0 = bayan_base64_last_error();
+    if (url == 0) { r1 = bayan_base64_decode_a(default_alloc(), enc, n); } else { r1 = bayan_base64url_decode_a(default_alloc(), enc, n); }
+    var m1 = bayan_base64_last_error();
+    if (url == 0) { r2 = bayan_base64_decode_into(enc, n, &db, 64); } else { r2 = bayan_base64url_decode_into(enc, n, &db, 64); }
+    var m2 = bayan_base64_last_error();
+    if (r0 != 0 || r1 != 0 || r2 != 0 - 1) { return 0; }
+    if (streq(m0, "") == 1) { return 0; }
+    if (streq(m0, m1) == 0 || streq(m0, m2) == 0) { return 0; }
+    return 1;
+}
+assert_eq(_same_refusal("QQ==QUFB", 0), 1, "'=' mid-input: refused by all three");
+assert_eq(_same_refusal("QR==", 0), 1, "non-zero bits below the last byte");
+assert_eq(_same_refusal("QUF", 0), 1, "a length that is not a multiple of 4");
+assert_eq(_same_refusal("QQ-_", 0), 1, "base64url's alphabet in base64");
+assert_eq(_same_refusal("QUFBQ", 1), 1, "base64url: a last group of one character");
+assert_eq(_same_refusal("QQ+/", 1), 1, "base64url: base64's alphabet");
+assert_eq(_same_refusal("QUE==", 1), 1, "base64url: padding past a multiple of 4");
+
+test_group("base64: the _into forms and a small buffer");
+var sb_dst[16];
+memset(&sb_dst, 33, 16);
+assert_eq(bayan_base64_encode_into("foobar", 6, &sb_dst, 7), 0 - 1, "encode_into: 8 bytes do not fit 7");
+assert_eq(load8(&sb_dst), 33, "encode_into: and the buffer is untouched");
+assert_eq(bayan_base64_encode_into("foobar", 6, &sb_dst, 8), 8, "encode_into: 8 fit 8");
+assert_eq(memeq(&sb_dst, "Zm9vYmFy", 8), 1, "encode_into: Zm9vYmFy");
+assert_eq(load8(&sb_dst + 8), 33, "encode_into: no NUL past the count");
+assert_eq(bayan_base64_encode_into("f", 0 - 1, &sb_dst, 16), 0 - 1, "encode_into: a negative length is refused");
+assert_eq(bayan_base64url_encode_into("fo", 2, &sb_dst, 2), 0 - 1, "url encode_into: 3 do not fit 2");
+assert_eq(bayan_base64url_encode_into("fo", 2, &sb_dst, 3), 3, "url encode_into: Zm8");
+assert_eq(bayan_base64url_encode_into("f", 0 - 1, &sb_dst, 16), 0 - 1, "url encode_into: a negative length is refused");
+assert_eq(bayan_base64_decode_into("Zm9vYmFy", 8, &sb_dst, 5), 0 - 1, "decode_into: 6 bytes do not fit 5");
+assert_eq(streq(bayan_base64_last_error(), "base64: the decoded bytes do not fit the buffer"), 1, "decode_into: by name");
+assert_eq(bayan_base64_decode_into("Zm9vYmFy", 8, &sb_dst, 6), 6, "decode_into: 6 fit 6");
+assert_eq(memeq(&sb_dst, "foobar", 6), 1, "decode_into: foobar");
+assert_eq(bayan_base64_decode_into("", 0, &sb_dst, 0), 0, "decode_into: nothing into nothing");
+assert_eq(bayan_base64url_decode_into("Zm9vYmE", 7, &sb_dst, 4), 0 - 1, "url decode_into: 5 do not fit 4");
+assert_eq(bayan_base64url_decode_into("Zm9vYmE", 7, &sb_dst, 5), 5, "url decode_into: fooba");
+
+test_group("base64: the _a forms allocate through `a` only, and give back on a refusal");
+var AR = arena_allocator(65536);
+var ar_before = alloc_used();
+var ar_d = bayan_base64_decode_a(AR, "Zm9vYmFy", 8);
+var ar_e = bayan_base64_encode_a(AR, "foobar", 6);
+var ar_u = bayan_base64url_decode_a(AR, "Zm9vYmE", 7);
+var ar_v = bayan_base64url_encode_a(AR, "fooba", 5);
+assert_eq(alloc_used() - ar_before, 0, "_a forms: nothing from the global heap");
+assert_eq(memeq(load64(ar_d), "foobar", 6) + memeq(load64(ar_u), "fooba", 5), 2, "_a forms: decoded on the arena");
+assert_eq(streq(ar_e, "Zm9vYmFy") + streq(ar_v, "Zm9vYmE"), 2, "_a forms: encoded on the arena");
+_tk_arm(0);
+var tk_ok = bayan_base64_decode_a(TK, "Zm9vYmFy", 8);
+assert_eq(TK_C, 2, "decode_a: two allocations, the data and the pair");
+assert_eq(TK_OUT, 2, "decode_a: both still out on success");
+_tk_arm(2);
+assert_eq(bayan_base64_decode_a(TK, "Zm9vYmFy", 8), 0, "decode_a: the pair refused is 0");
+assert_eq(TK_OUT, 0, "decode_a: and the data buffer went back");
+assert_eq(streq(bayan_base64_last_error(), "base64: out of memory"), 1, "decode_a: out of memory, by name");
+_tk_arm(1);
+assert_eq(bayan_base64_decode_a(TK, "Zm9vYmFy", 8), 0, "decode_a: the data refused is 0");
+assert_eq(TK_OUT, 0, "decode_a: nothing out");
+_tk_arm(0);
+assert_eq(bayan_base64_decode_a(TK, "Zm9vYm==", 8), 0, "decode_a: a non-canonical input is 0");
+assert_eq(TK_OUT, 0, "decode_a: and its buffer went back");
+_tk_arm(0);
+assert_eq(bayan_base64url_decode_a(TK, "Zm9vY", 5), 0, "url decode_a: a one-character group is 0, before any allocation");
+assert_eq(TK_C, 0, "url decode_a: (nothing asked for)");
+_tk_arm(1);
+assert_eq(bayan_base64_encode_a(TK, "foo", 3), 0, "encode_a: a refused buffer is 0");
+_tk_arm(1);
+assert_eq(bayan_base64url_encode_a(TK, "foo", 3), 0, "url encode_a: a refused buffer is 0");
+assert_eq(bayan_base64_encode_a(default_alloc(), "foo", 0 - 1), 0, "encode_a: a negative length is 0");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

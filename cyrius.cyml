@@ -4,7 +4,7 @@ version = "${file:VERSION}"
 description = "bayan — data-format & big-integer distfile (json / yaml / toml / cyml / csv / base64 / bigint / u128) for the AGNOS-lineage Cyrius ecosystem; foldable into stdlib per the sandhi pattern"
 license = "GPL-3.0-only"
 language = "cyrius"
-cyrius = "6.7.16"
+cyrius = "6.7.18"
 
 [build]
 entry = "src/main.cyr"
@@ -23,18 +23,17 @@ output = "bayan"
 # `hashseed` (1.11.1): json's duplicate-key set and both toml parsers' key
 # indexes hash peer-chosen keys with the stdlib's per-process seed, so
 # lib/hashseed.cyr comes before bayan too.
-# `unicode` (1.9.0): markdown's emphasis rules need the general category of
-# the characters around a delimiter (unicode_category) and its link labels
-# match under full case folding (unicode_fold), so lib/unicode/categories.cyr
-# and lib/unicode/casefold.cyr (with their _decode and data files) come before
-# bayan too. Without them a program that never reaches markdown still builds,
-# with three undefined-function warnings; one that calls it is refused.
+# No `unicode` (1.11.2). From 1.9.0 to 1.11.1 markdown called the stdlib's
+# unicode_category and unicode_fold, so the bundles required all seven
+# lib/unicode files, and cyrius's DCE keeps every string literal: ~300 KB of
+# tables in every program that included bayan, whatever it called. markdown
+# now reads src/markdown_unicode.cyr, generated from those same files by
+# scripts/gen-md-unicode.py (11 KB of literal, checked against lib/unicode
+# for every code point by tests/md_unicode_parity.cyr).
 [deps]
 stdlib = [
     "string", "fmt", "alloc", "io", "vec", "str", "syscalls",
     "assert", "bench", "result", "fnptr", "tagged", "atomic", "math", "slice", "hashseed",
-    "unicode/_decode", "unicode/categories", "unicode/_categories_data",
-    "unicode/casefold", "unicode/_casefold_data",
 ]
 
 # `cyrius coverage` reads tests/**/*.tcyr plus these programs, as text. The
@@ -53,11 +52,14 @@ programs = ["tests/deprecated_lookup.cyr"]
 # carries its own bayan_pdf_obj_* object graph (PDF has name / indirect-ref /
 # stream types the json tree has none of) and its own decimal number emitter
 # (PDF reals have no exponent form, so bayan_f64_to_json is unusable), so it
-# depends on neither json.cyr nor dtoa.cyr; `markdown.cyr` (1.9.0) needs only
-# `markdown_entities.cyr`, its generated HTML5 entity table, before it, and
+# depends on neither json.cyr nor dtoa.cyr; `pdf_flow.cyr` (1.11.2), the flow and
+# table layer, needs only `pdf.cyr` before it; `markdown.cyr` (1.9.0) needs only
+# `markdown_entities.cyr`, its generated HTML5 entity table, and (1.11.2)
+# `markdown_unicode.cyr`, its generated Unicode tables, before it, and
 # builds its own node tree (docs/adr/0010); `toml_tree.cyr` (1.11.0) must come after
 # `json.cyr` — it builds json's value tree with its constructors and parser state, as yaml does —
-# and shares nothing with `toml.cyr`; `_compat.cyr` (back-compat aliases
+# and shares nothing with `toml.cyr`; `tz.cyr` (1.11.2) references no other bayan
+# module; `_compat.cyr` (back-compat aliases
 # forwarding the legacy json_*/u256_* names to the canonical bayan_* API)
 # MUST be last — its aliases reference every bayan_* symbol.
 [lib]
@@ -73,8 +75,11 @@ modules = [
     "src/yaml.cyr",
     "src/toml_tree.cyr",
     "src/pdf.cyr",
+    "src/pdf_flow.cyr",
     "src/markdown_entities.cyr",
+    "src/markdown_unicode.cyr",
     "src/markdown.cyr",
+    "src/tz.cyr",
     "src/_compat.cyr",
 ]
 
@@ -156,10 +161,11 @@ modules = [
 
 # markdown — CommonMark 0.31.2 to a node tree and HTML, with GFM's tables,
 # task lists, strikethrough and autolinks, and wiki links, behind flags.
-# Carries its generated entity table first (single-pass order).
+# Carries its generated entity and Unicode tables first (single-pass order).
 [lib.markdown]
 modules = [
     "src/markdown_entities.cyr",
+    "src/markdown_unicode.cyr",
     "src/markdown.cyr",
 ]
 
@@ -169,8 +175,19 @@ modules = [
 # consumer-installed function-pointer hooks (bayan_pdf_set_inflate /
 # bayan_pdf_set_deflate, matching sankoch's zlib_decompress / zlib_compress)
 # rather than a hard lib/sankoch.cyr dependency, which would create a module
-# ordering hazard in the cyrius stdlib fold.
+# ordering hazard in the cyrius stdlib fold. `pdf_flow.cyr` (1.11.2) is the
+# flow and table layer over the writer; it uses only pdf.cyr, so it follows it.
 [lib.pdf]
 modules = [
     "src/pdf.cyr",
+    "src/pdf_flow.cyr",
+]
+
+# tz — TZif files and POSIX TZ strings into a zone, and the local zone as glibc chooses it
+# (1.11.2, from darshini 1.8.3's src/tz.cyr). A single-module closure on string, alloc, io
+# (getenv) and syscalls; darshini's tz_init / tz_offset names ride only the full bundle's
+# _compat.cyr, as every legacy name does (ADR 0006).
+[lib.tz]
+modules = [
+    "src/tz.cyr",
 ]

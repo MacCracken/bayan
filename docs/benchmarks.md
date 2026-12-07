@@ -238,6 +238,35 @@ because a batch yields a single sample.
   8× apart; the time ratio over the input ratio is 0.8–1.0 (a quadratic path measures about 8).
   40,000 keys in one table, 429 KB, parse in about 28 ms.
 
+## Shortest round-trip printers — `bayan_f64_to_json_serde` and friends (1.11.2)
+
+- **Toolchain**: cyrius 6.7.18 · **bayan**: 1.11.2 · `tests/fmtf.bcyr`, pinned to one core, the
+  median of three runs on a loaded host (load average ~10–18): read the ratios, not the
+  nanoseconds. Grisu2 is `bayan_f64_to_json`, which the serde form sits beside.
+
+| Row | x86_64 | / Grisu2 |
+|---|---:|---:|
+| `f64_to_json, Grisu2 (2.718281828459045)` | ~0.96 µs | 1 |
+| `f64_to_json_serde (2.718281828459045)` | ~1.63 µs | 1.7× |
+| `f64_to_display (2.718281828459045)` | ~1.71 µs | 1.8× |
+| `f64_to_json_serde (0.1)` | ~0.39 µs | 0.49× |
+| `f64_to_json_serde (100.0, an integer)` | ~68 ns | 0.08× |
+| `f64_to_json_serde (1e-300)` | ~5.9 µs | 4.2× |
+| `f64_to_json_serde (1.7976931348623157e308)` | ~14.4 µs | 21× |
+| `f32_to_json_serde (0.1f32)` | ~0.29 µs | — |
+
+### Reading these
+
+- **The cost follows the binary exponent.** The serde and Display forms are Burger & Dybvig on a
+  fixed bignum: exact for every input, with no table, but the numbers it carries are as wide as
+  2^|e|. Near 1 they are one or two 32-bit limbs and the form costs about what Grisu2 does
+  (0.5–1.8×); at the ends of the range they are about 35 limbs, and 1e-300 costs 4× and the
+  largest double 21×. An integer below 2^53 (2^24 for an f32) takes no bignum at all: its decimal
+  digits are the answer.
+- **Grisu2 stays the faster printer and the json serializer's.** `bayan_json_v_build` still
+  writes floats through `bayan_f64_to_json`; the serde form is for a caller that must write the
+  same bytes as a Rust program, not for every float.
+
 ### Not yet measured
 
 Compression (the Flate hooks), multi-page documents at scale, and the

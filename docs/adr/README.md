@@ -35,6 +35,9 @@ Decisions about bayan — what we chose, the context, and the consequences we ac
 | [0012](0012-public-constants-are-const-and-predicates-return-bool.md) | Public constants are `const`, and public predicates return `: bool` | Accepted |
 | [0013](0013-toml-parses-into-the-json-value-tree-strictly.md) | TOML parses into the JSON value tree, strictly, by tomllib's answers | Accepted |
 | [0014](0014-the-flat-lookups-name-their-key-type.md) | The flat lookups name their key type too; the bare names are deprecated | Accepted |
+| [0015](0015-json-numbers-and-strings-read-as-serde-json-reads-them.md) | JSON numbers and strings read as serde_json reads them | Accepted |
+| [0016](0016-markdown-carries-its-own-unicode-tables.md) | markdown carries its own Unicode tables, generated from the stdlib's | Accepted |
+| [0017](0017-pdf-embeds-caller-truetype-fonts-as-cid-subsets.md) | The PDF writer embeds the caller's TrueType fonts as CID subsets, and refuses what it cannot show | Accepted |
 
 0001 and 0002 were written at 1.5.0, alongside `bayan_pdf_*`. They record the
 two decisions in that module a future reader is most likely to try to
@@ -66,3 +69,13 @@ typed, by contract rather than by spelling, and so why a few functions whose val
 value tree, after 0002, 0008 and 0010: TOML does, strictly, with tomllib as its oracle, and a date
 is a string that remembers its kind. 0014 applies 0004's decision to the flat lookups, with the
 6.7.16 measurement that the `: cstring` diagnostic now reaches every spelling 0004 found silent.
+
+0015 and 0016 were written at 1.11.2. 0015 records the user's decision to read JSON numbers and
+strings as serde_json does, by default, after eight Rust ports filed the tree's differences, and why
+a u64 is a new tag rather than a flag. 0016 records why markdown carries generated copies of the
+stdlib's Unicode tables rather than requiring `lib/unicode`, and what keeps the copy from drifting.
+
+0017 was written at 1.11.2 too, with the PDF writer's embedded fonts. It records why bayan reads
+TrueType only, embeds a subset renumbered in order of first use rather than the whole font, gives
+a glyph one number per codepoint it is shown for, and refuses a codepoint no font has unless the
+caller chose a substitute.

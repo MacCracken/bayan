@@ -29,7 +29,8 @@ defaults:
 #   x86_64     build, smoke, suite, fuzz, bench, coverage, mulmod + divmod cost
 #   aarch64    the same program cross-built for aarch64 and run under qemu
 #   oracles    independent oracles: the PDF validator, font metrics, vectors (u128, f64, toml, csv, yaml,
-#              markdown, the toml tree), the markdown entity table
+#              markdown, the toml tree, the f64/f32 printers), the markdown entity and Unicode
+#              tables, and tz against GNU date and zdump
 #   dist       the bundles, their regeneration, and the consumer/deprecation gate
 #
 # The committed lib/ is what every job builds against; only `toolchain` runs
@@ -175,7 +176,7 @@ jobs:
           # `_by_str` is the one deliberate exception, mirroring json.cyr's
           # bayan_json_v_obj_get_by_str / _by_cstr: their base name `..._get_by`
           # does not exist, so no dispatch is ambiguous (the next step keeps it so).
-          if grep -nE '^fn bayan_pdf_[a-z0-9_]*_(int|cstr|ptr)\(|^fn bayan_pdf_[a-z0-9_]*[^y]_str\(' src/pdf.cyr; then
+          if grep -nE '^fn bayan_pdf_[a-z0-9_]*_(int|cstr|ptr)\(|^fn bayan_pdf_[a-z0-9_]*[^y]_str\(' src/pdf*.cyr; then
             echo "::error::a public bayan_pdf_ name claims a reserved overload slot"; exit 1
           fi
           # A duplicate fn name in cyrius is only a warning, and last-definition
@@ -183,10 +184,10 @@ jobs:
           # src/io_export_pdf.cyr defines 14 bare _pdf_* helpers and is the named
           # consumer for this API, so it will have both files in scope during its
           # migration window. Forbid the whole bare shape, not just today's 14.
-          if grep -nE '^fn _pdf_[a-z0-9]+\(' src/pdf.cyr; then
+          if grep -nE '^fn _pdf_[a-z0-9]+\(' src/pdf*.cyr; then
             echo "::error::bare _pdf_ helper collides with mneme/src/io_export_pdf.cyr — use a subsystem prefix"; exit 1
           fi
-          echo "pdf naming hazards clear"
+          echo "pdf naming hazards clear ($(ls src/pdf*.cyr | wc -l) modules)"
 
       # bayan_json_v_obj_get_by_str and _by_cstr (1.5.10) end in cyrius overload-slot
       # suffixes. They are inert only because the base they would attach to,
@@ -373,6 +374,16 @@ jobs:
           ./scripts/no-warnings.sh cyrius build tests/parse_scaling.cyr build/parse-scaling
           ./build/parse-scaling
 
+      # markdown reads its own Unicode tables from 1.11.2 (ADR 0016), not lib/unicode, whose
+      # literals every program that included bayan carried. This holds them to lib/unicode for
+      # every code point: the class, the full case folding and the UTF-8 decoder. Exit = the
+      # number of disagreements.
+      - name: markdown's Unicode tables answer what lib/unicode does
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build tests/md_unicode_parity.cyr build/md-unicode-parity
+          ./build/md-unicode-parity
+
   # --- aarch64: the same program, cross-built and run under qemu -----------
   #
   # Until 1.5.10 no bayan gate ran aarch64. From 1.0.2 to 1.5.9 its
@@ -474,6 +485,12 @@ jobs:
           ./scripts/no-warnings.sh cyrius build --aarch64 tests/parse_scaling.cyr build/parse-scaling-a64
           qemu-aarch64 build/parse-scaling-a64
 
+      - name: markdown's Unicode tables answer what lib/unicode does
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --aarch64 tests/md_unicode_parity.cyr build/md-unicode-parity-a64
+          qemu-aarch64 build/md-unicode-parity-a64
+
       # One input, two targets, one answer: the PDF writer's output must be the
       # same BYTES on aarch64 as on x86_64 (it is, measured at 1.5.10: 3,331
       # bytes), and the aarch64 file must pass the strict oracle on its own. A
@@ -516,6 +533,34 @@ jobs:
       # The fixtures are polarised on purpose: ref-* must parse, bad-* must be
       # refused. A gate that only checks the happy path cannot tell a strict
       # reader from a lenient one.
+      # scripts/pdfcheck.py decoded show-text as Latin-1 through 1.11.1, so WinAnsi's 0x80..0x9F
+      # (dashes, curly quotes, euro) printed as nothing. It now decodes through each font (its
+      # /ToUnicode, else CP1252 for /WinAnsiEncoding). The fixture writes every one of those
+      # characters and pages in embedded TrueType fonts; the checker's text must be bayan's
+      # reader's, byte for byte.
+      - name: PDF — pdfcheck's text is bayan's reader's text
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ./scripts/no-warnings.sh cyrius build tests/pdf_fixture.cyr build/pdf-fixture
+          ./build/pdf-fixture "${RUNNER_TEMP}/fx.pdf" "${RUNNER_TEMP}/fx-bayan.txt"
+          python3 scripts/pdfcheck.py "${RUNNER_TEMP}/fx.pdf" --text-only > "${RUNNER_TEMP}/fx-pdfcheck.txt"
+          diff "${RUNNER_TEMP}/fx-bayan.txt" "${RUNNER_TEMP}/fx-pdfcheck.txt" \
+            || { echo "::error::scripts/pdfcheck.py --text and bayan_pdf_extract_text disagree"; exit 1; }
+          grep -qF 'CP1252: € ‚ ƒ „ … † ‡ ˆ ‰ Š ‹ Œ Ž ‘ ’ “ ” • – — ˜ ™ š › œ ž Ÿ' "${RUNNER_TEMP}/fx-pdfcheck.txt" \
+            || { echo "::error::the CP1252 line is missing from pdfcheck's text"; exit 1; }
+          echo "pdfcheck and bayan agree on $(wc -c < "${RUNNER_TEMP}/fx-pdfcheck.txt") bytes of text"
+
+      # The TrueType test fonts (1.11.2) are bayan's own, written by a stdlib-only script;
+      # regenerating them must change nothing.
+      - name: PDF — test fonts regenerate identically
+        run: |
+          set -euo pipefail
+          python3 scripts/gen-test-fonts.py "${RUNNER_TEMP}/fonts"
+          cmp "${RUNNER_TEMP}/fonts/bayan-test-sans.ttf" tests/fixtures/fonts/bayan-test-sans.ttf
+          cmp "${RUNNER_TEMP}/fonts/bayan-test-cjk.ttf" tests/fixtures/fonts/bayan-test-cjk.ttf
+          echo "test fonts regenerate identically"
+
       - name: PDF — fixtures keep their polarity
         run: |
           set -euo pipefail
@@ -661,6 +706,41 @@ jobs:
           diff "${RUNNER_TEMP}/ent.cyr" src/markdown_entities.cyr \
             || { echo "::error::src/markdown_entities.cyr differs from scripts/gen-md-entities.py output"; exit 1; }
 
+      # markdown's Unicode tables (1.11.2) are generated from the stdlib's own Unicode data,
+      # lib/unicode/_categories_data.cyr and _casefold_data.cyr as vendored at the pin (nothing to
+      # install). A pin that moves the Unicode version turns this red until the table is
+      # regenerated, and the parity step in the x86_64 job says whether markdown's answers moved.
+      - name: Markdown Unicode tables regenerate identically
+        run: |
+          set -euo pipefail
+          python3 -W error scripts/gen-md-unicode.py "${RUNNER_TEMP}/mdu.cyr"
+          diff "${RUNNER_TEMP}/mdu.cyr" src/markdown_unicode.cyr \
+            || { echo "::error::src/markdown_unicode.cyr differs from scripts/gen-md-unicode.py output"; exit 1; }
+
+      # The f64/f32 printers' vectors (1.11.2) are serde_json 1.0.154's and Rust's own text, written
+      # by scripts/fmtf-oracle (its Cargo.lock pins serde_json and zmij). They must regenerate byte
+      # for byte. ubuntu-latest has cargo; --target-dir keeps its build out of the tree.
+      - name: fmtf vectors regenerate identically (serde_json 1.0.154, Rust's {})
+        run: |
+          set -euo pipefail
+          T="${RUNNER_TEMP}/fmtf-oracle"
+          cargo build --release --locked --manifest-path scripts/fmtf-oracle/Cargo.toml --target-dir "$T"
+          "$T/release/fmtf_oracle" curated64 | cmp - tests/fixtures/numeric/fmtf64.vec
+          "$T/release/fmtf_oracle" curated32 | cmp - tests/fixtures/numeric/fmtf32.vec
+          echo "fmtf vectors regenerate identically"
+
+      # The tz module (1.11.2) copies glibc's TZ rules on purpose, so its oracle is glibc's
+      # localtime as GNU date reports it, with tzcode's zdump for isdst: every zone the runner's
+      # tzdata holds, every TZ form, and TZ naming a FIFO or a device (UTC, at once). Ubuntu 26.04's
+      # date is uutils, which applies POSIX rules before 1970: GNU's is `gnudate` there.
+      - name: tz — every host zone and TZ form against GNU date(1) and zdump(8)
+        run: |
+          set -euo pipefail
+          if ! { date --version 2>/dev/null | head -1 | grep -q 'GNU coreutils'; } && ! command -v gnudate >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq gnu-coreutils
+          fi
+          ./scripts/tz-parity.sh
+
   # --- distribution: bayan's actual product is dist/, not build/ -----------
   dist:
     name: Distribution — bundles · consumer gate
@@ -716,3 +796,22 @@ jobs:
           mkdir -p build
           ./scripts/no-warnings.sh cyrius build --no-deps tests/bayan_raw_include.tcyr build/raw-include
           ./build/raw-include
+
+      # 1.11.2: no bundle requires the stdlib's unicode modules (ADR 0016). From 1.9.0 to 1.11.1
+      # the full bundle included all seven, and cyrius's DCE keeps every literal, so a program
+      # that called only JSON carried ~300 KB of tables. The second step is that program: it
+      # builds against the full bundle with DCE and --no-deps and reads its own writable segment,
+      # which must stay at most 128 KiB (373,856 bytes at 1.11.1, about 77,000 at 1.11.2).
+      - name: No bundle requires lib/unicode
+        run: |
+          set -euo pipefail
+          if grep -n 'include "lib/unicode/' dist/*.cyr; then
+            echo "::error::a bundle includes lib/unicode — markdown reads src/markdown_unicode.cyr (1.11.2)"; exit 1
+          fi
+          echo "no bundle includes lib/unicode"
+
+      - name: A JSON-only program on the full bundle carries no Unicode tables
+        run: |
+          set -euo pipefail
+          CYRIUS_DCE=1 ./scripts/no-warnings.sh cyrius build --no-deps tests/bundle_footprint.cyr build/bundle-footprint
+          ./build/bundle-footprint

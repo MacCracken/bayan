@@ -1,0 +1,147 @@
+# tests/u128_fastpath.tcyr — bayan_u64_mulmod's reduced-operand fast path and powmod's inline
+# shift (1.11.2), held to answers computed without either.
+#
+# From 1.11.2 a call whose operands are both below m (unsigned) divides at once: on x86 one asm
+# block tests a < m and b < m before the guards 1.5.2 added, and on aarch64 each udiv/msub
+# reduction is skipped for an operand already below m. bayan_u64_powmod shifts its exponent with
+# an inline mask instead of a call per bit. Every answer is checked against _u64_mulmod_wide (the
+# 128-bit product and shift-subtract remainder, which neither change touched) and a left-to-right
+# powmod that never shifts right. `cyrius test --aarch64` runs this under qemu, so both arms are held.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+
+include "src/u128.cyr"
+
+alloc_init();
+
+var RS = 0x0123456789ABCDEF;
+fn _rnd(): i64 {
+    RS = RS ^ (RS << 13);
+    RS = RS ^ ((RS >> 7) & 0x01FFFFFFFFFFFFFF);
+    RS = RS ^ (RS << 17);
+    return RS;
+}
+
+# The moduli: small, around 2^31, 2^32, 2^62, 2^63 and 2^64.
+var MS[16];
+store64(&MS, 1); store64(&MS + 8, 2); store64(&MS + 16, 7);
+store64(&MS + 24, 0x7FFFFFFF); store64(&MS + 32, 0x100000000); store64(&MS + 40, 0x100000001);
+store64(&MS + 48, 0x3FFFFFFFFFFFFFC7); store64(&MS + 56, 0x7FFFFFFFFFFFFFE7);
+store64(&MS + 64, 0x8000000000000000); store64(&MS + 72, 0x8000000000000001);
+store64(&MS + 80, 0xFFFFFFFFFFFFFFC5); store64(&MS + 88, 0xFFFFFFFFFFFFFFFF);
+store64(&MS + 96, 1000000007);
+var MS_N = 13;
+
+# The operands near m and at the top of the word.
+fn _edge(j, m): i64 {
+    if (j == 0) { return 0; }
+    if (j == 1) { return 1; }
+    if (j == 2) { return 2; }
+    if (j == 3) { return m - 2; }
+    if (j == 4) { return m - 1; }
+    if (j == 5) { return m; }
+    if (j == 6) { return m + 1; }
+    if (j == 7) { return 0x7FFFFFFFFFFFFFFF; }
+    if (j == 8) { return 0x8000000000000000; }
+    if (j == 9) { return 0xFFFFFFFFFFFFFFFF; }
+    return _rnd();
+}
+
+test_group("mulmod: the fast path and the guarded path agree with the wide product");
+var bad = 0;
+var n = 0;
+var i = 0;
+while (i < MS_N) {
+    var m = load64(&MS + i * 8);
+    var j = 0;
+    while (j < 11) {
+        var k = 0;
+        while (k < 11) {
+            var a = _edge(j, m);
+            var b = _edge(k, m);
+            if (bayan_u64_mulmod(a, b, m) != _u64_mulmod_wide(a, b, m)) { bad = bad + 1; }
+            n = n + 1;
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    i = i + 1;
+}
+var t = 0;
+while (t < 20000) {
+    var bits = 1 + ((_rnd() >> 3) & 63);
+    var m2 = _rnd() & ((1 << bits) - 1);
+    if (bits == 64) { m2 = _rnd(); }
+    if (m2 == 0) { m2 = 1; }
+    var x = _rnd();
+    var y = _rnd();
+    if ((t & 1) == 0) { x = _u64_mulmod_wide(x, 1, m2); y = _u64_mulmod_wide(y, 1, m2); }
+    if (bayan_u64_mulmod(x, y, m2) != _u64_mulmod_wide(x, y, m2)) { bad = bad + 1; }
+    n = n + 1;
+    t = t + 1;
+}
+assert_eq(n, 21573, "mulmod: 1,573 edge triples and 20,000 random ones, half reduced");
+assert_eq(bad, 0, "mulmod: every answer is the wide product's");
+assert_eq(bayan_u64_mulmod(5, 3, 0), 0, "mulmod: m == 0 is 0 (both tests fall through)");
+assert_eq(bayan_u64_mulmod(0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF), 1,
+  "mulmod: (m-1)^2 mod m is 1 at m = 2^64 - 1, through the fast path");
+
+test_group("powmod: the inline shift reads the exponent's 64 bits");
+# A left-to-right reference: no right shift at all.
+fn _ref_powmod(base, exp, m): i64 {
+    if (m == 1) { return 0; }
+    var r = 1;
+    var b = _u64_mulmod_wide(base, 1, m);
+    var bit = 63;
+    while (bit >= 0) {
+        r = _u64_mulmod_wide(r, r, m);
+        if (((exp >> bit) & 1) == 1) { r = _u64_mulmod_wide(r, b, m); }
+        bit = bit - 1;
+    }
+    return r;
+}
+var pbad = 0;
+var pn = 0;
+var pi = 0;
+while (pi < MS_N) {
+    var pm = load64(&MS + pi * 8);
+    var pj = 0;
+    while (pj < 11) {
+        var pb = _edge(pj, pm);
+        var pk = 0;
+        while (pk < 11) {
+            var pe = _edge(pk, pm);
+            if (bayan_u64_powmod(pb, pe, pm) != _ref_powmod(pb, pe, pm)) { pbad = pbad + 1; }
+            pn = pn + 1;
+            pk = pk + 1;
+        }
+        pj = pj + 1;
+    }
+    pi = pi + 1;
+}
+var pt = 0;
+while (pt < 3000) {
+    var qm = _rnd();
+    if ((pt & 3) == 1) { qm = qm & 0xFFFFFFFF; }
+    if (qm == 0) { qm = 3; }
+    var qe = _rnd();
+    if ((pt & 1) == 0) { qe = qe | 0x8000000000000000; }
+    var qb = _rnd();
+    if (bayan_u64_powmod(qb, qe, qm) != _ref_powmod(qb, qe, qm)) { pbad = pbad + 1; }
+    pn = pn + 1;
+    pt = pt + 1;
+}
+assert_eq(pn, 4573, "powmod: 1,573 edge cases and 3,000 random ones, half with exp >= 2^63");
+assert_eq(pbad, 0, "powmod: every answer is the reference's");
+assert_eq(bayan_u64_powmod(2, 0xFFFFFFFFFFFFFFFF, 1000000007), _ref_powmod(2, 0xFFFFFFFFFFFFFFFF, 1000000007),
+  "powmod: exp = 2^64 - 1 runs all 64 bits");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

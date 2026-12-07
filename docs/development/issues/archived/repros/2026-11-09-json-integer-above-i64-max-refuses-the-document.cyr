@@ -1,0 +1,45 @@
+# bayan 1.11.1 (cyrius 6.7.18 stdlib): a JSON integer above i64::MAX refuses the whole document.
+#
+# serde_json (and Go's encoding/json with uint64, and Python's json) write and read u64 values up to
+# 2^64 − 1. A consumer that stores u64 identifiers (impetus's handles: generation << 32 | index) can't
+# read back what they write once a value reaches 2^63. serde_json also reads an integer beyond u64 as
+# an f64; bayan refuses that document too.
+#
+# Each case parses with bayan_json_v_parse_ctx_a and prints the tag, or the error. Exit 1 while any
+# u64 case (2, 3) is refused.
+
+fn show(doc): i64 {
+    var ps = alloc(bayan_json_parse_state_size());
+    var v = bayan_json_v_parse_ctx_a(default_alloc(), ps, doc, strlen(doc));
+    print(doc, strlen(doc));
+    if (v == 0) {
+        print("  -> refused: ", 14);
+        var m = bayan_json_state_error(ps);
+        println(m);
+        return 1;
+    }
+    var e = bayan_json_v_arr_get(v, 0);
+    var tag = bayan_json_v_tag(e);
+    print("  -> ok, tag ", 13);
+    fmt_int(tag);
+    if (tag == JTAG_INT) {
+        print(" (int) ", 7);
+        fmt_int(bayan_json_v_int(e));
+    }
+    println("");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    show("[9223372036854775807]");                   # 1: i64::MAX, read
+    var r = show("[9223372036854775808]");           # 2: 2^63, serde_json reads it as u64
+    r = r + show("[18446744073709551615]");          # 3: u64::MAX, as serde_json writes BodyHandle(u64::MAX)
+    show("[100000000000000000000]");                 # 4: beyond u64: serde_json reads 1e20 as an f64
+    show("[-9223372036854775809]");                  # 5: below i64::MIN: serde_json reads it as an f64 too
+    if (r > 0) { return 1; }
+    return 0;
+}
+
+var rc = main();
+sys_exit_group(rc);

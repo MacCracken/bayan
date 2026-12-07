@@ -181,3 +181,9 @@ fn u128_diveq(dst, src): i64 { return bayan_u128_diveq(dst, src); }
 fn u128_modeq(dst, src): i64 { return bayan_u128_modeq(dst, src); }
 fn u64_mulmod(a, b, m): i64 { return bayan_u64_mulmod(a, b, m); }
 fn u64_powmod(base, exp, m): i64 { return bayan_u64_powmod(base, exp, m); }
+# darshini's names for the local-zone loader (1.11.2, src/tz.cyr): the contract commandress
+# pinned darshini's src/tz.cyr for. tz_init() loads the zone and may be called any number of
+# times, each call starting over; tz_offset(t) is seconds east of UTC at instant t, 0 when no
+# zone loaded.
+fn tz_init(): i64 { return bayan_tz_init(); }
+fn tz_offset(t): i64 { return bayan_tz_offset(t); }

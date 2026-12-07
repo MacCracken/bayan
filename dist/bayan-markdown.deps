@@ -3,6 +3,5 @@
 alloc
 string
 str
-unicode
 vec
 fmt

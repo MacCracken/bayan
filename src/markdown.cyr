@@ -1,7 +1,9 @@
 # markdown.cyr — CommonMark (and GFM extensions) to a node tree, and the tree to HTML (1.9.0).
 # Usage: include "lib/bayan.cyr" (full bundle) or "lib/bayan-markdown.cyr" (sublib).
-# Requires: alloc.cyr, vec.cyr, str.cyr, string.cyr, fmt.cyr, unicode/categories.cyr,
-#           unicode/casefold.cyr, and src/markdown_entities.cyr before this module.
+# Requires: alloc.cyr, vec.cyr, str.cyr, string.cyr, fmt.cyr, and src/markdown_entities.cyr and
+#           src/markdown_unicode.cyr before this module. The Unicode data it reads (a class per
+#           code point and the full case folding) is its own generated table, not lib/unicode
+#           (1.11.2): those files put ~300 KB of literals into every program that included bayan.
 #
 # bayan_markdown_parse(src) reads a Markdown document into a tree of bayan_markdown nodes, and
 # bayan_markdown_to_html(tree) writes it as HTML. The grammar is CommonMark 0.31.2, and
@@ -304,15 +306,14 @@ fn _md_is_apunct(c): i64 {
 fn _md_cp_is_ws(cp): i64 {
     if (cp == 32 || cp == 9 || cp == 10 || cp == 12 || cp == 13) { return 1; }
     if (cp < 128) { return 0; }
-    if (unicode_category(cp) == 22) { return 1; }      # GC_ZS
+    if (_mdu_class(cp) == 1) { return 1; }              # Zs
     return 0;
 }
 
 # The spec's "Unicode punctuation" (0.31.2): the P and S general categories.
 fn _md_cp_is_punct(cp): i64 {
     if (cp < 128) { return _md_is_apunct(cp); }
-    var gc = unicode_category(cp);
-    if (gc >= 11 && gc <= 21) { return 1; }             # Pc .. So
+    if (_mdu_class(cp) >= 2) { return 1; }              # Pc .. So
     return 0;
 }
 
@@ -323,7 +324,7 @@ fn _md_cp_before(s, i): i64 {
     var k = 0;
     while (j > 0 && k < 3 && (load8(s + j) & 192) == 128) { j = j - 1; k = k + 1; }
     var cp[8];
-    _uc_decode_utf8(s, j, i, &cp);
+    _mdu_decode_utf8(s, j, i, &cp);
     return load64(&cp);
 }
 
@@ -331,7 +332,7 @@ fn _md_cp_before(s, i): i64 {
 fn _md_cp_at(s, n, i): i64 {
     if (i >= n) { return 10; }
     var cp[8];
-    _uc_decode_utf8(s, i, n, &cp);
+    _mdu_decode_utf8(s, i, n, &cp);
     return load64(&cp);
 }
 
@@ -514,9 +515,9 @@ fn _md_norm_label(p, s, n): i64 {
                 pend = 0;
             }
             var cp[8];
-            var used = _uc_decode_utf8(s, i, n, &cp);
+            var used = _mdu_decode_utf8(s, i, n, &cp);
             var fold[32];
-            var fc = unicode_fold(load64(&cp), &fold, 3);
+            var fc = _mdu_fold(load64(&cp), &fold);
             var f = 0;
             while (f < fc) {
                 var u8[8];
@@ -2406,7 +2407,7 @@ fn _md_al_hostchar(s, n): i64 {
     var b0 = load8(s);
     if (b0 >= 128 && b0 < 192) { return 0; }
     var cp[8];
-    var used = _uc_decode_utf8(s, 0, n, &cp);
+    var used = _mdu_decode_utf8(s, 0, n, &cp);
     if (b0 >= 128 && used == 1) { return 0; }
     var c = load64(&cp);
     if (c < 128) {
@@ -2414,9 +2415,8 @@ fn _md_al_hostchar(s, n): i64 {
         if (_md_is_apunct(c) == 1) { return 0; }
         return 1;
     }
-    var gc = unicode_category(c);
-    if (gc == 22) { return 0; }                         # Zs
-    if (gc >= 11 && gc <= 17) { return 0; }             # Pc .. Ps
+    var mc = _mdu_class(c);
+    if (mc == 1 || mc == 2) { return 0; }               # Zs, Pc .. Po
     return 1;
 }
 

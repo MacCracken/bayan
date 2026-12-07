@@ -467,6 +467,9 @@ fn _yp_try_number(ptr, len): i64 {
     if (_yp_is_json_number(ptr, len) == 0) { return 0; }
     var nps[_JP_STATE_SIZE];
     _jp_state_init(&nps, ptr, len);
+    # yaml keeps 1.11.1's number answers (json's are serde_json's from 1.11.2): an integer outside
+    # i64 falls through to a string, `-0` is the integer 0, and no span is kept.
+    store64(&nps + 40, _JP_OPT_YAML_NUMBERS << 48);
     var v = _jp_parse_number(&nps);
     if (v == 0) { return 0; }
     if (load64(&nps + 16) != len) { return 0; }   # cannot happen post-gate; belt+braces

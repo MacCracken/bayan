@@ -1,0 +1,81 @@
+# bayan 1.11.1 (cyrius 6.7.18 stdlib): allocation failure in the value-tree builder.
+#
+# Replaces the stdlib `alloc` (the compiler keeps the last definition) with a
+# bump allocator that refuses the Nth allocation made after fi_arm(N). Every
+# other request is served from a private zeroed mmap, as the stdlib does.
+#
+# usage: repro CASE N
+#   1 bayan_json_v_obj_set(obj, key, val), then (unarmed) bayan_json_v_build(obj)
+#   2 bayan_json_v_build(tree)          tree serializes to more than 64 bytes
+#   3 bayan_json_v_build_pretty(tree, 2)
+#   4 bayan_json_v_build_a(default_alloc(), tree)    the allocator-threaded form, for contrast
+# Prints what each call returns; a segfault is 139.
+
+var FI_ARMED = 0;
+var FI_COUNT = 0;
+var FI_N = 0;
+var FI_BASE = 0;
+var FI_PTR = 0;
+var FI_END = 0;
+
+fn alloc(size): i64 {
+    if (size <= 0) { return 0; }
+    if (FI_ARMED == 1) {
+        FI_COUNT = FI_COUNT + 1;
+        if (FI_COUNT == FI_N) { return 0; }
+    }
+    if (FI_BASE == 0) {
+        FI_BASE = syscall(9, 0, 0x4000000, 3, 0x22, 0 - 1, 0);   # 64 MiB, RW, private anon
+        FI_PTR = FI_BASE;
+        FI_END = FI_BASE + 0x4000000;
+    }
+    size = (size + 7) & (0 - 8);
+    if (FI_PTR + size > FI_END) { return 0; }
+    var p = FI_PTR;
+    FI_PTR = p + size;
+    return p;
+}
+
+fn fi_arm(n) { FI_COUNT = 0; FI_N = n; FI_ARMED = 1; return 0; }
+fn fi_disarm() { FI_ARMED = 0; return FI_COUNT; }
+
+fn say(label, v) {
+    syscall(1, 1, label, strlen(label));
+    fmt_int(v);
+    syscall(1, 1, "\n", 1);
+    return 0;
+}
+
+fn main() {
+    args_init();
+    var which = atoi(argv(1));
+    var n = atoi(argv(2));
+    # Built before arming: {"alpha":1,"bravo":2,...} -- about 90 bytes compact.
+    var tree = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(tree, str_from("alpha_member"), bayan_json_v_int_new(1));
+    bayan_json_v_obj_set(tree, str_from("bravo_member"), bayan_json_v_int_new(2));
+    bayan_json_v_obj_set(tree, str_from("charlie_member"), bayan_json_v_int_new(3));
+    bayan_json_v_obj_set(tree, str_from("delta_member"), bayan_json_v_int_new(4));
+    bayan_json_v_obj_set(tree, str_from("echo_member"), bayan_json_v_int_new(5));
+    var obj = bayan_json_v_obj_new();
+    var key = str_from("k");
+    var val = bayan_json_v_int_new(7);
+    var r = 0;
+
+    fi_arm(n);
+    if (which == 1) {
+        r = bayan_json_v_obj_set(obj, key, val);
+        fi_disarm();
+        say("obj_set returned ", r);
+        say("obj_len now ", bayan_json_v_obj_len(obj));
+        r = bayan_json_v_build(obj);
+        say("build returned ", r);
+        return 0;
+    }
+    if (which == 2) { r = bayan_json_v_build(tree); }
+    if (which == 3) { r = bayan_json_v_build_pretty(tree, 2); }
+    if (which == 4) { r = bayan_json_v_build_a(default_alloc(), tree); }
+    fi_disarm();
+    say("build returned ", r);
+    return 0;
+}

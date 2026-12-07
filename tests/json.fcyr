@@ -29,8 +29,10 @@
 #       one: the pair list equals, pointer for pointer, what an independent
 #       reader of the documented grammar (fz_member below) finds. It shares no
 #       code with src/json.cyr: strings close where the run of backslashes before
-#       a quote is EVEN (src scans forward, skipping escaped bytes), and nested
-#       values balance on a byte stack (src keeps a bit stack).
+#       a quote is EVEN (src scans forward, skipping escaped bytes), a body holds
+#       no raw control byte and only UTF-8 (1.11.2: the reference decodes each
+#       sequence, src checks byte ranges), and nested values balance on a byte
+#       stack (src keeps a bit stack).
 #   (d) for every VALID document, the pairs are exactly the spans the generator
 #       recorded, and they agree with the tagged-tree parser's top-level members
 #       (bayan_json_v_parse): same count, same decoded keys, and each value
@@ -334,11 +336,49 @@ fn fz_str_close(d, len, s): i64 {
             var run = 0;
             var b = k - 1;
             while (b >= s && load8(d + b) == 92) { run = run + 1; b = b - 1; }
-            if (run % 2 == 0) { return k; }
+            if (run % 2 == 0) {
+                if (fz_body_ok(d, s, k) == 0) { return 0 - 1; }
+                return k;
+            }
         }
         k = k + 1;
     }
     return 0 - 1;
+}
+
+# 1 when d[s, e) is a string body JSON allows (1.11.2): no raw byte below 0x20, and every byte from
+# 0x80 inside a well-formed UTF-8 sequence (RFC 3629: decoded, then held to its length's least code
+# point, below U+10FFFF and outside the surrogates). A byte after a backslash is skipped whatever
+# it is, as the flat scan skips it. Decodes, where src/json.cyr checks each byte's range.
+fn fz_body_ok(d, s, e): i64 {
+    var i = s;
+    while (i < e) {
+        var c = load8(d + i);
+        if (c == 92) { i = i + 2; }
+        elif (c < 32) { return 0; }
+        elif (c < 128) { i = i + 1; }
+        else {
+            var need = 0 - 1;
+            var cp = 0;
+            var least = 0;
+            if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 31; least = 0x80; }
+            if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 15; least = 0x800; }
+            if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 7; least = 0x10000; }
+            if (need < 0) { return 0; }
+            var k = 1;
+            while (k <= need) {
+                if (i + k >= e) { return 0; }
+                var cc = load8(d + i + k);
+                if ((cc & 0xC0) != 0x80) { return 0; }
+                cp = (cp << 6) | (cc & 63);
+                k = k + 1;
+            }
+            if (cp < least || cp > 0x10FFFF) { return 0; }
+            if (cp >= 0xD800 && cp <= 0xDFFF) { return 0; }
+            i = i + need + 1;
+        }
+    }
+    return 1;
 }
 
 # Index just past the object / array opening at d[p], or -1: the closers must

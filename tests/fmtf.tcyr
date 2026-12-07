@@ -1,0 +1,353 @@
+# fmtf.tcyr — the shortest round-trip printers in serde_json's and Rust's forms (1.11.2).
+#
+# bayan_f64_to_json_serde / bayan_f64_to_display / bayan_f32_to_json_serde / bayan_f32_to_display
+# against serde_json 1.0.154 (zmij 1.0.23) and Rust 1.100's `{}`, as scripts/fmtf-oracle writes them:
+#
+#   cargo run --release --offline --manifest-path scripts/fmtf-oracle/Cargo.toml -- curated64 > tests/fixtures/numeric/fmtf64.vec
+#   cargo run --release --offline --manifest-path scripts/fmtf-oracle/Cargo.toml -- curated32 > tests/fixtures/numeric/fmtf32.vec
+#
+# A line is `<hexbits> <serde_json text> <Display text>`. The Display column is `=` when Rust's
+# text is serde_json's digits and decimal exponent laid out positionally with no ".0"; the oracle
+# writes `=` only after checking that, and this file derives the text the same way
+# (`fv_derive_display`), so a wrong derivation is a red row, never a skipped one. Every exact tie
+# between the two closest candidates (where the two printers' digits differ) is written out.
+#
+# Three properties per vector: the serde form equals serde_json's text, the Display form equals
+# Rust's, and bayan_f64_parse reads serde_json's text back to the bits (an f32 through its f64
+# widening). The vectors: every power of two of both signs, the powers of ten with their
+# +-1-ulp neighbours, the layout thresholds +-8 ulps, the subnormal and normal seams, the
+# integers to 1,000, every m * 2^e (m < 1024) where the tie rules disagree, and seeded random
+# bit patterns and short decimals.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/math.cyr"
+include "lib/assert.cyr"
+
+include "src/dtoa.cyr"
+
+alloc_init();
+
+fn fv_say(m: cstring): i64 { print(m, strlen(m)); return 0; }
+
+var fv_shown = 0;
+
+# Print a failing row (the first six).
+fn fv_show(label: cstring, bits, got, gl, want, wl): i64 {
+    if (fv_shown >= 6) { return 0; }
+    fv_shown = fv_shown + 1;
+    fv_say("    ");
+    fv_say(label);
+    fv_say(" bits=");
+    var hb[24];
+    var i = 15;
+    while (i >= 0) {
+        var d = (bits >> (i * 4)) & 15;
+        if (d < 10) { store8(&hb + 15 - i, 48 + d); } else { store8(&hb + 15 - i, 87 + d); }
+        i = i - 1;
+    }
+    print(&hb, 16);
+    fv_say(" got=[");
+    print(got, gl);
+    fv_say("] want=[");
+    print(want, wl);
+    fv_say("]\n");
+    return 0;
+}
+
+# Rust's Display text from serde_json's (s, n): the same digits and decimal exponent, laid out
+# positionally with no ".0". Written into out; returns its length. The oracle's derive_display.
+fn fv_derive_display(s, n, out): i64 {
+    var i = 0;
+    var o = 0;
+    if (n > 0 && load8(s) == 45) {
+        store8(out, 45);
+        o = 1;
+        i = 1;
+    }
+    var mend = n;
+    var exp = 0;
+    var j = i;
+    while (j < n) {
+        if (load8(s + j) == 101) {
+            mend = j;
+            var neg = 0;
+            var q = j + 1;
+            if (load8(s + q) == 45) { neg = 1; }
+            q = q + 1;
+            while (q < n) {
+                exp = exp * 10 + (load8(s + q) - 48);
+                q = q + 1;
+            }
+            if (neg == 1) { exp = 0 - exp; }
+            break;
+        }
+        j = j + 1;
+    }
+    # all digits of the mantissa, and where the point sits among them
+    var all[40];
+    var an = 0;
+    var point = 0 - 1;
+    j = i;
+    while (j < mend) {
+        var c = load8(s + j);
+        if (c == 46) { point = an; }
+        else {
+            store8(&all + an, c);
+            an = an + 1;
+        }
+        j = j + 1;
+    }
+    if (point < 0) { point = an; }
+    var lead = 0;
+    while (lead < an && load8(&all + lead) == 48) { lead = lead + 1; }
+    var tend = an;
+    while (tend > lead && load8(&all + tend - 1) == 48) { tend = tend - 1; }
+    if (tend == lead) {
+        store8(out + o, 48);
+        return o + 1;
+    }
+    var dn = tend - lead;
+    var k = point - lead + exp;
+    if (k <= 0) {
+        store8(out + o, 48);
+        store8(out + o + 1, 46);
+        o = o + 2;
+        var z = 0;
+        while (z < 0 - k) {
+            store8(out + o, 48);
+            o = o + 1;
+            z = z + 1;
+        }
+        memcpy(out + o, &all + lead, dn);
+        return o + dn;
+    }
+    if (k >= dn) {
+        memcpy(out + o, &all + lead, dn);
+        o = o + dn;
+        var z2 = 0;
+        while (z2 < k - dn) {
+            store8(out + o, 48);
+            o = o + 1;
+            z2 = z2 + 1;
+        }
+        return o;
+    }
+    memcpy(out + o, &all + lead, k);
+    store8(out + o + k, 46);
+    memcpy(out + o + k + 1, &all + lead + k, dn - k);
+    return o + dn + 1;
+}
+
+var fv_rows = 0;
+var fv_serde_bad = 0;
+var fv_disp_bad = 0;
+var fv_parse_bad = 0;
+var fv_canary_bad = 0;
+var fv_derived = 0;
+var fv_ties = 0;
+var fv_serde_max = 0;
+var fv_disp_max = 0;
+
+# 1 when buf[len, cap) still holds the canary byte 0xA5.
+fn fv_canary_ok(buf, len, cap): i64 {
+    var i = len;
+    while (i < cap) {
+        if (load8(buf + i) != 0xA5) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Run one vector file. `w` is 64 or 32. Returns 42 once every line ran.
+fn fv_run(path: cstring, w): i64 {
+    var cap = 1 << 20;
+    var buf = alloc(cap);
+    var len = file_read_all(path, buf, cap);
+    if (len <= 0) {
+        fv_say("cannot read ");
+        fv_say(path);
+        fv_say("\n");
+        return 1;
+    }
+    if (len >= cap) {
+        fv_say(path);
+        fv_say(" outgrew its buffer\n");
+        return 1;
+    }
+    var out = alloc(400);
+    var want = alloc(400);
+    var pos = 0;
+    while (pos < len) {
+        var bits = 0;
+        while (pos < len) {
+            var c = load8(buf + pos);
+            var d = 0 - 1;
+            if (c >= 48 && c <= 57)  { d = c - 48; }
+            if (c >= 97 && c <= 102) { d = c - 87; }
+            if (d < 0) { break; }
+            bits = (bits << 4) | d;
+            pos = pos + 1;
+        }
+        pos = pos + 1;
+        var ss = pos;
+        while (pos < len && load8(buf + pos) != 32) { pos = pos + 1; }
+        var sn = pos - ss;
+        pos = pos + 1;
+        var ds = pos;
+        while (pos < len && load8(buf + pos) != 10) { pos = pos + 1; }
+        var dn = pos - ds;
+        pos = pos + 1;
+        if (sn <= 0 || dn <= 0) { break; }
+        fv_rows = fv_rows + 1;
+
+        # 1. the serde_json form
+        memset(out, 0xA5, 400);
+        var n = 0;
+        if (w == 64) { n = bayan_f64_to_json_serde(bits, out); }
+        else         { n = bayan_f32_to_json_serde(bits, out); }
+        if (n > fv_serde_max) { fv_serde_max = n; }
+        if (fv_canary_ok(out, n, 400) == 0) { fv_canary_bad = fv_canary_bad + 1; }
+        if (n != sn || memeq(out, buf + ss, n) != 1) {
+            fv_serde_bad = fv_serde_bad + 1;
+            fv_show("serde", bits, out, n, buf + ss, sn);
+        }
+
+        # 2. the Display form
+        var wl = dn;
+        var wp = buf + ds;
+        if (dn == 1 && load8(buf + ds) == 61) {
+            wl = fv_derive_display(buf + ss, sn, want);
+            wp = want;
+            fv_derived = fv_derived + 1;
+        } else {
+            fv_ties = fv_ties + 1;
+        }
+        memset(out, 0xA5, 400);
+        if (w == 64) { n = bayan_f64_to_display(bits, out); }
+        else         { n = bayan_f32_to_display(bits, out); }
+        if (n > fv_disp_max) { fv_disp_max = n; }
+        if (fv_canary_ok(out, n, 400) == 0) { fv_canary_bad = fv_canary_bad + 1; }
+        if (n != wl || memeq(out, wp, n) != 1) {
+            fv_disp_bad = fv_disp_bad + 1;
+            fv_show("display", bits, out, n, wp, wl);
+        }
+
+        # 3. serde_json's text reads back to the bits (an f32's: the f64 parse rounded to f32)
+        if (sn != 4 || memeq(buf + ss, "null", 4) != 1) {
+            var back = bayan_f64_parse(buf + ss, sn);
+            if (w == 32) { back = f64_bits_to_f32_bits(back); }
+            if (back != bits) {
+                fv_parse_bad = fv_parse_bad + 1;
+                fv_show("parse", bits, buf + ss, sn, buf + ss, sn);
+            }
+        }
+    }
+    return 42;
+}
+
+# A finite f64 bit pattern rounded to the nearest f32 (ties to even), as its 32-bit pattern.
+fn f64_bits_to_f32_bits(b): i64 {
+    var sign = (b >> 63) & 1;
+    var be = (b >> 52) & 0x7FF;
+    var r = 0;
+    if (be != 0) {
+        var m = (b & 0xFFFFFFFFFFFFF) | 0x10000000000000;
+        var e = be - 896;
+        var shift = 29;
+        if (e <= 0) { shift = 29 + 1 - e; }
+        if (shift < 60) {
+            var q = m >> shift;
+            var rem = m & ((1 << shift) - 1);
+            var half = 1 << (shift - 1);
+            if (rem > half || (rem == half && (q & 1) == 1)) { q = q + 1; }
+            if (e <= 0) { r = q; }
+            else {
+                if (q == 0x1000000) {
+                    q = q >> 1;
+                    e = e + 1;
+                }
+                if (e >= 255) { r = 0x7F800000; }
+                else { r = (e << 23) | (q & 0x7FFFFF); }
+            }
+        }
+    }
+    return (sign << 31) | r;
+}
+
+# One serde / Display pair, by hand.
+fn fv_one(bits, w, want_serde: cstring, want_disp: cstring): i64 {
+    var b[400];
+    var n = 0;
+    if (w == 64) { n = bayan_f64_to_json_serde(bits, &b); }
+    else         { n = bayan_f32_to_json_serde(bits, &b); }
+    var ok = 1;
+    if (n != strlen(want_serde) || memeq(&b, want_serde, n) != 1) { ok = 0; }
+    if (w == 64) { n = bayan_f64_to_display(bits, &b); }
+    else         { n = bayan_f32_to_display(bits, &b); }
+    if (n != strlen(want_disp) || memeq(&b, want_disp, n) != 1) { ok = 0; }
+    return ok;
+}
+
+test_group("fmtf: the issue's six rows, serde_json's text and Rust's Display");
+assert_eq(fv_one(0x25E0000000000000, 64, "2.9545531576914354e-126", "0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000029545531576914354"), 1, "fmtf: 2^-417, the closest of the shortest");
+assert_eq(fv_one(0x3E60000000000000, 64, "2.9802322387695312e-8", "0.000000029802322387695313"), 1, "fmtf: 2^-25, an exact tie: zmij to even, Display up");
+assert_eq(fv_one(0x3EB0C6F7A0B5ED8D, 64, "1e-6", "0.000001"), 1, "fmtf: serde_json switches to an exponent below 1e-5");
+assert_eq(fv_one(0x3EB92A737110E454, 64, "1.5e-6", "0.0000015"), 1, "fmtf: 1.5e-6");
+assert_eq(fv_one(0x4350000000000000, 64, "1.8014398509481984e+16", "18014398509481984"), 1, "fmtf: and from 1e16");
+assert_eq(fv_one(0x4440000000000000, 64, "5.902958103587057e+20", "590295810358705700000"), 1, "fmtf: 2^69");
+
+test_group("fmtf: zeros, non-finite values, integers and f32's own digits");
+assert_eq(fv_one(0, 64, "0.0", "0"), 1, "fmtf: +0");
+assert_eq(fv_one(0x8000000000000000, 64, "-0.0", "-0"), 1, "fmtf: -0 keeps its sign");
+assert_eq(fv_one(0x7FF0000000000000, 64, "null", "inf"), 1, "fmtf: +inf");
+assert_eq(fv_one(0xFFF0000000000000, 64, "null", "-inf"), 1, "fmtf: -inf");
+assert_eq(fv_one(0xFFF8000000000001, 64, "null", "NaN"), 1, "fmtf: a negative NaN is NaN, unsigned");
+assert_eq(fv_one(0x4059000000000000, 64, "100.0", "100"), 1, "fmtf: an integer gets .0 in serde_json only");
+assert_eq(fv_one(0x3FB999999999999A, 64, "0.1", "0.1"), 1, "fmtf: 0.1");
+assert_eq(fv_one(0x3DCCCCCD, 32, "0.1", "0.1"), 1, "fmtf: 0.1f32 is 0.1, not its widening's 0.10000000149011612");
+assert_eq(fv_one(0x358637BD, 32, "0.000001", "0.000001"), 1, "fmtf: f32 stays positional at 1e-6");
+assert_eq(fv_one(0x5368D4A5, 32, "1000000000000.0", "1000000000000"), 1, "fmtf: and to 1e12");
+assert_eq(fv_one(0x551184E7, 32, "1e+13", "10000000000000"), 1, "fmtf: f32 switches to an exponent at 1e13");
+assert_eq(fv_one(0x80000001, 32, "-1e-45", "-0.000000000000000000000000000000000000000000001"), 1, "fmtf: the least f32 subnormal");
+assert_eq(fv_one(0xFF800000, 32, "null", "-inf"), 1, "fmtf: f32 -inf");
+assert_eq(fv_one(0x1FF800000, 32, "null", "-inf"), 1, "fmtf: an f32's bits above the low 32 are ignored");
+
+test_group("fmtf: every f64 vector against serde_json 1.0.154 and Rust's {} (1.11.2)");
+var fv64 = fv_run("tests/fixtures/numeric/fmtf64.vec", 64);
+assert_eq(fv64, 42, "fmtf: the f64 vector file loaded and every line ran");
+var fv64_rows = fv_rows;
+assert_gt(fv64_rows, 15000, "fmtf: the expected number of f64 vectors ran");
+assert_gt(fv_ties, 1000, "fmtf: (over a thousand of them spell Rust's text out: ties and non-finite values)");
+assert_eq(fv_serde_bad, 0, "fmtf: bayan_f64_to_json_serde writes serde_json's text for every one");
+assert_eq(fv_disp_bad, 0, "fmtf: bayan_f64_to_display writes Rust's {} for every one");
+assert_eq(fv_parse_bad, 0, "fmtf: serde_json's text reads back to the bits");
+assert_eq(fv_canary_bad, 0, "fmtf: nothing is written past the returned length");
+assert_lte(fv_serde_max, 32, "fmtf: the f64 serde form fits its documented 32 bytes");
+assert_lte(fv_disp_max, 330, "fmtf: the f64 Display form fits its documented 330 bytes");
+assert_gt(fv_disp_max, 320, "fmtf: (and the vectors reach the long end of it)");
+
+test_group("fmtf: every f32 vector against serde_json 1.0.154 and Rust's {} (1.11.2)");
+fv_rows = 0;
+fv_ties = 0;
+fv_serde_max = 0;
+fv_disp_max = 0;
+var fv32 = fv_run("tests/fixtures/numeric/fmtf32.vec", 32);
+assert_eq(fv32, 42, "fmtf: the f32 vector file loaded and every line ran");
+assert_gt(fv_rows, 10000, "fmtf: the expected number of f32 vectors ran");
+assert_gt(fv_ties, 1000, "fmtf: (over a thousand of them spell Rust's text out)");
+assert_eq(fv_serde_bad, 0, "fmtf: bayan_f32_to_json_serde writes serde_json's text for every one");
+assert_eq(fv_disp_bad, 0, "fmtf: bayan_f32_to_display writes Rust's {} for every one");
+assert_eq(fv_parse_bad, 0, "fmtf: serde_json's f32 text reads back to the value");
+assert_eq(fv_canary_bad, 0, "fmtf: nothing is written past the returned length");
+assert_lte(fv_serde_max, 32, "fmtf: the f32 serde form fits its documented 32 bytes");
+assert_lte(fv_disp_max, 48, "fmtf: the f32 Display form fits its documented 48 bytes");
+assert_gt(fv_derived, 20000, "fmtf: the derived Display rows ran too");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

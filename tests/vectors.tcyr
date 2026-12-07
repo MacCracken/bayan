@@ -37,8 +37,6 @@ include "lib/slice.cyr"
 include "lib/hashseed.cyr"
 include "lib/math.cyr"
 include "lib/assert.cyr"
-include "lib/unicode/categories.cyr"
-include "lib/unicode/casefold.cyr"
 
 include "src/u128.cyr"
 include "src/dtoa.cyr"
@@ -48,6 +46,7 @@ include "src/json.cyr"
 include "src/yaml.cyr"
 include "src/toml_tree.cyr"
 include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
 include "src/markdown.cyr"
 
 alloc_init();

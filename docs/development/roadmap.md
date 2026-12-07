@@ -24,6 +24,9 @@
 > 27 (ADR 0012). No name collided with another fold in 6.7.16's `lib/`.
 > 1.11.0 (2026-10-22) shipped its slot whole and removed it: TOML into the tree, strict by tomllib's
 > answers (ADR 0013), and the flat lookups' typed names (ADR 0014).
+> 1.11.1 (2026-10-23) and 1.11.2 (2026-12-07) had no slot. 1.11.1 was cyrius 6.7.18's audit; 1.11.2
+> moved the pin to 6.7.18 and repaired the eighteen issues filed after it, every one, so nothing
+> joined a slot from them. Their CHANGELOG entry names what each left for later.
 
 ## 1.12.0 — the frozen surface
 

@@ -1,0 +1,41 @@
+# bayan 1.11.1 (cyrius 6.7.18 stdlib): every duplicate key refuses the document, with no opt-out.
+#
+# That is deliberate (1.11.1, the 6.7.18 audit: {"role":"user","role":"admin"} must not read two ways),
+# and right as the default. It leaves no way to read what a serde-derived reader reads: serde refuses a
+# duplicate of a field the struct KNOWS ("duplicate field `value`"), but ignores unknown members whole,
+# duplicates inside them included. A consumer that keeps serde's document compatibility (impetus's
+# codecs, ADR 0010) therefore refuses documents serde_json accepts.
+#
+# Each case parses with bayan_json_v_parse_ctx_a and prints the top-level keys it sees, or the error.
+# Exit 1 while case 2 (a duplicate only inside an ignored member) has no way to parse.
+
+fn show(doc): i64 {
+    var ps = alloc(bayan_json_parse_state_size());
+    var v = bayan_json_v_parse_ctx_a(default_alloc(), ps, doc, strlen(doc));
+    print(doc, strlen(doc));
+    if (v == 0) {
+        print("  -> refused: ", 14);
+        var m = bayan_json_state_error(ps);
+        println(m);
+        return 1;
+    }
+    print("  -> ok, ", 9);
+    fmt_int(bayan_json_v_obj_len(v));
+    println(" top-level members");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    # 1: a duplicate of a field the reader uses. serde refuses it too ("duplicate field `value`"): right.
+    show("{\"value\":1,\"value\":2}");
+    # 2: the duplicate is inside a member the reader ignores. serde reads value = 1.
+    var r = show("{\"value\":1,\"extra\":{\"x\":1,\"x\":2}}");
+    # 3: a duplicate of an unknown top-level member. serde reads value = 1.
+    r = r + show("{\"value\":1,\"x\":1,\"x\":2}");
+    if (r > 0) { return 1; }
+    return 0;
+}
+
+var rc = main();
+sys_exit_group(rc);

@@ -42,10 +42,9 @@ include "lib/vec.cyr"
 include "lib/str.cyr"
 include "lib/fmt.cyr"
 include "lib/mmap.cyr"
-include "lib/unicode/categories.cyr"
-include "lib/unicode/casefold.cyr"
 
 include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
 include "src/markdown.cyr"
 
 var g_x = 0x9E3779B97F4A7C15;

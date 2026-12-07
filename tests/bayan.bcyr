@@ -34,8 +34,6 @@ include "lib/tagged.cyr"
 include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/bench.cyr"
-include "lib/unicode/categories.cyr"
-include "lib/unicode/casefold.cyr"
 
 include "src/pdf.cyr"
 include "src/dtoa.cyr"
@@ -44,6 +42,7 @@ include "src/toml.cyr"
 include "src/json.cyr"
 include "src/toml_tree.cyr"
 include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
 include "src/markdown.cyr"
 
 var B_DICT = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 5 0 R/Resources<</Font<</F1 3 0 R>>>>>>";

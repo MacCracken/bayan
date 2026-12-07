@@ -1,0 +1,61 @@
+# fmtf benchmarks — the shortest round-trip printers against Grisu2 (1.11.2).
+#
+# bayan_f64_to_json is Grisu2 (integer DiyFp arithmetic, no fallback); the serde_json and
+# Display forms are Burger & Dybvig on a small bignum, exact for every input. The bignum's size
+# follows the value's binary exponent, so the cost does too: these rows take a value near 1, an
+# integer (no bignum at all), and one at each end of the range.
+#
+# NOTE: a file carrying include directives skips the [deps].stdlib auto-prepend, so the stdlib
+# prerequisites are listed explicitly.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/math.cyr"
+include "lib/bench.cyr"
+
+include "src/dtoa.cyr"
+
+# One row: `form` 0 Grisu2, 1 the f64 serde form, 2 the f64 Display form, 3 the f32 serde form.
+fn fb_row(name, form, bits, reps): i64 {
+    var out[400];
+    var b = bench_new(name);
+    bench_batch_start(b);
+    var i = 0;
+    while (i < reps) {
+        if (form == 0) { bayan_f64_to_json(bits, &out); }
+        elif (form == 1) { bayan_f64_to_json_serde(bits, &out); }
+        elif (form == 2) { bayan_f64_to_display(bits, &out); }
+        else { bayan_f32_to_json_serde(bits, &out); }
+        i = i + 1;
+    }
+    bench_batch_stop(b, reps);
+    bench_report(b);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    bench_report_clock();
+    var e = 0x4005BF0A8B145769;    # 2.718281828459045
+    fb_row("f64_to_json, Grisu2 (2.718281828459045)", 0, e, 20000);
+    fb_row("f64_to_json_serde (2.718281828459045)", 1, e, 20000);
+    fb_row("f64_to_display (2.718281828459045)", 2, e, 20000);
+    fb_row("f64_to_json, Grisu2 (0.1)", 0, 0x3FB999999999999A, 20000);
+    fb_row("f64_to_json_serde (0.1)", 1, 0x3FB999999999999A, 20000);
+    fb_row("f64_to_json, Grisu2 (100.0)", 0, 0x4059000000000000, 20000);
+    fb_row("f64_to_json_serde (100.0, an integer)", 1, 0x4059000000000000, 20000);
+    fb_row("f64_to_json, Grisu2 (1e-300)", 0, 0x01A56E1FC2F8F359, 5000);
+    fb_row("f64_to_json_serde (1e-300)", 1, 0x01A56E1FC2F8F359, 5000);
+    fb_row("f64_to_json, Grisu2 (1.7976931348623157e308)", 0, 0x7FEFFFFFFFFFFFFF, 5000);
+    fb_row("f64_to_json_serde (1.7976931348623157e308)", 1, 0x7FEFFFFFFFFFFFFF, 5000);
+    fb_row("f32_to_json_serde (0.1f32)", 3, 0x3DCCCCCD, 20000);
+    return 0;
+}
+
+var r = main();
+syscall(60, r);

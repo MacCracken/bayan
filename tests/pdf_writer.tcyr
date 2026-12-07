@@ -1,0 +1,599 @@
+# pdf_writer.tcyr — the PDF writer's 1.11.2 work, for a QA report's text
+# (docs/development/issues/2026-11-05-pdf-writer-gaps-for-a-qa-report.md).
+#
+#   1. a document whose content recorded an error is not written (unless the
+#      caller says so): through 1.11.1 a refused run vanished from a file that
+#      reported success;
+#   2. bayan_pdf_wrap_fit breaks a word wider than the column, so every line
+#      fits, and splits on newlines;
+#   3. TrueType fonts the caller supplies, embedded as a subset (CIDFontType2,
+#      Identity-H, /ToUnicode), and font sets that fall back per glyph;
+#   4. a caller-chosen replacement for a codepoint nothing can show;
+#   5. the flow and table layer is tests/pdf_flow.tcyr.
+#
+# The fonts are tests/fixtures/fonts/*.ttf, written by scripts/gen-test-fonts.py
+# (bayan owns them; CI regenerates them and requires no change). The structural
+# rows read the written file back with bayan's own reader; scripts/pdfcheck.py
+# and PyMuPDF check the same output outside the suite (NOTES / CI).
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/pdf.cyr"
+
+alloc_init();
+
+fn pw_slurp(path): Str {
+    var n: i64[1];
+    var buf = file_read_whole(path, &n);
+    if (buf == 0) { return 0; }
+    return str_new(buf, load64(&n));
+}
+
+# A private copy of a font's bytes, to patch.
+fn pw_copy(s: Str): Str {
+    var n = str_len(s);
+    var b = alloc(n + 8);
+    memcpy(b, str_data(s), n);
+    return str_new(b, n);
+}
+
+fn pw_w16(s: Str, off, v): i64 { store8(str_data(s) + off, (v / 256) & 255); store8(str_data(s) + off + 1, v & 255); return 0; }
+fn pw_w32(s: Str, off, v): i64 { pw_w16(s, off, (v / 65536) & 65535); pw_w16(s, off + 2, v & 65535); return 0; }
+fn pw_u16(p, off): i64 { return load8(p + off) * 256 + load8(p + off + 1); }
+fn pw_u32(p, off): i64 { return pw_u16(p, off) * 65536 + pw_u16(p, off + 2); }
+
+# The directory record offset of table `tag` in a font, or -1.
+fn pw_dir(s: Str, tag): i64 {
+    var p = str_data(s);
+    var nt = pw_u16(p, 4);
+    var i = 0;
+    while (i < nt) {
+        if (memeq(p + 12 + i * 16, tag, 4) == 1) { return 12 + i * 16; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# The offset of table `tag`'s data.
+fn pw_tab(s: Str, tag): i64 { return pw_u32(str_data(s), pw_dir(s, tag) + 8); }
+
+# 1 when bayan_pdf_last_error() contains `needle`.
+fn pw_err_has(needle): i64 {
+    return str_contains_cstr(str_from(bayan_pdf_last_error()), needle);
+}
+
+fn pw_page(doc): i64 {
+    return bayan_pdf_add_page(doc, bayan_pdf_page_size_w(PDF_PAGE_A4), bayan_pdf_page_size_h(PDF_PAGE_A4));
+}
+
+var SANS_B = pw_slurp("tests/fixtures/fonts/bayan-test-sans.ttf");
+var CJK_B = pw_slurp("tests/fixtures/fonts/bayan-test-cjk.ttf");
+assert_neq(SANS_B, 0, "fixtures: bayan-test-sans.ttf reads");
+assert_neq(CJK_B, 0, "fixtures: bayan-test-cjk.ttf reads");
+
+# ============================================================================
+test_group("gap 1: a document whose content recorded an error is not written (1.11.2)");
+# The issue's repro: `checkout ✗ failed` is refused (Helvetica has no U+2717),
+# and the next line is not. 1.11.1 wrote the file with the first line missing.
+var g1 = bayan_pdf_new();
+var g1p = pw_page(g1);
+assert_eq(bayan_pdf_text_at(g1p, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from("checkout ✗ failed")), 0 - 1,
+  "gap 1: the run Helvetica cannot show is refused");
+assert_eq(bayan_pdf_text_at(g1p, PDF_FONT_HELVETICA, 11000, 72000, 750000, str_from("the next line")), 0,
+  "gap 1: the next line is not");
+sys_unlink("build/pdf-writer-g1.pdf");
+assert_eq(str_len(bayan_pdf_to_bytes(g1)), 0, "gap 1: to_bytes refuses the document");
+assert_eq(pw_err_has("U+2717"), 1, "gap 1: and the last error names the codepoint");
+assert_eq(bayan_pdf_write_file(g1, "build/pdf-writer-g1.pdf"), 0 - 1, "gap 1: write_file refuses it too");
+assert_eq(file_exists("build/pdf-writer-g1.pdf"), 0, "gap 1: and writes no file");
+assert_eq(bayan_pdf_doc_error_count(g1), 1, "gap 1: refusing to write adds no error of its own");
+assert_eq(bayan_pdf_set_allow_errors(g1, 2), 0 - 1, "gap 1: allow_errors takes 0 or 1");
+assert_eq(bayan_pdf_set_allow_errors(0, 1), 0 - 1, "gap 1: and a document");
+assert_eq(bayan_pdf_set_allow_errors(g1, 1), 0, "gap 1: the caller can say it read the error");
+assert_gt(str_len(bayan_pdf_to_bytes(g1)), 300, "gap 1: and then the document is written");
+assert_eq(bayan_pdf_set_allow_errors(g1, 0), 0, "gap 1: the default comes back");
+assert_eq(str_len(bayan_pdf_to_bytes(g1)), 0, "gap 1: and refuses again");
+
+# A newline in bayan_pdf_text_at takes the same path.
+var g1n = bayan_pdf_new();
+var g1np = pw_page(g1n);
+assert_eq(bayan_pdf_text_at(g1np, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from("two\nlines")), 0 - 1,
+  "gap 1: a newline in text_at is refused");
+assert_eq(str_len(bayan_pdf_to_bytes(g1n)), 0, "gap 1: and that document is not written either");
+assert_eq(pw_err_has("newline in show-text"), 1, "gap 1: naming the newline");
+
+# The writer's own output failures are re-evaluated by the next call, so they
+# do not poison the document: no pages yet, then a page; a bad path, then a good one.
+var g1w = bayan_pdf_new();
+assert_eq(str_len(bayan_pdf_to_bytes(g1w)), 0, "gap 1: a document with no pages is refused");
+var g1wp = pw_page(g1w);
+bayan_pdf_text_at(g1wp, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from("now it has a page"));
+assert_gt(str_len(bayan_pdf_to_bytes(g1w)), 300, "gap 1: and written once it has one");
+assert_eq(bayan_pdf_write_file(g1w, "build/no-such-dir/x.pdf"), 0 - 1, "gap 1: a bad path fails");
+assert_eq(bayan_pdf_write_file(g1w, "build/pdf-writer-g1w.pdf"), 0, "gap 1: and the next good path still writes");
+assert_eq(bayan_pdf_write_file(g1w, 0), 0 - 1, "gap 1: a null path fails");
+assert_eq(bayan_pdf_write_file(g1w, "build/pdf-writer-g1w.pdf"), 0, "gap 1: and does not poison it either");
+
+# ============================================================================
+test_group("gap 4: a caller-chosen replacement for what cannot be shown (1.11.2)");
+var g4st[16];
+var g4 = bayan_pdf_winansi_sub(str_from("✓ ok ✗"), 164, &g4st);
+assert_eq(str_len(g4), 6, "gap 4: winansi_sub transcodes");
+assert_eq(load8(str_data(g4)), 164, "gap 4: with the caller's byte for U+2713");
+assert_eq(load8(str_data(g4) + 5), 164, "gap 4: and for U+2717");
+assert_eq(load64(&g4st), 2, "gap 4: counting both");
+assert_eq(load64(&g4st + 8), 0, "gap 4: locating the first");
+assert_eq(bayan_pdf_winansi_sub(str_from("x"), 31, 0), 0, "gap 4: a control byte is refused");
+assert_eq(pw_err_has("substitute byte"), 1, "gap 4: by name");
+assert_eq(bayan_pdf_winansi_sub(str_from("x"), 127, 0), 0, "gap 4: so is DEL");
+assert_eq(bayan_pdf_winansi_sub(str_from("x"), 129, 0), 0, "gap 4: and a WinAnsi hole (0x81)");
+assert_eq(bayan_pdf_winansi_sub(str_from("x"), 157, 0), 0, "gap 4: (0x9D)");
+assert_eq(bayan_pdf_winansi_sub(str_from("x"), 256, 0), 0, "gap 4: and a value that is no byte");
+assert_neq(bayan_pdf_winansi_sub(str_from("x"), 149, 0), 0, "gap 4: 0x95, the bullet, is a byte WinAnsi names");
+assert_eq(load8(str_data(bayan_pdf_winansi(str_from("✓"), PDF_WINANSI_SUBSTITUTE, 0))), 63,
+  "gap 4: PDF_WINANSI_SUBSTITUTE still writes '?'");
+assert_eq(bayan_pdf_winansi_sub_a(default_alloc(), str_from("\xff"), 164, 0), 0,
+  "gap 4: malformed UTF-8 is refused, substitute or not");
+
+# The document's substitute stands in when drawing.
+var g4d = bayan_pdf_new();
+var g4p = pw_page(g4d);
+assert_eq(bayan_pdf_set_substitute(g4d, 164), 0, "gap 4: set_substitute takes U+00A4");
+assert_eq(bayan_pdf_text_at(g4p, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from("✓ login → ok")), 0,
+  "gap 4: a run with two unshowable codepoints is drawn");
+assert_eq(bayan_pdf_substitute_count(g4d), 2, "gap 4: and both are counted");
+var g4b = bayan_pdf_to_bytes(g4d);
+assert_gt(str_len(g4b), 300, "gap 4: the document has no error and is written");
+var g4r = bayan_pdf_parse(g4b);
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(g4r), "¤ login ¤ ok"), 1, "gap 4: showing the caller's mark");
+assert_eq(bayan_pdf_set_substitute(g4d, 7), 0 - 1, "gap 4: a control character is no substitute");
+assert_eq(bayan_pdf_set_substitute(g4d, 55296), 0 - 1, "gap 4: nor a surrogate");
+assert_eq(bayan_pdf_set_substitute(g4d, 1114112), 0 - 1, "gap 4: nor a value past U+10FFFF");
+assert_eq(bayan_pdf_set_substitute(g4d, 150), 0 - 1, "gap 4: nor a C1 control");
+assert_eq(bayan_pdf_set_substitute(0, 164), 0 - 1, "gap 4: and it needs a document");
+assert_eq(bayan_pdf_substitute_count(0), 0, "gap 4: the count of no document is 0");
+var g4z = bayan_pdf_new();
+var g4zp = pw_page(g4z);
+assert_eq(bayan_pdf_set_substitute(g4z, 0), 0, "gap 4: 0 is the default: refuse");
+assert_eq(bayan_pdf_text_at(g4zp, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from("✓")), 0 - 1,
+  "gap 4: and with it the run is refused");
+assert_eq(bayan_pdf_substitute_count(g4z), 0, "gap 4: substituting nothing");
+
+# ============================================================================
+test_group("gap 3: loading a TrueType font (1.11.2)");
+var SANS = bayan_pdf_ttf_load(SANS_B);
+var CJK = bayan_pdf_ttf_load_a(default_alloc(), CJK_B);
+assert_neq(SANS, 0, "ttf: the sans fixture loads");
+assert_neq(CJK, 0, "ttf: the CJK fixture loads");
+assert_eq(bayan_pdf_ttf_glyph_count(SANS), 114, "ttf: 114 glyphs");
+assert_eq(bayan_pdf_ttf_units_per_em(SANS), 2048, "ttf: unitsPerEm 2048");
+assert_eq(bayan_pdf_ttf_units_per_em(CJK), 1000, "ttf: the CJK fixture's 1000");
+assert_eq(bayan_pdf_ttf_glyph_count(PDF_FONT_HELVETICA), 0, "ttf: a face id has no glyph count");
+assert_eq(bayan_pdf_ttf_units_per_em(12345), 0, "ttf: nor a non-handle");
+assert_eq(str_eq_cstr(bayan_pdf_font_name(SANS), "BayanTestSans"), 1, "ttf: font_name is the PostScript name");
+assert_eq(bayan_pdf_font_is_monospace(SANS), false, "ttf: a proportional font is not monospace");
+
+# Each refusal is a load that answers 0 and names the reason.
+assert_eq(bayan_pdf_ttf_load(0), 0, "ttf refuses: null bytes");
+assert_eq(bayan_pdf_ttf_load(str_from("short")), 0, "ttf refuses: too short");
+assert_eq(pw_err_has("too short"), 1, "ttf refuses: (named)");
+var tr = pw_copy(SANS_B);
+pw_w32(tr, 0, 1330926671);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: CFF-flavoured OpenType");
+assert_eq(pw_err_has("'OTTO'"), 1, "ttf refuses: (named OTTO)");
+pw_w32(tr, 0, 1953784678);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a collection");
+assert_eq(pw_err_has("'ttcf'"), 1, "ttf refuses: (named ttcf)");
+pw_w32(tr, 0, 305419896);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: an unknown sfnt version");
+pw_w32(tr, 0, 1953658213);
+assert_neq(bayan_pdf_ttf_load(tr), 0, "ttf: 'true' is a TrueType version too");
+
+tr = pw_copy(SANS_B);
+pw_w16(tr, 4, 4000);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a directory past the end");
+assert_eq(pw_err_has("directory runs past"), 1, "ttf refuses: (named)");
+
+tr = pw_copy(SANS_B);
+memcpy(str_data(tr) + pw_dir(tr, "glyf"), "gly_", 4);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: no glyf table");
+assert_eq(pw_err_has("'glyf' table is missing"), 1, "ttf refuses: (named glyf)");
+
+tr = pw_copy(SANS_B);
+pw_w32(tr, pw_dir(tr, "hmtx") + 12, 99999999);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a table past the end of the font");
+assert_eq(pw_err_has("'hmtx' table runs past the end"), 1, "ttf refuses: (named hmtx)");
+pw_w32(tr, pw_dir(tr, "hmtx") + 8, 4294967295);
+pw_w32(tr, pw_dir(tr, "hmtx") + 12, 4);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: an offset whose sum with its length would wrap");
+
+tr = pw_copy(SANS_B);
+pw_w32(tr, pw_tab(tr, "head") + 12, 0);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a bad head magic");
+tr = pw_copy(SANS_B);
+pw_w16(tr, pw_tab(tr, "head") + 18, 8);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: unitsPerEm below 16");
+assert_eq(pw_err_has("unitsPerEm"), 1, "ttf refuses: (named)");
+tr = pw_copy(SANS_B);
+pw_w16(tr, pw_tab(tr, "head") + 50, 2);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: an indexToLocFormat of 2");
+tr = pw_copy(SANS_B);
+pw_w16(tr, pw_tab(tr, "maxp") + 4, 0);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: no glyphs");
+tr = pw_copy(SANS_B);
+pw_w16(tr, pw_tab(tr, "hhea") + 34, 0);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: numberOfHMetrics 0");
+tr = pw_copy(SANS_B);
+pw_w16(tr, pw_tab(tr, "hhea") + 34, 115);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: numberOfHMetrics past numGlyphs");
+tr = pw_copy(SANS_B);
+pw_w32(tr, pw_tab(tr, "loca") + 8, 999999);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a loca entry past glyf");
+assert_eq(pw_err_has("'loca' table"), 1, "ttf refuses: (named loca)");
+tr = pw_copy(SANS_B);
+pw_w32(tr, pw_tab(tr, "loca") + 8, 0);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a loca entry out of order");
+
+# cmap: no Unicode subtable bayan reads, and a truncated one.
+tr = pw_copy(SANS_B);
+var tr_cm = pw_tab(tr, "cmap");
+pw_w16(tr, tr_cm + 4, 7);
+pw_w16(tr, tr_cm + 12, 7);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a cmap with no Unicode subtable");
+assert_eq(pw_err_has("no Unicode subtable"), 1, "ttf refuses: (named)");
+tr = pw_copy(SANS_B);
+tr_cm = pw_tab(tr, "cmap");
+# The format 12 subtable is the second record; make its group count huge.
+pw_w32(tr, tr_cm + pw_u32(str_data(tr), tr_cm + 16) + 12, 99999999);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: a format 12 subtable that runs past its table");
+assert_eq(pw_err_has("truncated or out of order"), 1, "ttf refuses: (named)");
+
+# The licence: fsType 0x0002, 0x0100, 0x0200.
+tr = pw_copy(SANS_B);
+pw_w16(tr, pw_tab(tr, "OS/2") + 8, 2);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: restricted-licence embedding");
+assert_eq(pw_err_has("fsType 0x0002"), 1, "ttf refuses: (named)");
+pw_w16(tr, pw_tab(tr, "OS/2") + 8, 256);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: no subsetting");
+assert_eq(pw_err_has("0x0100"), 1, "ttf refuses: (named)");
+pw_w16(tr, pw_tab(tr, "OS/2") + 8, 512);
+assert_eq(bayan_pdf_ttf_load(tr), 0, "ttf refuses: bitmap embedding only");
+pw_w16(tr, pw_tab(tr, "OS/2") + 8, 8);
+assert_neq(bayan_pdf_ttf_load(tr), 0, "ttf: editable embedding (0x0008) loads");
+pw_w16(tr, pw_tab(tr, "OS/2") + 8, 4);
+assert_neq(bayan_pdf_ttf_load(tr), 0, "ttf: preview-and-print embedding (0x0004) loads");
+
+# ============================================================================
+test_group("gap 3: glyphs, measurement and font sets (1.11.2)");
+assert_eq(bayan_pdf_font_has(SANS, 10003), true, "has: the sans font has U+2713");
+assert_eq(bayan_pdf_font_has(SANS, 128512), true, "has: and U+1F600, through its format 12 cmap");
+assert_eq(bayan_pdf_font_has(SANS, 26085), false, "has: and not U+65E5");
+assert_eq(bayan_pdf_font_has(CJK, 26085), true, "has: the CJK font has U+65E5");
+assert_eq(bayan_pdf_font_has(CJK, 35486), true, "has: and U+8A9E, through idRangeOffset");
+assert_eq(bayan_pdf_font_has(CJK, 65), false, "has: and no Latin");
+assert_eq(bayan_pdf_font_has(PDF_FONT_HELVETICA, 233), true, "has: Helvetica has e-acute");
+assert_eq(bayan_pdf_font_has(PDF_FONT_HELVETICA, 10003), false, "has: and not U+2713");
+assert_eq(bayan_pdf_font_has(PDF_FONT_HELVETICA, 9), false, "has: nor a control character");
+assert_eq(bayan_pdf_font_has(4242, 65), false, "has: a non-handle has nothing");
+var SET = bayan_pdf_fontset_new();
+assert_eq(bayan_pdf_fontset_add(SET, SANS), 0, "set: add the sans font");
+assert_eq(bayan_pdf_fontset_add(SET, CJK), 0, "set: then the CJK one");
+assert_eq(bayan_pdf_fontset_add(SET, PDF_FONT_HELVETICA), 0, "set: then Helvetica");
+assert_eq(bayan_pdf_fontset_add(SET, SET), 0 - 1, "set: a set is not a member");
+assert_eq(bayan_pdf_fontset_add(SET, 4242), 0 - 1, "set: nor is a non-handle");
+assert_eq(bayan_pdf_fontset_add(SANS, CJK), 0 - 1, "set: and a font is not a set");
+var SET_FULL = bayan_pdf_fontset_new_a(default_alloc());
+var sfi = 0;
+while (sfi < 16) { bayan_pdf_fontset_add(SET_FULL, PDF_FONT_COURIER); sfi = sfi + 1; }
+assert_eq(bayan_pdf_fontset_add(SET_FULL, PDF_FONT_COURIER), 0 - 1, "set: holds 16");
+assert_eq(bayan_pdf_font_has(SET, 26085), true, "set: has U+65E5 through its second member");
+assert_eq(bayan_pdf_font_has(SET, 10003), true, "set: and U+2713 through its first");
+assert_eq(bayan_pdf_font_has(SET, 1424), false, "set: and nothing none of them has");
+
+# Widths: the advance in 1/1000 em, rounded, as the /W array states it.
+# 'A' in the sans font is 600 + (65 * 37) % 700 = 905 units of 2048: 441.89 -> 442.
+assert_eq(bayan_pdf_char_width(SANS, 65), 442, "width: A is 442/1000 em");
+assert_eq(bayan_pdf_char_width(SANS, 26085), 0, "width: a codepoint it lacks is 0");
+assert_eq(bayan_pdf_char_width(CJK, 26085), 1000, "width: a CJK glyph is a full em");
+assert_eq(bayan_pdf_char_width(SET, 26085), 1000, "width: a set measures with the member that shows it");
+assert_eq(bayan_pdf_measure(SANS, 10000, str_from("A")), 4420, "measure: A at 10 pt is 4.42 pt");
+assert_eq(bayan_pdf_measure(SANS, 10000, str_from("AA")), 8840, "measure: summed, then scaled once");
+assert_eq(bayan_pdf_measure(SANS, 10000, str_from("日")), 0 - 1, "measure: a codepoint the font lacks is -1");
+assert_eq(bayan_pdf_measure(SET, 10000, str_from("A日")), 14420, "measure: a set falls back per codepoint");
+assert_eq(bayan_pdf_measure(PDF_FONT_HELVETICA, 10000, str_from("é")), 5560, "measure: a face id measures UTF-8");
+assert_eq(bayan_pdf_measure(PDF_FONT_HELVETICA, 10000, str_from("✓")), 0 - 1, "measure: and refuses what WinAnsi lacks");
+assert_eq(bayan_pdf_measure(PDF_FONT_HELVETICA, 10000, str_from("\xff")), 0 - 1, "measure: and malformed UTF-8");
+assert_eq(bayan_pdf_measure(4242, 10000, str_from("A")), 0 - 1, "measure: a non-handle is -1");
+assert_eq(bayan_pdf_measure(SANS, 0, str_from("A")), 0, "measure: size 0 is 0");
+assert_eq(bayan_pdf_measure(SANS, 10000, 0), 0, "measure: a null string is 0");
+# The 1.5.0 entry points measure a TrueType font's UTF-8 too.
+assert_eq(bayan_pdf_text_width(SANS, 10000, str_from("AA")), 8840, "text_width: takes a TrueType font");
+assert_eq(bayan_pdf_text_width_buf(SET, 10000, "A日", 4), 14420, "text_width_buf: and a set");
+assert_eq(bayan_pdf_text_width(SANS, 10000, str_from("日")), bayan_pdf_measure(SANS, 10000, str_from("?")),
+  "text_width: counts a codepoint the font lacks as '?'");
+var tw_lines = bayan_pdf_wrap(SANS, 10000, 12000, str_from("AA AA AA"));
+assert_eq(vec_len(tw_lines), 3, "wrap: wraps by a TrueType font's widths");
+
+# ============================================================================
+test_group("gap 3: an embedded subset, written and read back (1.11.2)");
+var e3 = bayan_pdf_new();
+var e3p = pw_page(e3);
+assert_eq(bayan_pdf_text_at(e3p, SET, 14000, 72000, 770000, str_from("✓ login → 日本語 é Ё Привет 😀")), 0,
+  "embed: a mixed run in a set is drawn");
+assert_eq(bayan_pdf_text_at(e3p, SANS, 11000, 72000, 740000, str_from("checkout ✗ failed, p99 ≥ 200 ms, Δ")), 0,
+  "embed: a run in one TrueType font");
+assert_eq(bayan_pdf_text_at(e3p, PDF_FONT_HELVETICA, 11000, 72000, 710000, str_from("plain — “quoted” €")), 0,
+  "embed: a standard-14 run beside them");
+# A codepoint no member has is refused, emits nothing and numbers no glyph.
+var e3_before = vec_len(load64(_pdft_emb_of(e3, SANS) + 16));
+var e3_l0 = _pdfw_pos(load64(e3p + 24));
+assert_eq(bayan_pdf_text_at(e3p, SET, 11000, 72000, 680000, str_from("ok ְ")), 0 - 1,
+  "embed: a codepoint no member has is refused");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(e3)), "U+05B0 has no glyph"), 1, "embed: naming it");
+assert_eq(vec_len(load64(_pdft_emb_of(e3, SANS) + 16)), e3_before, "embed: the subset numbered nothing for it");
+var e3_l1 = _pdfw_pos(load64(e3p + 24));
+bayan_pdf_text_at(e3p, SET, 11000, 72000, 680000, str_from(""));
+assert_eq(e3_l1 - e3_l0, _pdfw_pos(load64(e3p + 24)) - e3_l1,
+  "embed: and the refused run left only what an empty one does (BT, Tm, Td, ET)");
+bayan_pdf_set_allow_errors(e3, 1);
+var e3b = bayan_pdf_to_bytes(e3);
+assert_gt(str_len(e3b), 2000, "embed: the document is written");
+assert_eq(str_eq(e3b, bayan_pdf_to_bytes(e3)), 1, "embed: twice, byte for byte");
+
+var e3r = bayan_pdf_parse(e3b);
+assert_neq(e3r, 0, "embed: bayan's reader parses it");
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(e3r),
+    "✓ login → 日本語 é Ё Привет 😀\n\ncheckout ✗ failed, p99 ≥ 200 ms, Δ\n\nplain — “quoted” €"), 1,
+  "embed: and extracts every line through the /ToUnicode CMaps");
+
+# The objects: Type0 -> CIDFontType2 -> FontDescriptor -> FontFile2.
+var e3pd = bayan_pdf_page_dict(bayan_pdf_page(e3r, 0));
+var e3fd = bayan_pdf_dict_lookup(e3r, bayan_pdf_dict_lookup(e3r, e3pd, "Resources"), "Font");
+assert_eq(bayan_pdf_obj_dict_len(e3fd), 3, "embed: the page names three fonts");
+var e3t0 = bayan_pdf_dict_lookup(e3r, e3fd, "F1");
+assert_eq(bayan_pdf_obj_name_eq(bayan_pdf_dict_lookup(e3r, e3t0, "Subtype"), "Type0"), true, "embed: F1 is a Type0 font");
+assert_eq(bayan_pdf_obj_name_eq(bayan_pdf_dict_lookup(e3r, e3t0, "Encoding"), "Identity-H"), true, "embed: Identity-H");
+assert_eq(bayan_pdf_obj_is_stream(bayan_pdf_dict_lookup(e3r, e3t0, "ToUnicode")), true, "embed: with a /ToUnicode stream");
+var e3bf = bayan_pdf_obj_name(bayan_pdf_dict_lookup(e3r, e3t0, "BaseFont"));
+assert_eq(str_len(e3bf), 20, "embed: BaseFont is a six-letter tag, a plus and the name");
+assert_eq(load8(str_data(e3bf) + 6), 43, "embed: (the plus)");
+assert_eq(memeq(str_data(e3bf) + 7, "BayanTestSans", 13), 1, "embed: (the name)");
+var e3cid = bayan_pdf_resolve(e3r, bayan_pdf_obj_array_get(bayan_pdf_dict_lookup(e3r, e3t0, "DescendantFonts"), 0));
+assert_eq(bayan_pdf_obj_name_eq(bayan_pdf_dict_lookup(e3r, e3cid, "Subtype"), "CIDFontType2"), true,
+  "embed: its descendant is a CIDFontType2");
+assert_eq(bayan_pdf_obj_name_eq(bayan_pdf_dict_lookup(e3r, e3cid, "CIDToGIDMap"), "Identity"), true,
+  "embed: reached by glyph number");
+var e3w = bayan_pdf_dict_lookup(e3r, e3cid, "W");
+var e3wl = bayan_pdf_obj_array_get(e3w, 1);
+var e3desc = bayan_pdf_dict_lookup(e3r, e3cid, "FontDescriptor");
+var e3ff = bayan_pdf_dict_lookup(e3r, e3desc, "FontFile2");
+var e3prog = bayan_pdf_stream_data(e3r, e3ff);
+assert_eq(bayan_pdf_obj_int_value(bayan_pdf_dict_lookup(e3r, bayan_pdf_obj_stream_dict(e3ff), "Length1")), str_len(e3prog),
+  "embed: /Length1 is the program's length");
+
+# The subset program itself: its checksums, its glyph count, its composites.
+var sp = str_data(e3prog);
+var sn = str_len(e3prog);
+fn pw_csum(p, n): i64 {
+    var s = 0;
+    var i = 0;
+    while (i < n) { s = (s + pw_u32(p, i)) & 4294967295; i = i + 4; }
+    return s;
+}
+assert_eq(sn % 4, 0, "subset: its length is a multiple of four");
+assert_eq(pw_csum(sp, sn), 2981146554, "subset: the whole font sums to 0xB1B0AFBA (checkSumAdjustment)");
+var sp_nt = pw_u16(sp, 4);
+assert_eq(sp_nt, 10, "subset: ten tables (cvt fpgm glyf head hhea hmtx loca maxp post prep)");
+var sp_bad = 0;
+var sp_i = 0;
+var sp_head = 0;
+var sp_maxp = 0;
+var sp_glyf = 0;
+var sp_loca = 0;
+while (sp_i < sp_nt) {
+    var sr = 12 + sp_i * 16;
+    var so = pw_u32(sp, sr + 8);
+    var sl = pw_u32(sp, sr + 12);
+    var sc = pw_csum(sp + so, ((sl + 3) / 4) * 4);
+    if (memeq(sp + sr, "head", 4) == 1) { sp_head = so; sc = (sc - pw_u32(sp, so + 8)) & 4294967295; }
+    if (memeq(sp + sr, "maxp", 4) == 1) { sp_maxp = so; }
+    if (memeq(sp + sr, "glyf", 4) == 1) { sp_glyf = so; }
+    if (memeq(sp + sr, "loca", 4) == 1) { sp_loca = so; }
+    if (sc != pw_u32(sp, sr + 4)) { sp_bad = sp_bad + 1; }
+    sp_i = sp_i + 1;
+}
+assert_eq(sp_bad, 0, "subset: every table's checksum is right");
+assert_eq(memeq(sp + 12, "cvt ", 4), 1, "subset: the directory is in tag order (cvt first)");
+assert_eq(memeq(sp + 12 + 9 * 16, "prep", 4), 1, "subset: (prep last)");
+var sp_ng = pw_u16(sp, sp_maxp + 4);
+assert_eq(bayan_pdf_obj_int_value(bayan_pdf_obj_array_get(e3wl, 0)), 586,
+  "subset: /W starts with .notdef's 1200/2048 em, as 586/1000");
+assert_eq(bayan_pdf_obj_array_len(e3wl), sp_ng, "subset: one /W width per subset glyph");
+assert_eq(pw_u16(sp, sp_head + 50), 1, "subset: loca is long");
+# 'é' is a composite of 'e' and an unmapped acute, 'Ё' of 'Е' and an unmapped
+# dieresis: their components are in the subset and renumbered into it.
+var sp_comp = 0;
+var sp_g = 0;
+while (sp_g < sp_ng) {
+    var g0 = pw_u32(sp, sp_loca + sp_g * 4);
+    var g1 = pw_u32(sp, sp_loca + sp_g * 4 + 4);
+    if (g1 - g0 >= 10) {
+        if (pw_u16(sp, sp_glyf + g0) >= 32768) {
+            sp_comp = sp_comp + 1;
+            if (pw_u16(sp, sp_glyf + g0 + 12) >= sp_ng) { sp_comp = sp_comp + 100; }
+            if (pw_u16(sp, sp_glyf + g0 + 20) >= sp_ng) { sp_comp = sp_comp + 100; }
+        }
+    }
+    sp_g = sp_g + 1;
+}
+assert_eq(sp_comp, 2, "subset: two composites, each component inside the subset");
+assert_eq(sp_ng, vec_len(load64(_pdft_emb_of(e3, SANS) + 16)), "subset: as many glyphs as the document numbered");
+
+# Compression applies to the font program and the CMap when the document asks
+# (no deflate hook here: set_compress refuses, so this only pins the default).
+assert_eq(bayan_pdf_obj_dict_get(bayan_pdf_obj_stream_dict(e3ff), "Filter"), 0, "embed: uncompressed by default");
+
+# One glyph, two codepoints: the fixture maps U+2010 to the hyphen-minus glyph.
+# Each codepoint gets its own subset number (the same outline twice), so each
+# extracts as itself rather than both as whichever was shown first.
+var h3 = bayan_pdf_new();
+var h3p = pw_page(h3);
+assert_eq(_pdft_gid(SANS, 45), _pdft_gid(SANS, 8208), "alias: the fixture maps U+002D and U+2010 to one glyph");
+assert_eq(bayan_pdf_text_at(h3p, SANS, 11000, 72000, 700000, str_from("a‐b-c‐")), 0, "alias: both shown");
+var h3e = _pdft_emb_of(h3, SANS);
+assert_eq(vec_len(load64(h3e + 16)), 6, "alias: .notdef, a, U+2010, b, U+002D, c: two numbers for the shared glyph");
+assert_eq(vec_len(load64(h3e + 40)), 3, "alias: one alias recorded");
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(bayan_pdf_parse(bayan_pdf_to_bytes(h3))), "a‐b-c‐"), 1,
+  "alias: and each extracts as itself");
+
+# ============================================================================
+test_group("gap 3: text operators in a TrueType font or a set (1.11.2)");
+var o3 = bayan_pdf_new();
+var o3p = pw_page(o3);
+assert_eq(bayan_pdf_text_begin(o3p), 0, "ops: BT");
+assert_eq(bayan_pdf_text_font(o3p, SET, 12000), 0, "ops: a set selects no face yet");
+assert_eq(bayan_pdf_text_pos(o3p, 72000, 700000), 0, "ops: Tm");
+assert_eq(bayan_pdf_text_show(o3p, str_from("abc 日本")), 0, "ops: show switches faces mid-run");
+assert_eq(bayan_pdf_text_show_line(o3p, str_from("語 end")), 0, "ops: show_line in a set");
+assert_eq(bayan_pdf_text_show(o3p, str_from("")), 0, "ops: an empty run shows nothing");
+assert_eq(bayan_pdf_text_font(o3p, CJK, 12000), 0, "ops: a TrueType font selects at once");
+assert_eq(bayan_pdf_text_show_line(o3p, str_from("のページ")), 0, "ops: and shows");
+assert_eq(bayan_pdf_text_show(o3p, str_from("A")), 0 - 1, "ops: a codepoint it lacks is refused");
+assert_eq(bayan_pdf_text_show(o3p, str_from("\xc3")), 0 - 1, "ops: and malformed UTF-8");
+assert_eq(bayan_pdf_text_show(o3p, str_from("a\rb")), 0 - 1, "ops: and a CR");
+assert_eq(bayan_pdf_text_show(o3p, 0), 0 - 1, "ops: and a null string");
+assert_eq(bayan_pdf_text_end(o3p), 0, "ops: ET");
+assert_eq(bayan_pdf_text_show(o3p, str_from("x")), 0 - 1, "ops: show outside BT..ET is refused");
+assert_eq(bayan_pdf_text_font(o3p, 4242, 12000), 0 - 1, "ops: text_font refuses a non-handle");
+var o3c = str_builder_build(load64(o3p + 24));
+assert_eq(str_contains_cstr(o3c, "/F1 12 Tf"), 1, "ops: the set's first face was selected for its first stretch");
+assert_eq(str_contains_cstr(o3c, "/F2 12 Tf"), 1, "ops: and the second for the CJK stretch");
+assert_eq(str_contains_cstr(o3c, "T*"), 1, "ops: show_line in a set is T* then Tj");
+assert_eq(str_eq_cstr(bayan_pdf_use_font(o3, o3p, SET), ""), 1, "ops: use_font takes one face, not a set");
+assert_eq(str_eq_cstr(bayan_pdf_use_font(o3, o3p, SANS), "F1"), 1, "ops: use_font of a registered TrueType font is its name");
+bayan_pdf_set_allow_errors(o3, 1);
+var o3r = bayan_pdf_parse(bayan_pdf_to_bytes(o3));
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(o3r), "abc 日本\n語 end\nのページ"), 1, "ops: and it reads back");
+
+# A face switch after a Q re-selects (Q may restore an earlier font).
+var q3 = bayan_pdf_new();
+var q3p = pw_page(q3);
+bayan_pdf_gsave(q3p);
+bayan_pdf_text_begin(q3p);
+bayan_pdf_text_font(q3p, SET, 10000);
+bayan_pdf_text_show(q3p, str_from("a"));
+bayan_pdf_text_end(q3p);
+bayan_pdf_grestore(q3p);
+assert_eq(load64(q3p + 80), 0 - 1, "ops: grestore forgets the selected face");
+
+# ============================================================================
+test_group("gap 3: a malformed composite refuses its run, not the font (1.11.2)");
+# Point e-acute's first component past numGlyphs: the font loads (composites
+# are checked when shown), and showing it is refused by name.
+fn pw_glyph_off(s: Str, cp_gid): i64 {
+    var p = str_data(s);
+    return pw_tab(s, "glyf") + pw_u32(p, pw_tab(s, "loca") + cp_gid * 4);
+}
+var mc = pw_copy(SANS_B);
+var mc_f = bayan_pdf_ttf_load(mc);
+var mc_g = _pdft_gid(mc_f, 233);
+pw_w16(mc, pw_glyph_off(mc, mc_g) + 12, 9999);
+var mc_f2 = bayan_pdf_ttf_load(mc);
+assert_neq(mc_f2, 0, "composite: the font still loads");
+var mcd = bayan_pdf_new();
+var mcp = pw_page(mcd);
+assert_eq(bayan_pdf_text_at(mcp, mc_f2, 11000, 72000, 700000, str_from("é")), 0 - 1, "composite: showing it is refused");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(mcd)), "composite outline"), 1, "composite: by name");
+assert_eq(bayan_pdf_text_at(mcp, mc_f2, 11000, 72000, 680000, str_from("e")), 0, "composite: the rest of the font still shows");
+# A component naming its own glyph is a cycle: refused by the depth cap.
+pw_w16(mc, pw_glyph_off(mc, mc_g) + 12, mc_g);
+var mc_f3 = bayan_pdf_ttf_load(mc);
+assert_eq(bayan_pdf_text_at(mcp, mc_f3, 11000, 72000, 660000, str_from("é")), 0 - 1, "composite: a cycle is refused");
+# The walk's two bounds, pinned directly. The visit budget: é is itself plus two
+# components, three visits.
+var bud = 3;
+assert_eq(_pdft_glyph_ok(SANS, _pdft_gid(SANS, 233), 0, &bud), 1, "composite: e-acute is three visits");
+bud = 2;
+assert_eq(_pdft_glyph_ok(SANS, _pdft_gid(SANS, 233), 0, &bud), 0, "composite: and two are not enough");
+# The depth cap: with a budget of a million, a cycle walked depth-first would
+# recurse a million frames deep without it; with it, the walk ends at depth 8.
+bud = 1000000;
+assert_eq(_pdft_glyph_ok(mc_f3, mc_g, 0, &bud), 0, "composite: a cycle ends at the depth cap");
+assert_gt(bud, 1000000 - 1024, "composite: (after at most 2^9 visits)");
+# A component record cut off by the glyph's end.
+pw_w16(mc, pw_glyph_off(mc, mc_g) + 12, _pdft_gid(mc_f, 101));
+pw_w16(mc, pw_glyph_off(mc, mc_g) + 10, 161);   # TWO_BY_TWO | MORE_COMPONENTS | words
+var mc_f4 = bayan_pdf_ttf_load(mc);
+var mc_doc = bayan_pdf_new();
+var mc_pg = pw_page(mc_doc);
+assert_eq(bayan_pdf_text_at(mc_pg, mc_f4, 11000, 72000, 660000, str_from("é")), 0 - 1,
+  "composite: a component cut off by the glyph's end is refused");
+
+# ============================================================================
+test_group("gap 2: wrap_fit breaks what does not fit and splits on newlines (1.11.2)");
+var COLUMN = 451000;
+# The issue's 157-byte URL: one line of ~821 pt through bayan_pdf_wrap.
+var URL = str_from("https://staging.example.com/api/v1/really/long/path/that/a/model/quoted/in/full/with/a/token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+var wo = bayan_pdf_wrap(PDF_FONT_HELVETICA, 11000, COLUMN, URL);
+assert_eq(vec_len(wo), 1, "wrap: bayan_pdf_wrap still answers one line (its answers are unchanged)");
+assert_gt(bayan_pdf_text_width(PDF_FONT_HELVETICA, 11000, vec_get(wo, 0)), COLUMN, "wrap: (which runs off the column)");
+fn pw_widest(font, size, lines): i64 {
+    var m = 0;
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var w = bayan_pdf_measure(font, size, vec_get(lines, i));
+        if (w > m) { m = w; }
+        i = i + 1;
+    }
+    return m;
+}
+fn pw_joined(lines): Str {
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < vec_len(lines)) { str_builder_add(sb, vec_get(lines, i)); i = i + 1; }
+    return str_builder_build(sb);
+}
+var wf = bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, COLUMN, URL);
+assert_eq(vec_len(wf), 2, "wrap_fit: the URL takes two lines");
+assert_lte(pw_widest(PDF_FONT_HELVETICA, 11000, wf), COLUMN, "wrap_fit: and each fits the column");
+assert_eq(str_eq(pw_joined(wf), URL), 1, "wrap_fit: losing no byte");
+var wf_next = bayan_pdf_measure(PDF_FONT_HELVETICA, 11000, str_sub(URL, 0, str_len(vec_get(wf, 0)) + 1));
+assert_gt(wf_next, COLUMN, "wrap_fit: the cut is the widest that fits (one more character does not)");
+var wf2 = bayan_pdf_wrap_fit_a(default_alloc(), PDF_FONT_HELVETICA, 11000, COLUMN,
+  str_from("see https://staging.example.com/api/v1/really/long/path/that/a/model/quoted/in/full/with/a/token=0123456789abcdef0123456789abcdef0123456789 and more words"));
+assert_lte(pw_widest(PDF_FONT_HELVETICA, 11000, wf2), COLUMN, "wrap_fit: a long word between short ones fits too");
+assert_eq(str_eq_cstr(vec_get(wf2, 0), "see"), 1, "wrap_fit: the word before it keeps its own line");
+assert_eq(str_contains_cstr(vec_get(wf2, vec_len(wf2) - 1), "and more words"), 1,
+  "wrap_fit: and the words after it join its last piece");
+var wf3 = bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, COLUMN, str_from("one\ntwo\r\nthree\rfour\n\nsix\n"));
+assert_eq(vec_len(wf3), 6, "wrap_fit: LF, CR LF and CR end lines; a final newline adds none");
+assert_eq(str_eq_cstr(vec_get(wf3, 2), "three"), 1, "wrap_fit: (third)");
+assert_eq(str_len(vec_get(wf3, 4)), 0, "wrap_fit: an empty paragraph is an empty line");
+assert_eq(str_eq_cstr(vec_get(wf3, 5), "six"), 1, "wrap_fit: (last)");
+var wf4 = bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, 1000, str_from("WWW"));
+assert_eq(vec_len(wf4), 3, "wrap_fit: a column narrower than a glyph gets one glyph a line, and ends");
+var wf5 = bayan_pdf_wrap_fit(SET, 11000, 30000, str_from("日本語のページ ✓ ok"));
+assert_lte(pw_widest(SET, 11000, wf5), 30000, "wrap_fit: a set's CJK run is broken on codepoints and fits");
+# 11 pt CJK glyphs, two to a 30 pt line: 日本 / 語の / ペー / ジ ✓ / ok (the space
+# before `ok` is where the last break falls, so it is the one byte joined lines lose).
+assert_eq(vec_len(wf5), 5, "wrap_fit: a set's CJK run makes five lines");
+assert_eq(str_eq(pw_joined(wf5), str_from("日本語のページ ✓ok")), 1, "wrap_fit: (and no codepoint is cut in half)");
+assert_eq(vec_len(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, str_from(""))), 0, "wrap_fit: no text, no lines");
+assert_eq(vec_len(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, str_from("   "))), 1, "wrap_fit: blanks are one empty line");
+assert_eq(vec_len(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, 0)), 0, "wrap_fit: a null string, none");
+assert_eq(vec_len(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, str_from("a\tb"))), 1, "wrap_fit: a tab separates words");
+assert_eq(str_eq_cstr(vec_get(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, str_from("a\tb")), 0), "a\tb"), 1,
+  "wrap_fit: (kept inside its line, as a space is)");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

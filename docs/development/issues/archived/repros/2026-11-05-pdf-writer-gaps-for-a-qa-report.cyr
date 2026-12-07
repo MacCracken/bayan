@@ -1,0 +1,88 @@
+# What a QA report's text does to the PDF writer.
+#
+# agnostic's reports hold free text from a model and from the system under test.
+# This drives the writer with that kind of text and counts what goes wrong.
+#
+# Self-proving: the exit code is the number of wrong rows -- 0 when every row is
+# right, 2 on bayan 1.11.1.
+#
+#   kept (1 row) -- a run the writer refuses must not end in a file that reports
+#     success. bayan 1.11.1: bayan_pdf_text_at answers -1 and records a doc error,
+#     then bayan_pdf_write_file answers 0, and the file has no such text.
+#   fits (1 row) -- every line bayan_pdf_wrap returns fits the column. bayan 1.11.1
+#     returns a 157-byte URL as one line of about 821 pt in a 451 pt column.
+#
+# The notes it prints are not rows: text outside WinAnsi is refused correctly for
+# the 14 standard fonts, and needs a font that can be embedded before it can pass.
+#
+# Filed with docs/development/issues/2026-11-05-pdf-writer-gaps-for-a-qa-report.md.
+#
+# Build and run from the bayan repo root:
+#   cyrius build --no-deps docs/development/issues/repros/2026-11-05-pdf-writer-gaps-for-a-qa-report.cyr /tmp/pdf_gaps
+#   /tmp/pdf_gaps; echo "exit=$?"    # -> 2 on bayan 1.11.1
+
+include "dist/bayan.cyr"
+
+var COLUMN = 451000;
+
+fn say(m: cstring): i64 { print(m, strlen(m)); return 0; }
+fn num(n): i64 {
+    var b[24];
+    var l = fmt_int_buf(n, &b);
+    print(&b, l);
+    return 0;
+}
+fn page(doc): i64 {
+    return bayan_pdf_add_page(doc, bayan_pdf_page_size_w(PDF_PAGE_A4), bayan_pdf_page_size_h(PDF_PAGE_A4));
+}
+
+fn row_kept(): i64 {
+    var doc = bayan_pdf_new();
+    var pg = page(doc);
+    var rc = bayan_pdf_text_at(pg, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from("checkout ✗ failed"));
+    bayan_pdf_text_at(pg, PDF_FONT_HELVETICA, 11000, 72000, 750000, str_from("the next line"));
+    var w = bayan_pdf_write_file(doc, "/tmp/pdf_gaps.pdf");
+    say("kept: text_at="); num(rc); say(" doc errors="); num(bayan_pdf_doc_error_count(doc));
+    say(" write="); num(w);
+    if (rc != 0 && w == 0) { say("  WRONG: the line is gone and the write reports success\n"); return 1; }
+    say("  right\n");
+    return 0;
+}
+
+fn row_fits(): i64 {
+    var url = str_from("https://staging.example.com/api/v1/really/long/path/that/a/model/quoted/in/full/with/a/token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    var lines = bayan_pdf_wrap(PDF_FONT_HELVETICA, 11000, COLUMN, url);
+    var widest = 0;
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var w = bayan_pdf_text_width(PDF_FONT_HELVETICA, 11000, vec_get(lines, i));
+        if (w > widest) { widest = w; }
+        i = i + 1;
+    }
+    say("fits: lines="); num(vec_len(lines)); say(" widest="); num(widest); say(" of "); num(COLUMN);
+    if (widest > COLUMN) { say("  WRONG: it runs off the page\n"); return 1; }
+    say("  right\n");
+    return 0;
+}
+
+fn note(s: cstring): i64 {
+    say("note: ");
+    if (bayan_pdf_winansi_ok(str_from(s)) == true) { say("encodes  "); } else { say("refused  "); }
+    say(s);
+    say("\n");
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var wrong = row_kept() + row_fits();
+    note("✓ login passed");
+    note("latency → 240 ms");
+    note("p99 ≥ 200 ms");
+    note("日本語のページ");
+    note("Привет, мир");
+    return wrong;
+}
+
+var r = main();
+sys_exit_group(r);

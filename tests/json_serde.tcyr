@@ -1,0 +1,576 @@
+# tests/json_serde.tcyr — bayan 1.11.2's JSON changes, each against the answer it replaced.
+#
+# Eight Rust -> Cyrius ports replayed serde_json 1.0.154's documents through bayan's tree and
+# filed what it read differently (docs/development/issues/archived/, 2026-11-09 .. 2026-11-15):
+# strings that may hold raw control bytes or bytes that are not UTF-8, integers past i64, `-0`,
+# `1e400`, a number's text, duplicate keys and nesting in members a serde reader skips. The
+# serializer's escape loop and its allocation failures (garjan 2.6.3's audit, agnosai) are here
+# too, with the builders in toml and cyml that faulted on a refused allocation.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/toml.cyr"
+include "src/cyml.cyr"
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/yaml.cyr"
+
+alloc_init();
+
+# Parse a C string through the tree with a fresh state; the tree or 0, the error in JS_PS.
+var JS_PS[48];
+fn _jt(doc): i64 { return bayan_json_v_parse_ctx(&JS_PS, doc, strlen(doc)); }
+fn _jt_err(doc, msg): i64 {
+    if (_jt(doc) != 0) { return 0; }
+    return streq(bayan_json_state_error(&JS_PS), msg);
+}
+fn _jt_err_at(doc, msg, pos): i64 {
+    if (_jt_err(doc, msg) == 0) { return 0; }
+    if (bayan_json_state_error_pos(&JS_PS) != pos) { return 0; }
+    return 1;
+}
+# The one-element array doc's element.
+fn _jt0(doc): i64 { return bayan_json_v_arr_get(_jt(doc), 0); }
+
+# --- the streaming parser's events ----------------------------------------
+var SV_INT = 0; var SV_UINT = 0; var SV_FLT = 0; var SV_KEY = 0; var SV_ERR = 0; var SV_BITS = 0;
+fn _sv_reset(): i64 { SV_INT = 0; SV_UINT = 0; SV_FLT = 0; SV_KEY = 0; SV_ERR = 0; SV_BITS = 0; return 0; }
+fn _sv_int(ctx, n)  { SV_INT = SV_INT + 1; SV_BITS = n; return 0; }
+fn _sv_uint(ctx, n) { SV_UINT = SV_UINT + 1; SV_BITS = n; return 0; }
+fn _sv_flt(ctx, f)  { SV_FLT = SV_FLT + 1; SV_BITS = f; return 0; }
+fn _sv_key(ctx, k)  { SV_KEY = SV_KEY + 1; return 0; }
+fn _sv_err(ctx, m, p) { SV_ERR = SV_ERR + 1; return 0; }
+var SH = bayan_json_stream_handler_new(0);
+bayan_json_stream_on(SH, JS_EV_INT, &_sv_int);
+bayan_json_stream_on(SH, JS_EV_UINT, &_sv_uint);
+bayan_json_stream_on(SH, JS_EV_FLOAT, &_sv_flt);
+bayan_json_stream_on(SH, JS_EV_KEY, &_sv_key);
+bayan_json_stream_on(SH, JS_EV_ERROR, &_sv_err);
+fn _js(doc): i64 {
+    _sv_reset();
+    return bayan_json_stream_parse(doc, strlen(doc), SH);
+}
+
+test_group("json strings: a raw control byte is refused, by name and offset (1.11.2)");
+# {"s":"a?b"} with each byte below 0x20 in place of `?`: the tree, the stream and the flat parse.
+var ctl = 0;
+var ctl_tree = 0;
+var ctl_stream = 0;
+var ctl_flat = 0;
+var ctl_doc[16];
+while (ctl < 32) {
+    memcpy(&ctl_doc, "{\"s\":\"a?b\"}", 12);
+    store8(&ctl_doc + 7, ctl);
+    if (bayan_json_v_parse_ctx(&JS_PS, &ctl_doc, 11) == 0) {
+        if (streq(bayan_json_state_error(&JS_PS), "control character in string") == 1
+          && bayan_json_state_error_pos(&JS_PS) == 7) { ctl_tree = ctl_tree + 1; }
+    }
+    _sv_reset();
+    if (bayan_json_stream_parse(&ctl_doc, 11, SH) != 0 && SV_ERR == 1) {
+        if (streq(bayan_json_last_error(), "control character in string") == 1) { ctl_stream = ctl_stream + 1; }
+    }
+    var cpairs = bayan_json_parse(str_new(&ctl_doc, 11));
+    if (cpairs != 0 && vec_len(cpairs) == 0) { ctl_flat = ctl_flat + 1; }
+    ctl = ctl + 1;
+}
+assert_eq(ctl_tree, 32, "json tree: each of the 32 control bytes, raw, is refused at its offset");
+assert_eq(ctl_stream, 32, "json stream: each one too");
+assert_eq(ctl_flat, 32, "json flat: the parse stops before the member, for each one");
+assert_neq(_jt("{\"s\":\"a\\u0001b\\u0000c\\t\"}"), 0, "json: an escaped control byte still parses");
+assert_eq(str_len(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(_jt("{\"s\":\"a\\u0001b\\u0000c\\t\"}"), "s"))), 6,
+  "json: (a, 0x01, b, 0x00, c, TAB)");
+assert_eq(_jt_err_at("[\"\x7F\"]", "control character in string", 2), 0, "json: DEL is not a control byte here");
+assert_eq(_jt_err_at("{\"k\x0A\":1}", "control character in string", 3), 1, "json tree: a raw LF in a key too");
+
+test_group("json strings: bytes that are not UTF-8 are refused (RFC 3629, 1.11.2)");
+# Each row is the bytes inside the quotes, and whether they are well-formed UTF-8.
+fn _u8(bytes, n, ok): i64 {
+    var doc[32];
+    store8(&doc, 34);
+    memcpy(&doc + 1, bytes, n);
+    store8(&doc + n + 1, 34);
+    var v = bayan_json_v_parse_ctx(&JS_PS, &doc, n + 2);
+    if (ok == 1) {
+        if (v == 0) { return 0; }
+        if (str_len(bayan_json_v_str(v)) != n) { return 0; }
+        return memeq(str_data(bayan_json_v_str(v)), bytes, n);
+    }
+    if (v != 0) { return 0; }
+    if (streq(bayan_json_state_error(&JS_PS), "invalid UTF-8 in string") == 0) { return 0; }
+    return 1;
+}
+assert_eq(_u8("\xC3\xA9", 2, 1), 1, "utf-8: U+00E9, two bytes");
+assert_eq(_u8("\xE2\x82\xAC", 3, 1), 1, "utf-8: U+20AC, three bytes");
+assert_eq(_u8("\xF0\x9F\x98\x80", 4, 1), 1, "utf-8: U+1F600, four bytes");
+assert_eq(_u8("\xC2\x80", 2, 1), 1, "utf-8: U+0080, the smallest two-byte form");
+assert_eq(_u8("\xDF\xBF", 2, 1), 1, "utf-8: U+07FF, the largest");
+assert_eq(_u8("\xE0\xA0\x80", 3, 1), 1, "utf-8: U+0800, the smallest three-byte form");
+assert_eq(_u8("\xED\x9F\xBF", 3, 1), 1, "utf-8: U+D7FF, below the surrogates");
+assert_eq(_u8("\xEE\x80\x80", 3, 1), 1, "utf-8: U+E000, above them");
+assert_eq(_u8("\xEF\xBF\xBF", 3, 1), 1, "utf-8: U+FFFF");
+assert_eq(_u8("\xF0\x90\x80\x80", 4, 1), 1, "utf-8: U+10000, the smallest four-byte form");
+assert_eq(_u8("\xF4\x8F\xBF\xBF", 4, 1), 1, "utf-8: U+10FFFF, the last code point");
+assert_eq(_u8("\xFF", 1, 0), 1, "utf-8: 0xFF is refused");
+assert_eq(_u8("\xFE", 1, 0), 1, "utf-8: 0xFE");
+assert_eq(_u8("\x80", 1, 0), 1, "utf-8: a lone continuation byte");
+assert_eq(_u8("\xBF", 1, 0), 1, "utf-8: another");
+assert_eq(_u8("\xC0\x80", 2, 0), 1, "utf-8: an overlong NUL (C0 80)");
+assert_eq(_u8("\xC1\xBF", 2, 0), 1, "utf-8: an overlong DEL (C1 BF)");
+assert_eq(_u8("\xE0\x80\x80", 3, 0), 1, "utf-8: an overlong three-byte form");
+assert_eq(_u8("\xE0\x9F\xBF", 3, 0), 1, "utf-8: overlong U+07FF");
+assert_eq(_u8("\xED\xA0\x80", 3, 0), 1, "utf-8: a high surrogate (U+D800)");
+assert_eq(_u8("\xED\xBF\xBF", 3, 0), 1, "utf-8: a low surrogate (U+DFFF)");
+assert_eq(_u8("\xF0\x80\x80\x80", 4, 0), 1, "utf-8: an overlong four-byte form");
+assert_eq(_u8("\xF0\x8F\xBF\xBF", 4, 0), 1, "utf-8: overlong U+FFFF");
+assert_eq(_u8("\xF4\x90\x80\x80", 4, 0), 1, "utf-8: U+110000, past the last code point");
+assert_eq(_u8("\xF5\x80\x80\x80", 4, 0), 1, "utf-8: a 0xF5 lead");
+assert_eq(_u8("\xC3", 1, 0), 1, "utf-8: a sequence the string ends inside");
+assert_eq(_u8("\xE2\x82", 2, 0), 1, "utf-8: a three-byte one cut after two");
+assert_eq(_u8("\xC3\x41", 2, 0), 1, "utf-8: a lead followed by ASCII");
+assert_eq(_u8("\xE2\x82\x41", 3, 0), 1, "utf-8: a third byte that is not a continuation");
+assert_eq(_u8("\xF0\x9F\x98\x41", 4, 0), 1, "utf-8: a fourth");
+# The input ending inside a sequence: the tree's closing-quote scan finds no quote first, and the
+# flat scan meets the sequence's end before the input's (a read past it would be the slice's trap).
+assert_eq(_jt_err("\"\xE2\x82", "unterminated string"), 1, "utf-8: input ending mid-sequence, tree");
+assert_eq(vec_len(bayan_json_parse(str_new("{\"a\":\"\xE2\x82", 8))), 0, "utf-8: and flat, which stops");
+assert_eq(vec_len(bayan_json_parse(str_new("{\"a\":\"\xF0\x9F\x98", 9))), 0, "utf-8: a four-byte one cut after three");
+assert_eq(_jt_err_at("[\"ab\xFFcd\"]", "invalid UTF-8 in string", 4), 1, "utf-8: refused at the lead byte's offset");
+# The same bytes at every offset of a 24-byte run, so the word-at-a-time scan meets them too.
+fn _in_run(b, msg): i64 {
+    var ok = 0;
+    var at = 0;
+    while (at < 24) {
+        var doc[40];
+        store8(&doc, 34);
+        memcpy(&doc + 1, "abcdefghijklmnopqrstuvwx", 24);
+        store8(&doc + 1 + at, b);
+        store8(&doc + 25, 34);
+        if (bayan_json_v_parse_ctx(&JS_PS, &doc, 26) == 0) {
+            if (streq(bayan_json_state_error(&JS_PS), msg) == 1 && bayan_json_state_error_pos(&JS_PS) == at + 1) {
+                ok = ok + 1;
+            }
+        }
+        var fdoc[48];
+        memcpy(&fdoc, "{\"k\":", 5);
+        memcpy(&fdoc + 5, &doc, 26);
+        store8(&fdoc + 31, 125);
+        var fp = bayan_json_parse(str_new(&fdoc, 32));
+        if (fp != 0 && vec_len(fp) == 0) { ok = ok + 100; }
+        at = at + 1;
+    }
+    return ok;
+}
+assert_eq(_in_run(0xFF, "invalid UTF-8 in string"), 2424, "utf-8: 0xFF at each of 24 offsets, tree and flat");
+assert_eq(_in_run(0x80, "invalid UTF-8 in string"), 2424, "utf-8: a lone continuation at each");
+assert_eq(_in_run(0x1F, "control character in string"), 2424, "control: 0x1F at each of 24 offsets, tree and flat");
+assert_eq(_in_run(0x00, "control character in string"), 2424, "control: a raw NUL at each");
+assert_eq(_js("[\"\xFF\"]"), 0 - 1, "utf-8: the stream refuses it too");
+assert_eq(vec_len(bayan_json_parse(str_from("{\"a\":1,\"b\":\"\xFF\",\"c\":3}"))), 1,
+  "utf-8: the flat parse stops before the member holding it");
+assert_eq(vec_len(bayan_json_parse(str_from("{\"a\":{\"x\":\"\xC0\x80\"},\"c\":3}"))), 0,
+  "utf-8: and before one whose nested value holds it");
+
+test_group("json strings: plain runs, escapes and UTF-8 mixed decode as before");
+# Every length 0..40 of a plain run, with something needing a decision at each offset.
+var sm_bad = 0;
+var sm_n = 0;
+while (sm_n < 40) {
+    var sm_k = 0;
+    while (sm_k <= sm_n) {
+        var sm_sb = str_builder_new();
+        str_builder_putc(sm_sb, 34);
+        var sm_i = 0;
+        while (sm_i < sm_n) {
+            if (sm_i == sm_k) { str_builder_add_cstr(sm_sb, "\\n\xC3\xA9"); }
+            str_builder_putc(sm_sb, 97 + (sm_i % 26));
+            sm_i = sm_i + 1;
+        }
+        str_builder_putc(sm_sb, 34);
+        var sm_doc = str_builder_build(sm_sb);
+        var sm_v = bayan_json_v_parse_ctx(&JS_PS, str_data(sm_doc), str_len(sm_doc));
+        var sm_want = sm_n;
+        if (sm_k < sm_n) { sm_want = sm_n + 3; }
+        if (sm_v == 0) { sm_bad = sm_bad + 1; }
+        elif (str_len(bayan_json_v_str(sm_v)) != sm_want) { sm_bad = sm_bad + 1; }
+        elif (sm_k < sm_n && load8(str_data(bayan_json_v_str(sm_v)) + sm_k) != 10) { sm_bad = sm_bad + 1; }
+        sm_k = sm_k + 1;
+    }
+    sm_n = sm_n + 1;
+}
+assert_eq(sm_bad, 0, "json strings: 820 runs, a decision at every offset, all decoded");
+assert_eq(_jt_err("\"abcdefghijklmnop", "unterminated string"), 1, "json strings: a long one the input ends inside");
+assert_eq(_jt_err("\"abcdefghijklmn\\", "unterminated string"), 1, "json strings: one ending on a backslash");
+
+test_group("json numbers: what serde_json reads (1.11.2)");
+var nu = _jt0("[18446744073709551615]");
+assert_eq(bayan_json_v_tag(nu), JTAG_UINT, "json: 2^64 - 1 is a u64 node");
+assert_eq(bayan_json_v_is_uint(nu), true, "json: is_uint says so");
+assert_eq(bayan_json_v_is_int(nu), false, "json: is_int does not");
+assert_eq(bayan_json_v_uint(nu), 0xFFFFFFFFFFFFFFFF, "json: v_uint holds its 64 bits");
+assert_eq(bayan_json_v_int(nu), 0, "json: v_int answers 0, as for any tag it does not read");
+assert_eq(bayan_json_v_float(nu), 0x43F0000000000000, "json: v_float is the nearest double, 2^64");
+assert_eq(bayan_json_v_uint(_jt0("[10000000000000000000]")), 0x8AC7230489E80000, "json: 10^19 too");
+assert_eq(bayan_json_v_tag(_jt0("[9223372036854775807]")), JTAG_INT, "json: i64 max stays an INT");
+assert_eq(bayan_json_v_tag(_jt0("[-9223372036854775808]")), JTAG_INT, "json: and i64 min");
+var nf = _jt0("[18446744073709551616]");
+assert_eq(bayan_json_v_tag(nf), JTAG_FLOAT, "json: 2^64 is past u64: a float");
+assert_eq(bayan_json_v_float(nf), 0x43F0000000000000, "json: holding 2^64");
+assert_eq(bayan_json_v_float(_jt0("[100000000000000000001]")), 0x4415AF1D78B58C40,
+  "json: 10^20 + 1 is the nearest double, 1e20");
+assert_eq(bayan_json_v_float(_jt0("[-18446744073709551616]")), 0xC3F0000000000000, "json: and below i64 min");
+var nz = _jt0("[-0]");
+assert_eq(bayan_json_v_tag(nz), JTAG_FLOAT, "json: -0 is a float (serde_json's F64(-0.0))");
+assert_eq(bayan_json_v_float(nz), 0x8000000000000000, "json: holding -0.0");
+assert_eq(bayan_json_v_int(nz), 0, "json: an integer read of it is 0");
+assert_eq(bayan_json_v_tag(_jt0("[0]")), JTAG_INT, "json: 0 is still the integer 0");
+assert_eq(bayan_json_v_float(_jt0("[-0.0]")), 0x8000000000000000, "json: -0.0 as before");
+assert_eq(bayan_json_v_float(_jt0("[-0e5]")), 0x8000000000000000, "json: -0e5 is -0.0 too");
+assert_eq(_jt_err_at("[1e400]", "number out of range", 1), 1, "json: 1e400 is refused, where it was +inf");
+assert_eq(_jt_err_at("[-1e309]", "number out of range", 1), 1, "json: -1e309 too");
+assert_eq(_jt_err("[1.8e308]", "number out of range"), 1, "json: 1.8e308 rounds past the largest double");
+assert_eq(bayan_json_v_float(_jt0("[1.7976931348623157e308]")), 0x7FEFFFFFFFFFFFFF, "json: the largest double parses");
+assert_eq(bayan_json_v_float(_jt0("[1e-400]")), 0, "json: underflow is +0.0, as serde_json reads it");
+assert_eq(bayan_json_v_float(_jt0("[-1e-400]")), 0x8000000000000000, "json: -1e-400 is -0.0");
+var big_sb = str_builder_new();
+str_builder_add_cstr(big_sb, "[1");
+var big_i = 0;
+while (big_i < 400) { str_builder_putc(big_sb, 48); big_i = big_i + 1; }
+str_builder_add_cstr(big_sb, "]");
+var big_doc = str_builder_build(big_sb);
+assert_eq(bayan_json_v_parse_ctx(&JS_PS, str_data(big_doc), str_len(big_doc)), 0, "json: a 401-digit integer is refused");
+assert_eq(streq(bayan_json_state_error(&JS_PS), "number out of range"), 1, "json: (out of range)");
+# u64 to double: halved with a sticky bit, so a tie goes to even and a bit past it breaks the tie.
+assert_eq(bayan_json_v_float(bayan_json_v_uint_new(0x8000000000000400)), 0x43E0000000000000,
+  "json: 2^63 + 1024 is a tie, to even (2^63)");
+assert_eq(bayan_json_v_float(bayan_json_v_uint_new(0x8000000000000401)), 0x43E0000000000001,
+  "json: 2^63 + 1025 rounds up");
+assert_eq(bayan_json_v_float(bayan_json_v_uint_new(0x8000000000000C00)), 0x43E0000000000002,
+  "json: 2^63 + 3072 is a tie, to even (2^63 + 4096)");
+assert_eq(bayan_json_v_tag(bayan_json_v_uint_new(5)), JTAG_UINT, "json: uint_new builds a u64 node");
+assert_eq(bayan_json_v_uint(bayan_json_v_int_new(42)), 42, "json: v_uint of a non-negative INT is its value");
+assert_eq(bayan_json_v_uint(bayan_json_v_int_new(0 - 1)), 0, "json: of a negative INT, 0");
+assert_eq(bayan_json_v_uint(bayan_json_v_float_new(0x3FF0000000000000)), 0, "json: of a float, 0");
+assert_eq(bayan_json_v_is_uint(0), false, "json: is_uint of null");
+assert_eq(bayan_json_v_uint(0), 0, "json: v_uint of null");
+assert_eq(bayan_json_v_tag(bayan_json_v_uint_new_a(default_alloc(), 7)), JTAG_UINT, "json: uint_new_a too");
+
+test_group("json numbers: the stream reads them alike (1.11.2)");
+assert_eq(_js("[18446744073709551615]"), 0, "json stream: 2^64 - 1 parses");
+assert_eq(SV_UINT, 1, "json stream: through on_uint");
+assert_eq(SV_BITS, 0xFFFFFFFFFFFFFFFF, "json stream: its bits");
+assert_eq(_js("[-0]"), 0, "json stream: -0 parses");
+assert_eq(SV_FLT + SV_INT * 10, 1, "json stream: through on_float");
+assert_eq(SV_BITS, 0x8000000000000000, "json stream: as -0.0");
+assert_eq(_js("[1e400]"), 0 - 1, "json stream: 1e400 is refused");
+assert_eq(streq(bayan_json_last_error(), "number out of range"), 1, "json stream: (out of range)");
+assert_eq(_js("[100000000000000000001]"), 0, "json stream: past u64 parses");
+assert_eq(SV_BITS, 0x4415AF1D78B58C40, "json stream: as the nearest double");
+
+test_group("json numbers: a parsed number keeps its source span (1.11.2)");
+var sp_doc = "{\"a\": 12.50, \"b\": -0, \"c\": 18446744073709551615, \"d\": 7}";
+var sp = _jt(sp_doc);
+assert_eq(bayan_json_v_num_pos(bayan_json_v_obj_get_by_cstr(sp, "a")), 6, "span: 12.50 starts at 6");
+assert_eq(bayan_json_v_num_len(bayan_json_v_obj_get_by_cstr(sp, "a")), 5, "span: and is 5 bytes (its zero kept)");
+assert_eq(bayan_json_v_num_pos(bayan_json_v_obj_get_by_cstr(sp, "b")), 18, "span: -0 at 18");
+assert_eq(bayan_json_v_num_len(bayan_json_v_obj_get_by_cstr(sp, "b")), 2, "span: 2 bytes");
+assert_eq(bayan_json_v_num_len(bayan_json_v_obj_get_by_cstr(sp, "c")), 20, "span: a u64's 20 digits");
+assert_eq(memeq(sp_doc + bayan_json_v_num_pos(bayan_json_v_obj_get_by_cstr(sp, "d")), "7", 1), 1, "span: points at 7");
+assert_eq(bayan_json_v_num_pos(bayan_json_v_int_new(7)), 0 - 1, "span: a node built by hand has none");
+assert_eq(bayan_json_v_num_len(bayan_json_v_int_new(7)), 0, "span: (length 0)");
+assert_eq(bayan_json_v_num_pos(bayan_json_v_str_new(str_from("7"))), 0 - 1, "span: a string has none");
+assert_eq(bayan_json_v_num_pos(0), 0 - 1, "span: nor a null");
+# pravash's f32 midpoint: both decimals store 1 + 2^-24, and only the text tells them apart.
+var mid = _jt("[1.0000000596046448, 1.0000000596046447]");
+assert_eq(bayan_json_v_float(bayan_json_v_arr_get(mid, 0)), bayan_json_v_float(bayan_json_v_arr_get(mid, 1)),
+  "span: two decimals with one double");
+assert_eq(bayan_json_v_num_pos(bayan_json_v_arr_get(mid, 1)), 21, "span: the second's text is at 21");
+assert_eq(bayan_json_v_num_len(bayan_json_v_arr_get(mid, 1)), 18, "span: 18 bytes, its last digit 7");
+assert_neq(_jt("[0]"), 0, "span: a top-level 0 at offset 0 keeps a span");
+assert_eq(bayan_json_v_num_pos(_jt("0")), 0, "span: offset 0, not 'no span'");
+assert_eq(bayan_json_v_num_len(_jt("0")), 1, "span: one byte");
+
+test_group("yaml numbers keep their 1.11.1 answers");
+var ym = bayan_yaml_parse(str_from("a: 9223372036854775808\nb: -0\nc: 1e400\nd: 12\n"));
+assert_eq(bayan_json_v_tag(bayan_json_v_obj_get_by_cstr(ym, "a")), JTAG_STR, "yaml: an integer past i64 is a string");
+assert_eq(bayan_json_v_tag(bayan_json_v_obj_get_by_cstr(ym, "b")), JTAG_INT, "yaml: -0 is the integer 0");
+assert_eq(bayan_json_v_float(bayan_json_v_obj_get_by_cstr(ym, "c")), 0x7FF0000000000000, "yaml: 1e400 is +inf");
+assert_eq(bayan_json_v_num_pos(bayan_json_v_obj_get_by_cstr(ym, "d")), 0 - 1, "yaml: a number keeps no span");
+
+test_group("json options: duplicate keys kept on request (1.11.2)");
+var dk = "{\"value\":1,\"extra\":{\"x\":1,\"x\":2},\"x\":3,\"x\":4}";
+assert_eq(_jt(dk), 0, "dup: refused by default, as 1.11.1 does");
+var dkv = bayan_json_v_parse_opts(&JS_PS, dk, strlen(dk), JSON_OPT_KEEP_DUPLICATES, 0);
+assert_neq(dkv, 0, "dup: kept with JSON_OPT_KEEP_DUPLICATES");
+assert_eq(bayan_json_v_obj_len(dkv), 4, "dup: every pair stays, in document order");
+assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_cstr(dkv, "x")), 3, "dup: the lookup answers the first");
+assert_eq(bayan_json_v_obj_count_by_cstr(dkv, "x"), 2, "dup: count_by_cstr counts both");
+assert_eq(bayan_json_v_obj_count_by_str(dkv, str_from("value")), 1, "dup: count_by_str counts one");
+assert_eq(bayan_json_v_obj_count_by_cstr(dkv, "nope"), 0, "dup: an absent key counts 0");
+assert_eq(bayan_json_v_obj_count_by_cstr(bayan_json_v_obj_get_by_cstr(dkv, "extra"), "x"), 2, "dup: kept below the top too");
+assert_eq(bayan_json_v_obj_count_by_cstr(0, "x"), 0, "dup: a null object counts 0");
+assert_eq(bayan_json_v_obj_count_by_cstr(dkv, 0), 0, "dup: a null key counts 0");
+assert_eq(bayan_json_v_obj_count_by_str(dkv, 0), 0, "dup: a null Str key counts 0");
+assert_eq(bayan_json_v_obj_count_by_cstr(bayan_json_v_int_new(1), "x"), 0, "dup: a non-object counts 0");
+assert_neq(bayan_json_v_parse_opts_a(default_alloc(), &JS_PS, dk, strlen(dk), JSON_OPT_KEEP_DUPLICATES, 0), 0,
+  "dup: the _a form keeps them too");
+assert_eq(bayan_json_v_parse_opts(&JS_PS, dk, strlen(dk), 0, 0), 0, "dup: flags 0 refuses, as the default");
+assert_eq(bayan_json_v_parse_opts(&JS_PS, dk, strlen(dk), 0x4000, 0), 0,
+  "dup: a private bit is ignored (yaml's number mode cannot be asked for)");
+assert_eq(bayan_json_v_tag(bayan_json_v_arr_get(bayan_json_v_parse_opts(&JS_PS, "[-0]", 4, 0x7FFF, 0), 0)), JTAG_FLOAT,
+  "opts: with every bit set, -0 still reads as json reads it, not as yaml does");
+_sv_reset();
+assert_eq(bayan_json_stream_parse_opts(dk, strlen(dk), SH, JSON_OPT_KEEP_DUPLICATES, 0), 0, "dup: the stream keeps them too");
+assert_eq(SV_KEY, 6, "dup: every key fires, the repeats included");
+assert_eq(_js(dk), 0 - 1, "dup: and refuses by default");
+
+test_group("json options: a caller's nesting cap (1.11.2)");
+fn _deep(n): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"a\":1,\"extras\":");
+    var i = 0;
+    while (i < n) { str_builder_add_cstr(sb, "{\"k\":"); i = i + 1; }
+    str_builder_add_cstr(sb, "0");
+    i = 0;
+    while (i < n) { str_builder_putc(sb, 125); i = i + 1; }
+    str_builder_putc(sb, 125);
+    return str_builder_build(sb);
+}
+var d200 = _deep(199);
+assert_eq(bayan_json_v_parse_ctx(&JS_PS, str_data(d200), str_len(d200)), 0, "depth: 200 levels refused by default");
+assert_eq(streq(bayan_json_state_error(&JS_PS), "nesting too deep"), 1, "depth: (nesting too deep)");
+assert_neq(bayan_json_v_parse_opts(&JS_PS, str_data(d200), str_len(d200), 0, 200), 0, "depth: accepted with a cap of 200");
+assert_eq(bayan_json_v_parse_opts(&JS_PS, str_data(d200), str_len(d200), 0, 199), 0, "depth: refused at 199");
+var d127 = _deep(127);
+assert_neq(bayan_json_v_parse_opts(&JS_PS, str_data(d127), str_len(d127), 0, 0), 0, "depth: 128 levels with the default");
+var d128 = _deep(128);
+assert_eq(bayan_json_v_parse_opts(&JS_PS, str_data(d128), str_len(d128), 0, 0), 0, "depth: 129 refused, as 1.11.1");
+assert_eq(bayan_json_v_parse_opts(&JS_PS, str_data(d128), str_len(d128), 0, 0 - 5), 0, "depth: a negative cap is the default");
+var d5000 = _deep(4999);
+assert_eq(bayan_json_v_parse_opts(&JS_PS, str_data(d5000), str_len(d5000), 0, 100000), 0,
+  "depth: a cap past the ceiling is clamped to it");
+var d4096 = _deep(4095);
+assert_neq(bayan_json_v_parse_opts(&JS_PS, str_data(d4096), str_len(d4096), 0, 100000), 0,
+  "depth: 4,096 levels, the ceiling, parse");
+_sv_reset();
+assert_eq(bayan_json_stream_parse_opts(str_data(d200), str_len(d200), SH, 0, 256), 0, "depth: the stream takes a cap too");
+assert_eq(bayan_json_stream_parse(str_data(d200), str_len(d200), SH), 0 - 1, "depth: and refuses by default");
+assert_eq(JSON_MAX_DEPTH_CEILING, 4096, "depth: the ceiling is 4096");
+
+test_group("json build: refused allocations return 0, never a fault or an exit (garjan 2.6.3)");
+# The default allocator is swapped for one that refuses the n-th request after arming, so the
+# non-_a forms, which allocate from default_alloc(), are refused one point at a time.
+var FI_N = 0;
+var FI_C = 0;
+fn _fi_alloc(state, size): i64 {
+    FI_C = FI_C + 1;
+    if (FI_C == FI_N) { return 0; }
+    return alloc(size);
+}
+var FI_A = allocator_new(&_fi_alloc, &_test_realloc, &_alloc_free_noop, &_test_reset, alloc(24));
+var FI_SAVED = default_alloc();
+fn _fi_arm(n): i64 { FI_N = n; FI_C = 0; _default_allocator = FI_A; return 0; }
+fn _fi_disarm(): i64 { _default_allocator = FI_SAVED; return FI_C; }
+var fo = bayan_json_v_obj_new();
+var fo_k = str_from("k");
+var fo_v = bayan_json_v_int_new(7);
+_fi_arm(1);
+var fo_rc = bayan_json_v_obj_set(fo, fo_k, fo_v);
+_fi_disarm();
+assert_eq(fo_rc, 0 - 1, "obj_set: a refused pair cell returns -1 (it reported success)");
+assert_eq(bayan_json_v_obj_len(fo), 0, "obj_set: and stores nothing (it stored a null pair)");
+assert_eq(bayan_json_v_obj_set(fo, fo_k, fo_v), 0, "obj_set: unrefused, 0 as before");
+assert_eq(bayan_json_v_obj_set(0, fo_k, fo_v), 0, "obj_set: a null object is still 0");
+assert_eq(str_eq_cstr(bayan_json_v_build(fo), "{\"k\":7}"), 1, "obj_set: the object builds, one member");
+var ft = bayan_json_v_obj_new();
+bayan_json_v_obj_set(ft, str_from("alpha_member"), bayan_json_v_int_new(1));
+bayan_json_v_obj_set(ft, str_from("bravo"), bayan_json_v_uint_new(0xFFFFFFFFFFFFFFFF));
+bayan_json_v_obj_set(ft, str_from("charlie_member_with_a_long_name"), bayan_json_v_str_new(str_from("t\"e\nxt")));
+var fl = bayan_json_v_arr_new();
+bayan_json_v_arr_push(fl, bayan_json_v_float_new(0x3FE0000000000000));
+bayan_json_v_arr_push(fl, bayan_json_v_null());
+bayan_json_v_obj_set(ft, str_from("delta"), fl);
+var ft_want = "{\"alpha_member\":1,\"bravo\":18446744073709551615,\"charlie_member_with_a_long_name\":\"t\\\"e\\nxt\",\"delta\":[0.5,null]}";
+assert_eq(str_eq_cstr(bayan_json_v_build(ft), ft_want), 1, "build: the fixture builds (a u64 written unsigned)");
+_fi_arm(0);
+bayan_json_v_build(ft);
+var fb_n = _fi_disarm();
+assert_gt(fb_n, 2, "build: the build makes several allocations");
+var fb_k = 1;
+var fb_bad = 0;
+while (fb_k <= fb_n) {
+    _fi_arm(fb_k);
+    if (bayan_json_v_build(ft) != 0) { fb_bad = fb_bad + 1; }
+    _fi_disarm();
+    _fi_arm(fb_k);
+    if (bayan_json_v_build_pretty(ft, 2) != 0) { fb_bad = fb_bad + 1; }
+    _fi_disarm();
+    fb_k = fb_k + 1;
+}
+assert_eq(fb_bad, 0, "build: each allocation point refused alone gives 0, compact and pretty");
+var fp_n = 0;
+_fi_arm(0);
+bayan_json_v_build_pretty(ft, 2);
+fp_n = _fi_disarm();
+var fp_k = fb_n + 1;
+var fp_bad = 0;
+while (fp_k <= fp_n) {
+    _fi_arm(fp_k);
+    if (bayan_json_v_build_pretty(ft, 2) != 0) { fp_bad = fp_bad + 1; }
+    _fi_disarm();
+    fp_k = fp_k + 1;
+}
+assert_eq(fp_bad, 0, "build: the pretty form's later points too");
+var fnull = bayan_json_v_obj_new();
+vec_push(load64(fnull + 8), 0);
+assert_eq(bayan_json_v_build(fnull), 0, "build: a null pair (from a pre-1.11.2 obj_set) is refused, not read");
+var fpairs = bayan_json_parse(str_from("{\"a\":1,\"b\":\"x\"}"));
+_fi_arm(0);
+bayan_json_build(fpairs);
+var fj_n = _fi_disarm();
+var fj_k = 1;
+var fj_bad = 0;
+while (fj_k <= fj_n) {
+    _fi_arm(fj_k);
+    if (bayan_json_build(fpairs) != 0) { fj_bad = fj_bad + 1; }
+    _fi_disarm();
+    fj_k = fj_k + 1;
+}
+assert_eq(fj_bad, 0, "build: bayan_json_build, each point refused alone, gives 0");
+
+test_group("json build: strings are written in runs, the same bytes as before (1.11.2)");
+# Every byte 0x01..0xFF between plain runs, against the escape the per-byte loop wrote.
+fn _old_esc(c, out): i64 {
+    if (c == 34) { memcpy(out, "\\\"", 2); return 2; }
+    if (c == 92) { memcpy(out, "\\\\", 2); return 2; }
+    if (c == 8) { memcpy(out, "\\b", 2); return 2; }
+    if (c == 12) { memcpy(out, "\\f", 2); return 2; }
+    if (c == 10) { memcpy(out, "\\n", 2); return 2; }
+    if (c == 13) { memcpy(out, "\\r", 2); return 2; }
+    if (c == 9) { memcpy(out, "\\t", 2); return 2; }
+    if (c < 32) {
+        memcpy(out, "\\u00", 4);
+        store8(out + 4, 48 + (c >> 4));
+        var lo = c & 15;
+        if (lo < 10) { store8(out + 5, 48 + lo); } else { store8(out + 5, 87 + lo); }
+        return 6;
+    }
+    store8(out, c);
+    return 1;
+}
+var eb_bad = 0;
+var eb_c = 0;
+while (eb_c < 256) {
+    var eb_in[32];
+    memcpy(&eb_in, "abcdefghijk?mnopqrstuvw", 23);
+    store8(&eb_in + 11, eb_c);
+    var eb_out = bayan_json_v_build(bayan_json_v_str_new(str_new(&eb_in, 23)));
+    var eb_want[64];
+    store8(&eb_want, 34);
+    memcpy(&eb_want + 1, "abcdefghijk", 11);
+    var eb_n = 12 + _old_esc(eb_c, &eb_want + 12);
+    memcpy(&eb_want + eb_n, "mnopqrstuvw", 11);
+    store8(&eb_want + eb_n + 11, 34);
+    if (str_len(eb_out) != eb_n + 12) { eb_bad = eb_bad + 1; }
+    elif (memeq(str_data(eb_out), &eb_want, eb_n + 12) == 0) { eb_bad = eb_bad + 1; }
+    eb_c = eb_c + 1;
+}
+assert_eq(eb_bad, 0, "build: each of the 256 bytes mid-run comes out as the per-byte loop wrote it");
+var lb_sb = str_builder_new();
+var lb_i = 0;
+while (lb_i < 5000) { str_builder_putc(lb_sb, 65 + (lb_i % 26)); lb_i = lb_i + 1; }
+var lb = str_builder_build(lb_sb);
+var lb_out = bayan_json_v_build(bayan_json_v_str_new(lb));
+assert_eq(str_len(lb_out), 5002, "build: a 5,000-byte plain string is itself between quotes");
+assert_eq(memeq(str_data(lb_out) + 1, str_data(lb), 5000), 1, "build: byte for byte");
+assert_eq(str_eq_cstr(bayan_json_v_build(bayan_json_v_uint_new(0x8000000000000000)), "9223372036854775808"), 1,
+  "build: 2^63 unsigned");
+assert_eq(str_eq_cstr(bayan_json_v_build(bayan_json_v_uint_new(10)), "10"), 1, "build: a small u64");
+assert_eq(str_eq_cstr(bayan_json_v_build(bayan_json_v_uint_new(0x8AC7230489E80000)), "10000000000000000000"), 1,
+  "build: 10^19");
+assert_eq(str_eq_cstr(bayan_json_v_build(_jt("[18446744073709551615,-0,1]")), "[18446744073709551615,-0.0,1]"), 1,
+  "build: a parsed u64 and -0 round-trip (-0 as the float it is)");
+var pr = bayan_json_v_build_pretty(_jt("{\"a\":[1,{\"b\":2}]}"), 40);
+assert_eq(str_eq_cstr(pr, "{\n                                        \"a\": [\n                                                                                1,\n                                                                                {\n                                                                                                                        \"b\": 2\n                                                                                }\n                                        ]\n}"), 1,
+  "build: pretty indents past 32 spaces a level");
+
+test_group("toml and cyml file readers: a refused allocation is a failure, not a fault (1.11.2)");
+file_write_all("build/js-serde.toml", "a = 1\nb = \"x\"\n", 14);
+_fi_arm(0);
+bayan_toml_parse_file("build/js-serde.toml");
+var tf_n = _fi_disarm();
+assert_gt(tf_n, 3, "toml: parse_file makes several allocations");
+var tf_k = 1;
+var tf_ok = 0;
+while (tf_k <= tf_n) {
+    _fi_arm(tf_k);
+    var tf_r = bayan_toml_parse_file("build/js-serde.toml");
+    _fi_disarm();
+    if (tf_r == 0) { tf_ok = tf_ok + 1; }
+    elif (vec_len(tf_r) == 0 || vec_len(tf_r) == 2) { tf_ok = tf_ok + 1; }
+    tf_k = tf_k + 1;
+}
+assert_eq(tf_ok, tf_n, "toml: parse_file gives 0, nothing or the document at each refused point");
+_fi_arm(0);
+var tr_tag, tr_v = bayan_toml_parse_file_r("build/js-serde.toml");
+var tr_n = _fi_disarm();
+assert_eq(is_err_result(tr_tag), 0, "toml: parse_file_r reads the file");
+var tr_k = 1;
+var tr_ok = 0;
+while (tr_k <= tr_n) {
+    _fi_arm(tr_k);
+    var tr2_tag, tr2_v = bayan_toml_parse_file_r("build/js-serde.toml");
+    _fi_disarm();
+    if (is_err_result(tr2_tag) == 1) { tr_ok = tr_ok + 1; }
+    elif (tr2_v != 0 && vec_len(tr2_v) == 2) { tr_ok = tr_ok + 1; }
+    tr_k = tr_k + 1;
+}
+assert_eq(tr_ok, tr_n, "toml: parse_file_r gives Err or the whole document at each refused point");
+file_write_all("build/js-serde.ver", "1.2.3\n", 6);
+var cv = "v${file:build/js-serde.ver}-x";
+assert_eq(streq(bayan_cyml_expand_value(cv), "v1.2.3-x"), 1, "cyml: expand_value reads the file");
+_fi_arm(0);
+bayan_cyml_expand_value(cv);
+var cx_n = _fi_disarm();
+var cx_k = 1;
+var cx_ok = 0;
+while (cx_k <= cx_n) {
+    _fi_arm(cx_k);
+    var cx_r = bayan_cyml_expand_value(cv);
+    _fi_disarm();
+    if (cx_r == cv || streq(cx_r, "v1.2.3-x") == 1 || streq(cx_r, "v${file:build/js-serde.ver}-x") == 1) {
+        cx_ok = cx_ok + 1;
+    }
+    cx_k = cx_k + 1;
+}
+assert_eq(cx_ok, cx_n, "cyml: expand_value answers the value, expanded or not, at each refused point");
+file_write_all("build/js-serde.json", "{\"a\":1}", 7);
+_fi_arm(0);
+bayan_json_parse_file("build/js-serde.json");
+var jf_n = _fi_disarm();
+var jf_k = 1;
+var jf_ok = 0;
+while (jf_k <= jf_n) {
+    _fi_arm(jf_k);
+    var jf_r = bayan_json_parse_file("build/js-serde.json");
+    var jr_tag, jr_v = bayan_json_parse_file_r("build/js-serde.json");
+    _fi_disarm();
+    if (jf_r == 0 || vec_len(jf_r) <= 1) { jf_ok = jf_ok + 1; }
+    jf_k = jf_k + 1;
+}
+assert_eq(jf_ok, jf_n, "json: parse_file and parse_file_r survive each refused point");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

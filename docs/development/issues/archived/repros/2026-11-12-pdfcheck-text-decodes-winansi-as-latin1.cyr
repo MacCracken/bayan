@@ -1,0 +1,57 @@
+# What scripts/pdfcheck.py --text shows for WinAnsi text bayan wrote correctly.
+#
+# bayan's writer declares /WinAnsiEncoding (CP1252) on every font and transcodes
+# show-text to it, so `—` is byte 0x97, `“ ”` are 0x93/0x94, `€` is 0x80. This
+# writes one line holding the CP1252 characters in 0x80-0x9F and one Latin-1
+# control line, then reads the file back with bayan's OWN reader.
+#
+# Self-proving for the bayan side: the exit code is the number of wrong rows --
+# 0 on bayan 1.11.1, because the writer and bayan_pdf_extract_text are right.
+#
+#   reader (1 row) -- bayan_pdf_extract_text returns every character as written.
+#
+# The defect is in the Python checker, which the exit code cannot see: run
+#   python3 scripts/pdfcheck.py /tmp/pdfcheck_winansi.pdf --text
+# and the 0x80-0x9F characters print as nothing (they decode as Latin-1 C1
+# controls), while the Latin-1 line prints correctly.
+#
+# Filed with docs/development/issues/2026-11-12-pdfcheck-text-decodes-winansi-as-latin1.md.
+#
+# Build and run from the bayan repo root:
+#   cyrius build --no-deps docs/development/issues/repros/2026-11-12-pdfcheck-text-decodes-winansi-as-latin1.cyr /tmp/pdfcheck_winansi
+#   /tmp/pdfcheck_winansi; echo "exit=$?"                       # -> 0 on bayan 1.11.1
+#   python3 scripts/pdfcheck.py /tmp/pdfcheck_winansi.pdf --text  # -> the CP1252 line comes out blank-riddled
+
+include "dist/bayan.cyr"
+
+var OUT = "/tmp/pdfcheck_winansi.pdf";
+var CP1252_LINE = "dash — quotes “x” ‘y’ euro € ellipsis … bullet • trademark ™";
+var LATIN1_LINE = "latin-1 is fine: Résumé, naïve, ½, ©";
+
+fn say(m: cstring): i64 { print(m, strlen(m)); return 0; }
+
+fn main(): i64 {
+    alloc_init();
+    var doc = bayan_pdf_new();
+    var pg = bayan_pdf_add_page(doc, bayan_pdf_page_size_w(PDF_PAGE_A4), bayan_pdf_page_size_h(PDF_PAGE_A4));
+    bayan_pdf_text_at(pg, PDF_FONT_HELVETICA, 11000, 72000, 770000, str_from(CP1252_LINE));
+    bayan_pdf_text_at(pg, PDF_FONT_HELVETICA, 11000, 72000, 750000, str_from(LATIN1_LINE));
+    if (bayan_pdf_write_file(doc, OUT) != 0) { say("write failed\n"); return 99; }
+
+    var back = bayan_pdf_parse_file(OUT);
+    if (back == 0) { say("the file will not parse\n"); return 98; }
+    var text = bayan_pdf_extract_text(back);
+    var wrong = 0;
+    if (str_index_of_cstr(text, CP1252_LINE) < 0) {
+        say("WRONG reader: bayan_pdf_extract_text lost CP1252 characters\n");
+        wrong = wrong + 1;
+    } else {
+        say("ok    reader: bayan_pdf_extract_text returns the CP1252 line as written\n");
+    }
+    if (str_index_of_cstr(text, LATIN1_LINE) < 0) { say("note  reader: the Latin-1 line did not round-trip\n"); }
+    say("now run: python3 scripts/pdfcheck.py /tmp/pdfcheck_winansi.pdf --text\n");
+    return wrong;
+}
+
+var r = main();
+syscall(SYS_EXIT, r);

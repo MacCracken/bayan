@@ -33,18 +33,20 @@ short on purpose.
 
 | Module | Public prefix | Surface |
 |--------|---------------|---------|
-| `pdf`    | `bayan_pdf_*`    | PDF writer + reader: pages, standard-14 fonts with real AFM metrics, text and graphics operators, metric word wrap, xref tables **and** 1.5 xref streams, object streams, text extraction |
-| `json`   | `bayan_json_*`   | parser + tagged value tree + builder + streaming + JSON-pointer |
+| `pdf`    | `bayan_pdf_*`    | PDF writer + reader: pages, standard-14 fonts with real AFM metrics, the caller's TrueType fonts embedded as subsets and font sets (1.11.2), text and graphics operators, metric word wrap, xref tables **and** 1.5 xref streams, object streams, text extraction |
+| `pdf_flow` | `bayan_pdf_flow_*`, `bayan_pdf_table_*` | a flow layer (paragraphs, headings, rules, page breaks, a numbered footer) and tables that break across pages, over the PDF writer (1.11.2) |
+| `json`   | `bayan_json_*`   | parser + tagged value tree + builder + streaming + JSON-pointer; numbers and strings read as serde_json reads them (1.11.2) |
 | `yaml`   | `bayan_yaml_*`   | pragmatic YAML subset into json's value tree, plus frontmatter split |
 | `toml_tree` | `bayan_toml_v_*` | TOML 1.0.0 into json's value tree, strict: it accepts and refuses what Python's `tomllib` does (1.11.0) |
 | `toml`   | `bayan_toml_*`   | tables + key/value parse, quoted and dotted keys, inline tables, spec-correct string decoding (basic, literal, both multi-line forms), escape/unescape helpers, array-value access, per-value kind |
 | `cyml`   | `bayan_cyml_*`   | Cyrius config (entries/docs, env expansion) |
 | `csv`    | `bayan_csv_*`    | line parse / escape / write |
-| `base64` | `bayan_base64_*` | standard + URL alphabet, encode/decode |
+| `base64` | `bayan_base64_*` | standard + URL alphabet, encode/decode, through an allocator or into a caller's buffer (1.11.2) |
 | `bigint` | `bayan_u256_*`   | 256-bit unsigned int (add/sub/mul/mod, modular arithmetic, hex) |
 | `u128`   | `bayan_u128_*`   | 128-bit unsigned int (full arithmetic + bitwise + divmod) |
 | `markdown` | `bayan_markdown_*` | CommonMark 0.31.2 to a node tree and HTML, with GFM's tables, task lists, strikethrough and autolinks, and wiki links, behind flags (1.9.0) |
-| `dtoa`   | `bayan_f64_*`    | f64 ⇄ decimal: Grisu2 out, correctly rounded parse in (1.5.7; the stdlib's `f64_parse_n` behind bayan's lenient NaN / Inf front from 1.5.14), used by `json` |
+| `dtoa`   | `bayan_f64_*`, `bayan_f32_*` | f64 ⇄ decimal: Grisu2 out, correctly rounded parse in (1.5.7; the stdlib's `f64_parse_n` behind bayan's lenient NaN / Inf front from 1.5.14), used by `json`; serde_json's and Rust's shortest f64 and f32 text (1.11.2) |
+| `tz`     | `bayan_tz_*`     | TZif files and POSIX `TZ` strings into a zone, and the local zone as glibc chooses it (1.11.2, from darshini) |
 
 ### Per-format sublibs
 
@@ -53,8 +55,9 @@ closure of one format's entry points, for consumers that want one parser
 without the full bundle's footprint. Each ships a `.deps` sidecar listing
 the stdlib leaves it needs. `bayan-pdf` is a single-module closure: it
 carries its own object graph and number emitter, so neither `json` nor
-`dtoa` rides along. `bayan-yaml` and `bayan-toml-tree` carry `json`, the
-tree they parse into; `bayan-toml` is the flat TOML parser alone.
+`dtoa` rides along (it carries `pdf_flow` from 1.11.2). `bayan-yaml` and `bayan-toml-tree` carry
+`json`, the tree they parse into; `bayan-toml` is the flat TOML parser alone; `bayan-tz` is the
+time-zone module alone.
 
 ### Back-compat aliases
 
@@ -98,6 +101,10 @@ json / yaml / toml-tree sublibs, which carry json); their `.deps` sidecars and
 `# Requires` blocks name it. So, for those four and the flat toml sublib, does
 **`lib/hashseed.cyr`**: json's duplicate-key set and both toml parsers' key
 indexes hash a peer's keys with the stdlib's per-process seed.
+
+From 1.11.2 bayan needs **no** stdlib `unicode` module: markdown reads its own generated tables
+(1.9.0 to 1.11.1 required all seven `lib/unicode` files, about 300 KB of literals in every program
+that included bayan).
 
 ### PDF compression is opt-in
 

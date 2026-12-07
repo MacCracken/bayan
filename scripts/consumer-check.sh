@@ -108,9 +108,10 @@ for bundle in dist/bayan.cyr dist/bayan-*.cyr; do
         done
         # Any declared leaf this script has no canonical position for still
         # gets included — better a wrong-order compile error than a silent skip.
-        # A family leaf (1.9.0: `unicode`, for markdown) names a directory, not
-        # a file: its files go in, in the C-locale order distlib's own Requires
-        # block lists them.
+        # A family leaf names a directory, not a file: its files go in, in the
+        # C-locale order distlib's own Requires block lists them. (`unicode`
+        # was one, for markdown, from 1.9.0 to 1.11.1; no bundle names one now,
+        # and the arm stays for the next.)
         while read -r m; do
             case "$m" in ''|'#'*) continue ;; esac
             echo " $ORDER " | grep -q " $m " && continue

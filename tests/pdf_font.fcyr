@@ -1,0 +1,271 @@
+# pdf_font fuzz harness — bayan_pdf_ttf_load and the embedding path over mutated fonts (1.11.2).
+#
+# A TrueType font is caller-supplied bytes, and a report service that lets a tenant choose a font
+# takes it from an untrusted party. Every offset, length and count in it is checked against the
+# bytes before it is read through (src/pdf.cyr, the `_pdft_` section). This feeds the loader the
+# two fixture fonts (tests/fixtures/fonts, from scripts/gen-test-fonts.py) after 1..4 seeded
+# mutations, and drives everything a loaded font reaches.
+#
+#   MUTANTS  a truncation; random bytes overwritten; a u16 or u32 field set to a boundary value
+#            (0, 1, 0x7FFF, 0x8000, 0xFFFF, 0xFFFFFFFF, the font's length and its neighbours),
+#            aimed half the time at the places that matter: the table directory (tags, offsets,
+#            lengths, the table count), head (unitsPerEm, indexToLocFormat), hhea
+#            (numberOfHMetrics), maxp (numGlyphs), loca entries, the cmap subtable headers and
+#            arrays, and the glyf composite records (flags and component glyph indices).
+#
+# Properties. A failure prints the iteration and exits non-zero:
+#   (a) no fault, no hang. The mutant sits flush against a PROT_NONE page, so a read past its
+#       last byte is a SIGSEGV, not a quiet read of whatever follows.
+#   (b) a load either returns a font or answers 0 with a message in bayan_pdf_last_error().
+#   (c) with a font: every fixture codepoint is shown in it, alone and in a set with Helvetica
+#       behind it; each run is drawn or refused with a document error, never half-drawn into a
+#       document that then reports no error. bayan_pdf_measure, bayan_pdf_wrap_fit and
+#       bayan_pdf_char_width answer for every codepoint.
+#   (d) a document that is written (allow_errors on) parses back with bayan's reader, and the
+#       subset's FontFile2 program sums to 0xB1B0AFBA (its checkSumAdjustment holds).
+#
+# xorshift64, each iteration seeded from its index; `<binary> N` replays iteration N alone.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/mmap.cyr"
+include "lib/args.cyr"
+
+include "src/pdf.cyr"
+
+var ITERS = 6000;
+var FZ_CAP = 16384;
+var g_x = 0;
+var g_iter = 0;
+var g_bad = 0;
+var g_fonts: i64[2];        # the two fixtures, outside the heap
+var g_flen: i64[2];
+var g_fence = 0;            # the end of a mapping whose next page is PROT_NONE
+var g_text = 0;             # every codepoint the fixtures map, UTF-8
+
+fn xs64(): i64 {
+    g_x = g_x ^ (g_x << 13);
+    g_x = g_x ^ (g_x >> 7);
+    g_x = g_x ^ (g_x << 17);
+    return g_x;
+}
+# Uniform in 0..n-1; 0 for n <= 0 (a mutant truncated to nothing has no offsets to pick).
+fn fz_rand(n): i64 {
+    if (n <= 0) { return 0; }
+    return ((xs64() >> 1) % n);
+}
+
+fn fz_say(s): i64 { print(s, strlen(s)); return 0; }
+fn fz_num(n): i64 { var b[24]; var l = fmt_int_buf(n, &b); print(&b, l); return 0; }
+
+fn fz_fail(what): i64 {
+    if (g_bad < 10) { fz_say("  iteration "); fz_num(g_iter); fz_say(": "); fz_say(what); fz_say("\n"); }
+    g_bad = g_bad + 1;
+    return 0;
+}
+
+fn fz_u16(p, o): i64 { return load8(p + o) * 256 + load8(p + o + 1); }
+fn fz_u32(p, o): i64 { return fz_u16(p, o) * 65536 + fz_u16(p, o + 2); }
+fn fz_w16(p, o, v): i64 { store8(p + o, (v / 256) & 255); store8(p + o + 1, v & 255); return 0; }
+fn fz_w32(p, o, v): i64 { fz_w16(p, o, (v / 65536) & 65535); fz_w16(p, o + 2, v & 65535); return 0; }
+
+# A boundary value for a field of a font `len` bytes long.
+fn fz_boundary(len): i64 {
+    var k = fz_rand(10);
+    if (k == 0) { return 0; }
+    if (k == 1) { return 1; }
+    if (k == 2) { return 32767; }
+    if (k == 3) { return 32768; }
+    if (k == 4) { return 65535; }
+    if (k == 5) { return 4294967295; }
+    if (k == 6) { return len; }
+    if (k == 7) { return len - 1; }
+    if (k == 8) { return len + 1; }
+    return fz_rand(len + 1);
+}
+
+# The offset of table `tag` in the font at p, or a random offset when it is not found.
+fn fz_tab(p, len, tag): i64 {
+    if (len < 12) { return 0; }
+    var nt = fz_u16(p, 4);
+    var i = 0;
+    while (i < nt && 12 + i * 16 + 16 <= len) {
+        if (memeq(p + 12 + i * 16, tag, 4) == 1) {
+            var o = fz_u32(p, 12 + i * 16 + 8);
+            if (o < len) { return o; }
+        }
+        i = i + 1;
+    }
+    return fz_rand(len);
+}
+
+# An offset worth hitting: the directory, a table header, loca, cmap's arrays, a glyph.
+fn fz_target(p, len): i64 {
+    var k = fz_rand(9);
+    if (k == 0) { return fz_rand(12 + 16 * 12); }
+    if (k == 1) { return fz_tab(p, len, "head") + fz_rand(54); }
+    if (k == 2) { return fz_tab(p, len, "hhea") + 30 + fz_rand(6); }
+    if (k == 3) { return fz_tab(p, len, "maxp") + fz_rand(8); }
+    if (k == 4) { return fz_tab(p, len, "loca") + fz_rand(64) * 2; }
+    if (k == 5) { return fz_tab(p, len, "cmap") + fz_rand(160); }
+    if (k == 6) { return fz_tab(p, len, "glyf") + fz_rand(4096); }
+    if (k == 7) { return fz_tab(p, len, "OS/2") + 8; }
+    return fz_rand(len);
+}
+
+fn fz_mutate(p, len): i64 {
+    var k = fz_rand(6);
+    if (k == 0) { return fz_rand(len + 1); }                      # truncate
+    var at = fz_target(p, len);
+    if (fz_rand(2) == 0) { at = fz_rand(len); }
+    if (k == 1) {
+        var n = 1 + fz_rand(8);
+        while (n > 0) { if (at < len) { store8(p + at, fz_rand(256)); } at = at + 1; n = n - 1; }
+        return len;
+    }
+    if (k == 2 || k == 3) {
+        if (at + 2 <= len) { fz_w16(p, at, fz_boundary(len) & 65535); }
+        return len;
+    }
+    if (at + 4 <= len) { fz_w32(p, at, fz_boundary(len)); }
+    return len;
+}
+
+# The subset program of a written document's first embedded font sums to 0xB1B0AFBA. 1, or 0.
+fn fz_subset_ok(doc): i64 {
+    var pg = bayan_pdf_page(doc, 0);
+    var fd = bayan_pdf_dict_lookup(doc, bayan_pdf_dict_lookup(doc, bayan_pdf_page_dict(pg), "Resources"), "Font");
+    if (fd == 0) { return 1; }
+    var i = 0;
+    while (i < bayan_pdf_obj_dict_len(fd)) {
+        var f = bayan_pdf_resolve(doc, bayan_pdf_obj_dict_value(fd, i));
+        var dfs = bayan_pdf_dict_lookup(doc, f, "DescendantFonts");
+        if (dfs != 0) {
+            var cid = bayan_pdf_resolve(doc, bayan_pdf_obj_array_get(dfs, 0));
+            var ff = bayan_pdf_dict_lookup(doc, bayan_pdf_dict_lookup(doc, cid, "FontDescriptor"), "FontFile2");
+            var prog = bayan_pdf_stream_data(doc, ff);
+            var p = str_data(prog);
+            var n = str_len(prog);
+            if (n % 4 != 0) { return 0; }
+            var s = 0;
+            var k = 0;
+            while (k < n) { s = (s + fz_u32(p, k)) & 4294967295; k = k + 4; }
+            if (s != 2981146554) { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Load the mutant and drive everything a font reaches.
+fn fz_check(p, len): i64 {
+    var f = bayan_pdf_ttf_load(str_new(p, len));
+    if (f == 0) {
+        if (strlen(bayan_pdf_last_error()) == 0) { fz_fail("a refused load gave no reason"); }
+        return 0;
+    }
+    var set = bayan_pdf_fontset_new();
+    bayan_pdf_fontset_add(set, f);
+    bayan_pdf_fontset_add(set, PDF_FONT_HELVETICA);
+    var doc = bayan_pdf_new();
+    bayan_pdf_set_allow_errors(doc, 1);
+    var pg = bayan_pdf_add_page(doc, 595000, 842000);
+    var tp = str_data(g_text);
+    var tn = str_len(g_text);
+    var dec[16];
+    var i = 0;
+    var y = 800000;
+    while (i < tn) {
+        if (_pdfg_utf8_next(tp, tn, i, &dec) == 0) { break; }
+        var u = load64(&dec + 8);
+        var one = str_new(tp + i, u);
+        var before = bayan_pdf_doc_error_count(doc);
+        if (bayan_pdf_text_at(pg, f, 10000, 20000, y, one) != 0) {
+            if (bayan_pdf_doc_error_count(doc) == before) { fz_fail("a refused run recorded no error"); }
+        }
+        bayan_pdf_measure(f, 10000, one);
+        bayan_pdf_char_width(f, load64(&dec));
+        bayan_pdf_font_has(set, load64(&dec));
+        i = i + u;
+    }
+    bayan_pdf_text_at(pg, set, 10000, 20000, 700000, g_text);
+    bayan_pdf_wrap_fit(set, 10000, 40000, g_text);
+    bayan_pdf_wrap(f, 10000, 40000, g_text);
+    var out = bayan_pdf_to_bytes(doc);
+    if (str_len(out) == 0) { return 1; }
+    var back = bayan_pdf_parse(out);
+    if (back == 0) { fz_fail("a written document does not parse back"); return 1; }
+    if (fz_subset_ok(back) == 0) { fz_fail("a subset's checksum adjustment does not hold"); }
+    return 1;
+}
+
+fn fz_read(path, slot): i64 {
+    var n: i64[1];
+    var buf = file_read_whole(path, &n);
+    if (buf == 0) { return 0 - 1; }
+    var m = mmap_anon(load64(&n) + 8);
+    if (m == 0) { return 0 - 1; }
+    memcpy(m, buf, load64(&n));
+    store64(&g_fonts + slot * 8, m);
+    store64(&g_flen + slot * 8, load64(&n));
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    if (fz_read("tests/fixtures/fonts/bayan-test-sans.ttf", 0) != 0) { fz_say("pdf font fuzz: no fixture\n"); return 1; }
+    if (fz_read("tests/fixtures/fonts/bayan-test-cjk.ttf", 1) != 0) { fz_say("pdf font fuzz: no fixture\n"); return 1; }
+    var fm = mmap_anon(FZ_CAP + 4096);
+    if (fm == 0) { fz_say("pdf font fuzz: mmap failed\n"); return 1; }
+    if (cyr_mprotect(fm + FZ_CAP, 4096, 0) != 0) { fz_say("pdf font fuzz: mprotect failed\n"); return 1; }
+    g_fence = fm + FZ_CAP;
+    var from = 0;
+    var to = ITERS;
+    if (argc() > 1) {
+        from = str_to_int(str_from(argv(1)));
+        to = from + 1;
+    }
+    var loaded = 0;
+    g_iter = from;
+    while (g_iter < to) {
+        alloc_reset();
+        g_text = str_from("A z0 ~é Ё П р и в е т м Δ → ≥ ✓ ✗ ‐ 😀 日本語のページ");
+        g_x = (g_iter + 1) * 2654435761 + 12345;
+        var slot = fz_rand(2);
+        var len = load64(&g_flen + slot * 8);
+        var p = g_fence - len;
+        memcpy(p, load64(&g_fonts + slot * 8), len);
+        var m = 0;
+        if (fz_rand(12) != 0) { m = 1 + fz_rand(4); }
+        while (m > 0) {
+            len = fz_mutate(p, len);
+            m = m - 1;
+        }
+        # A truncation keeps the bytes flush with the fence.
+        if (len < load64(&g_flen + slot * 8)) {
+            var q = g_fence - len;
+            var j = len - 1;
+            while (j >= 0) { store8(q + j, load8(p + j)); j = j - 1; }
+            p = q;
+        }
+        if (to - from == 1) { fz_say("iteration "); fz_num(g_iter); fz_say(": font "); fz_num(slot); fz_say(", "); fz_num(len); fz_say(" bytes\n"); }
+        loaded = loaded + fz_check(p, len);
+        g_iter = g_iter + 1;
+    }
+    fz_say("pdf font fuzz: "); fz_num(to - from); fz_say(" mutated fonts ("); fz_num(loaded);
+    fz_say(" loaded and embedded), each flush against a PROT_NONE page; "); fz_num(g_bad); fz_say(" wrong\n");
+    if (g_bad > 0) { return 1; }
+    return 0;
+}
+
+var r = main();
+syscall(60, r);

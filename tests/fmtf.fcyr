@@ -1,0 +1,270 @@
+# fmtf fuzz harness — the serde_json / Display printers on random values, with no oracle (1.11.2).
+#
+# tests/fmtf.tcyr holds the printers to serde_json's and Rust's own text on fixed vectors; this
+# checks, on values no fixture holds, what is true of every right answer whatever the oracle:
+#   1. both texts read back to the value (bayan_f64_parse; an f32's rounded once more to f32);
+#   2. both are SHORTEST: neither (n-1)-digit decimal next to the value reads back to it, the
+#      digits cut short and that plus one in the last place (no other (n-1)-digit decimal can);
+#   3. the two forms carry the same digits, or (an exact tie) digits of one length that differ
+#      by one in the last place, the Display form's the higher;
+#   4. at most 17 significant digits for an f64 and 9 for an f32.
+# 40,000 uniformly random finite f64 bit patterns, 200,000 with |x| in about 1e-16..1e16 and
+# 200,000 uniformly random finite f32 patterns. xorshift64, seeded as tests/dtoa.fcyr is.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/math.cyr"
+
+include "src/dtoa.cyr"
+
+var g_x = 0x9E3779B97F4A7C15;
+
+fn xs64(): i64 {
+    g_x = g_x ^ (g_x << 13);
+    g_x = g_x ^ (g_x >> 7);
+    g_x = g_x ^ (g_x << 17);
+    return g_x;
+}
+
+fn fz_say(m): i64 { print(m, strlen(m)); return 0; }
+fn fz_num(n): i64 { var b[24]; var l = fmt_int_buf(n, &b); print(&b, l); return 0; }
+fn fz_hex(v): i64 {
+    var b[16];
+    var i = 0;
+    while (i < 16) {
+        var d = (v >> ((15 - i) * 4)) & 15;
+        if (d < 10) { store8(&b + i, 48 + d); } else { store8(&b + i, 87 + d); }
+        i = i + 1;
+    }
+    print(&b, 16);
+    return 0;
+}
+
+var g_bad = 0;
+
+fn fz_report(what: cstring, bits, text, n): i64 {
+    g_bad = g_bad + 1;
+    if (g_bad <= 8) {
+        fz_say("  ");
+        fz_say(what);
+        fz_say(" bits=");
+        fz_hex(bits);
+        fz_say(" text=[");
+        print(text, n);
+        fz_say("]\n");
+    }
+    return 0;
+}
+
+# A finite f64 bit pattern rounded to the nearest f32 (ties to even), as its 32-bit pattern.
+fn fz_to_f32(b): i64 {
+    var sign = (b >> 63) & 1;
+    var be = (b >> 52) & 0x7FF;
+    var r = 0;
+    if (be != 0) {
+        var m = (b & 0xFFFFFFFFFFFFF) | 0x10000000000000;
+        var e = be - 896;
+        var shift = 29;
+        if (e <= 0) { shift = 29 + 1 - e; }
+        if (shift < 60) {
+            var q = m >> shift;
+            var rem = m & ((1 << shift) - 1);
+            var half = 1 << (shift - 1);
+            if (rem > half || (rem == half && (q & 1) == 1)) { q = q + 1; }
+            if (e <= 0) { r = q; }
+            else {
+                if (q == 0x1000000) {
+                    q = q >> 1;
+                    e = e + 1;
+                }
+                if (e >= 255) { r = 0x7F800000; }
+                else { r = (e << 23) | (q & 0x7FFFFF); }
+            }
+        }
+    }
+    return (sign << 31) | r;
+}
+
+# What a decimal text reads back to: the f64 bits, or (w == 32) the f32 bits.
+fn fz_read(text, n, w): i64 {
+    var b = bayan_f64_parse(text, n);
+    if (w == 32) { return fz_to_f32(b); }
+    return b;
+}
+
+# The significant digits of a printed number into out (sign, point, leading and trailing zeros
+# dropped); returns their count, and the decimal exponent k (value = 0.d1..dn * 10^k) to kout[0].
+fn fz_digits(t, n, out, kout): i64 {
+    var i = 0;
+    if (n > 0 && load8(t) == 45) { i = 1; }
+    var mend = n;
+    var exp = 0;
+    var j = i;
+    while (j < n) {
+        if (load8(t + j) == 101) {
+            mend = j;
+            var neg = 0;
+            var q = j + 1;
+            if (load8(t + q) == 45) { neg = 1; }
+            if (load8(t + q) == 45 || load8(t + q) == 43) { q = q + 1; }
+            while (q < n) {
+                exp = exp * 10 + (load8(t + q) - 48);
+                q = q + 1;
+            }
+            if (neg == 1) { exp = 0 - exp; }
+            break;
+        }
+        j = j + 1;
+    }
+    var all[400];
+    var an = 0;
+    var point = 0 - 1;
+    j = i;
+    while (j < mend) {
+        var c = load8(t + j);
+        if (c == 46) { point = an; }
+        else {
+            store8(&all + an, c);
+            an = an + 1;
+        }
+        j = j + 1;
+    }
+    if (point < 0) { point = an; }
+    var lead = 0;
+    while (lead < an && load8(&all + lead) == 48) { lead = lead + 1; }
+    var tend = an;
+    while (tend > lead && load8(&all + tend - 1) == 48) { tend = tend - 1; }
+    memcpy(out, &all + lead, tend - lead);
+    store64(kout, point - lead + exp);
+    return tend - lead;
+}
+
+# Write the integer-mantissa decimal "<d[0..m)>e<x>" (plus one in the last place when `up`)
+# into out; return its length.
+fn fz_cut(d, m, x, up, out): i64 {
+    var tmp[40];
+    memcpy(&tmp + 1, d, m);
+    store8(&tmp, 48);
+    if (up == 1) {
+        var i = m;
+        var carry = 1;
+        while (carry == 1 && i >= 0) {
+            var c = load8(&tmp + i) + 1;
+            if (c > 57) { store8(&tmp + i, 48); }
+            else {
+                store8(&tmp + i, c);
+                carry = 0;
+            }
+            i = i - 1;
+        }
+    }
+    var o = 0;
+    var s = 0;
+    if (load8(&tmp) == 48) { s = 1; }
+    var k = s;
+    while (k <= m) {
+        store8(out + o, load8(&tmp + k));
+        o = o + 1;
+        k = k + 1;
+    }
+    store8(out + o, 101);
+    o = o + 1;
+    var xb[24];
+    var xl = fmt_int_buf(x, &xb);
+    memcpy(out + o, &xb, xl);
+    return o + xl;
+}
+
+# Check one value (w 64 or 32). Returns 1.
+fn fz_one(bits, w): i64 {
+    var s[64];
+    var d[400];
+    var sn = 0;
+    var dn = 0;
+    if (w == 64) {
+        sn = bayan_f64_to_json_serde(bits, &s);
+        dn = bayan_f64_to_display(bits, &d);
+    } else {
+        sn = bayan_f32_to_json_serde(bits, &s);
+        dn = bayan_f32_to_display(bits, &d);
+    }
+    if (fz_read(&s, sn, w) != bits) { fz_report("serde does not read back", bits, &s, sn); }
+    if (fz_read(&d, dn, w) != bits) { fz_report("display does not read back", bits, &d, dn); }
+    var sd[400];
+    var dd[400];
+    var sk[8];
+    var dk[8];
+    var sl = fz_digits(&s, sn, &sd, &sk);
+    var dl = fz_digits(&d, dn, &dd, &dk);
+    var cap = 17;
+    if (w == 32) { cap = 9; }
+    if (sl > cap || sl < 1) { fz_report("serde digit count", bits, &s, sn); }
+    if (sl != dl) { fz_report("the forms' digit counts differ", bits, &d, dn); }
+    elif (memeq(&sd, &dd, sl) != 1 || load64(&sk) != load64(&dk)) {
+        # a tie: equal but for the last digit, the Display one higher by one
+        var lastok = 0;
+        if (sl >= 1 && load64(&sk) == load64(&dk)) {
+            if (sl == 1 || memeq(&sd, &dd, sl - 1) == 1) {
+                if (load8(&dd + sl - 1) == load8(&sd + sl - 1) + 1) { lastok = 1; }
+            }
+        }
+        if (lastok == 0) { fz_report("the forms' digits differ by more than a tie", bits, &d, dn); }
+    }
+    if (sl >= 2) {
+        var x = load64(&sk) - (sl - 1);
+        var c[64];
+        var cl = fz_cut(&sd, sl - 1, x, 0, &c);
+        if (fz_read(&c, cl, w) == bits) { fz_report("not shortest (cut)", bits, &c, cl); }
+        cl = fz_cut(&sd, sl - 1, x, 1, &c);
+        if (fz_read(&c, cl, w) == bits) { fz_report("not shortest (cut + 1)", bits, &c, cl); }
+    }
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var n1 = 0;
+    var i = 0;
+    while (i < 40000) {
+        var b = xs64();
+        if ((b & 0x7FF0000000000000) != 0x7FF0000000000000 && (b & 0x7FFFFFFFFFFFFFFF) != 0) {
+            n1 = n1 + fz_one(b, 64);
+        }
+        i = i + 1;
+    }
+    var n2 = 0;
+    i = 0;
+    while (i < 200000) {
+        var r = xs64();
+        var be = 970 + (r >> 1) % 107;
+        var sgn = xs64() & 0x8000000000000000;
+        n2 = n2 + fz_one(sgn | (be << 52) | (xs64() & 0x000FFFFFFFFFFFFF), 64);
+        i = i + 1;
+    }
+    var n3 = 0;
+    i = 0;
+    while (i < 200000) {
+        var b32 = xs64() & 0xFFFFFFFF;
+        if ((b32 & 0x7F800000) != 0x7F800000 && (b32 & 0x7FFFFFFF) != 0) {
+            n3 = n3 + fz_one(b32, 32);
+        }
+        i = i + 1;
+    }
+    fz_say("fmtf fuzz: ");
+    fz_num(n1);
+    fz_say(" + ");
+    fz_num(n2);
+    fz_say(" f64, ");
+    fz_num(n3);
+    fz_say(" f32 checked, ");
+    fz_num(g_bad);
+    fz_say(" wrong\n");
+    if (g_bad > 0) { return 1; }
+    return 0;
+}
+
+var r = main();
+syscall(60, r);

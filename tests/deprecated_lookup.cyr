@@ -48,6 +48,7 @@ include "src/dtoa.cyr"
 include "src/json.cyr"
 include "src/yaml.cyr"
 include "src/pdf.cyr"
+include "src/tz.cyr"
 include "src/_compat.cyr"
 
 alloc_init();

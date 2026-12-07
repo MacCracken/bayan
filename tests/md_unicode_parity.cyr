@@ -1,0 +1,195 @@
+# tests/md_unicode_parity.cyr — markdown's own Unicode tables answer what the stdlib's do (1.11.2).
+#
+# Until 1.11.2 src/markdown.cyr called lib/unicode's unicode_category, unicode_fold and
+# _uc_decode_utf8, and the full bundle carried all seven lib/unicode files into every program
+# (cyrius's DCE keeps string literals). src/markdown_unicode.cyr, generated from those same files
+# by scripts/gen-md-unicode.py, now holds only what markdown reads. This program includes both and
+# holds them to each other:
+#
+#   class   _mdu_class(cp) against the class markdown took from unicode_category(cp) (Zs, the P
+#           categories, the S categories, other), for every code point 0..0x10FFFF and values
+#           on either side of that range;
+#   fold    _mdu_fold(cp) against unicode_fold(cp, out, 3): the count and every code point, for
+#           the same values;
+#   decode  _mdu_decode_utf8 against _uc_decode_utf8: the code point and the bytes used, over
+#           every 1- and 2-byte input, every lead and second byte with a structured third byte,
+#           and every lead from 0xC0 with structured continuation bytes, each cut at every
+#           length and read from past its end.
+#
+# The exit status is the number of disagreements (255 for more), so 0 is a pass.
+#
+#   cyrius build tests/md_unicode_parity.cyr build/md-unicode-parity && ./build/md-unicode-parity
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/unicode/categories.cyr"
+include "lib/unicode/casefold.cyr"
+
+include "src/markdown_unicode.cyr"
+
+var _p_bad = 0;
+
+fn _p_say(label, n): i64 {
+    syscall(1, 1, label, strlen(label));
+    fmt_int(n);
+    syscall(1, 1, "\n", 1);
+    return 0;
+}
+
+# The class markdown's three call sites took from a general category.
+fn _p_class(gc): i64 {
+    if (gc == 22) { return 1; }
+    if (gc >= 11 && gc <= 17) { return 2; }
+    if (gc >= 18 && gc <= 21) { return 3; }
+    return 0;
+}
+
+fn _p_cp(cp): i64 {
+    if (_mdu_class(cp) != _p_class(unicode_category(cp))) {
+        if (_p_bad < 10) { _p_say("class differs at ", cp); }
+        _p_bad = _p_bad + 1;
+    }
+    var a[32];
+    var b[32];
+    var n1 = unicode_fold(cp, &a, 3);
+    var n2 = _mdu_fold(cp, &b);
+    var same = 1;
+    if (n1 != n2) { same = 0; }
+    var k = 0;
+    while (same == 1 && k < n1) {
+        if (load64(&a + k * 8) != load64(&b + k * 8)) { same = 0; }
+        k = k + 1;
+    }
+    if (same == 0) {
+        if (_p_bad < 10) { _p_say("fold differs at ", cp); }
+        _p_bad = _p_bad + 1;
+    }
+    return 0;
+}
+
+# Decode buf[0..len) at off with both decoders.
+fn _p_dec(buf, off, len): i64 {
+    var x[16];
+    var y[16];
+    store64(&x, 0 - 7);
+    store64(&y, 0 - 7);
+    var u1 = _uc_decode_utf8(buf, off, len, &x);
+    var u2 = _mdu_decode_utf8(buf, off, len, &y);
+    if (u1 != u2 || load64(&x) != load64(&y)) {
+        if (_p_bad < 10) {
+            _p_say("decode differs, bytes ", load8(buf) | (load8(buf + 1) << 8) | (load8(buf + 2) << 16) | (load8(buf + 3) << 24));
+        }
+        _p_bad = _p_bad + 1;
+    }
+    return 0;
+}
+
+# Every length 0..4 and every start inside it, and one start past the end.
+fn _p_dec_all(buf): i64 {
+    var len = 0;
+    while (len <= 4) {
+        var off = 0;
+        while (off <= len) {
+            _p_dec(buf, off, len);
+            off = off + 1;
+        }
+        len = len + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var cp = 0 - 3;
+    while (cp <= 1114111 + 3) {
+        _p_cp(cp);
+        cp = cp + 1;
+    }
+    _p_cp(0 - 1000000);
+    _p_cp(2097151);
+    _p_cp(16777215);
+    var after_cp = _p_bad;
+    _p_say("code points checked: ", 1114112 + 9);
+
+    # Bytes that matter to a decoder: ASCII, each continuation boundary, each lead boundary.
+    var setb[24];
+    var set = &setb;
+    store8(set + 0, 0);
+    store8(set + 1, 65);
+    store8(set + 2, 127);
+    store8(set + 3, 128);
+    store8(set + 4, 143);
+    store8(set + 5, 144);
+    store8(set + 6, 159);
+    store8(set + 7, 160);
+    store8(set + 8, 191);
+    store8(set + 9, 192);
+    store8(set + 10, 193);
+    store8(set + 11, 194);
+    store8(set + 12, 223);
+    store8(set + 13, 224);
+    store8(set + 14, 237);
+    store8(set + 15, 239);
+    store8(set + 16, 240);
+    store8(set + 17, 244);
+    store8(set + 18, 247);
+    store8(set + 19, 248);
+    store8(set + 20, 255);
+    var ns = 21;
+    var buf[8];
+    store64(&buf, 0);
+    var calls = 0;
+    var b0 = 0;
+    while (b0 < 256) {
+        var b1 = 0;
+        while (b1 < 256) {
+            var i2 = 0;
+            while (i2 < ns) {
+                store8(&buf, b0);
+                store8(&buf + 1, b1);
+                store8(&buf + 2, load8(set + i2));
+                store8(&buf + 3, 0x80);
+                _p_dec_all(&buf);
+                calls = calls + 21;
+                i2 = i2 + 1;
+            }
+            b1 = b1 + 1;
+        }
+        b0 = b0 + 1;
+    }
+    b0 = 192;
+    while (b0 < 256) {
+        var j1 = 0;
+        while (j1 < ns) {
+            var j2 = 0;
+            while (j2 < ns) {
+                var j3 = 0;
+                while (j3 < ns) {
+                    store8(&buf, b0);
+                    store8(&buf + 1, load8(set + j1));
+                    store8(&buf + 2, load8(set + j2));
+                    store8(&buf + 3, load8(set + j3));
+                    _p_dec_all(&buf);
+                    calls = calls + 21;
+                    j3 = j3 + 1;
+                }
+                j2 = j2 + 1;
+            }
+            j1 = j1 + 1;
+        }
+        b0 = b0 + 1;
+    }
+    _p_say("decoder calls compared: ", calls);
+    _p_say("class / fold disagreements: ", after_cp);
+    _p_say("decoder disagreements: ", _p_bad - after_cp);
+    if (_p_bad > 255) { return 255; }
+    return _p_bad;
+}
+
+var r = main();
+syscall(SYS_EXIT, r);

@@ -1,0 +1,33 @@
+# Repro for 2026-11-11-json-integer-negative-zero-loses-its-sign.md (pravash's M1 part 4).
+#
+# `-0` in a JSON document is the integer zero with a minus sign. bayan's tree holds it as JTAG_INT 0, so a reader
+# that wants an f64 gets +0.0; serde_json, JavaScript and Python's json module read it as -0.0. `-0.0` keeps its sign.
+#
+#   cyrius build docs/development/issues/repros/2026-11-11-json-integer-negative-zero-loses-its-sign.cyr /tmp/negz
+#   /tmp/negz; echo "exit=$?"
+#
+# Exit 1 while `-0` reads as +0.0; exit 0 once its sign survives.
+include "lib/bayan.cyr"
+
+fn main(): i64 {
+    alloc_init();
+    var a = arena_allocator_growable(4096);
+    var v = bayan_json_v_parse_buf_a(a, "[-0, -0.0]", 10);
+    var e0 = bayan_json_v_arr_get(v, 0);
+    var e1 = bayan_json_v_arr_get(v, 1);
+    print("-0   : tag ", 11);
+    fmt_int(bayan_json_v_tag(e0));
+    print(", as an f64 0x", 14);
+    fmt_hex(bayan_json_v_float(e0));
+    println("");
+    print("-0.0 : tag ", 11);
+    fmt_int(bayan_json_v_tag(e1));
+    print(", as an f64 0x", 14);
+    fmt_hex(bayan_json_v_float(e1));
+    println("");
+    if (bayan_json_v_float(e0) == 0x8000000000000000) { return 0; }
+    return 1;
+}
+
+var r = main();
+syscall(60, r);
