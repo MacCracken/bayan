@@ -1,0 +1,107 @@
+# Repro for 2026-12-09-json-number-past-f64-range-refuses-a-member-serde-skips.md (bhava's port, M0 part 3c).
+#
+# bayan 1.11.2 refuses a JSON document holding a number past the largest double ("number out of range"), inside a
+# member the caller never reads as well, with every 1.11.2 option on. serde_json 1.0.154 refuses such a number only
+# where it reads it: a serde-derived struct skips an unknown member through `deserialize_ignored_any`, and
+# `ignore_integer` / `ignore_decimal` / `ignore_exponent` (src/de.rs:1217-1283) check the digits' grammar, never the
+# value. So `{"a":1,"extra":1e400}` reads into a struct whose one field is `a`. bayan 1.11.1 read it too.
+#
+# Each document goes through the tree with the defaults, then through bayan_json_v_parse_opts with every option
+# bayan has (OPTS, max_depth JSON_MAX_DEPTH_CEILING), then through the stream with the same options and a handler
+# that binds no event, then through the flat parser. The controls put a number inside binary64's range, or below
+# it, in the same member.
+#
+# From the bayan root, against the release's bundle:
+#
+#   cyrius build \
+#     docs/development/issues/repros/2026-12-09-json-number-past-f64-range-refuses-a-member-serde-skips.cyr \
+#     build/json-number-skip
+#   ./build/json-number-skip; echo "exit=$?"
+#
+# Exit 1 while no option lets the first document parse; exit 0 once one does and `a` reads 1. An option that a fix
+# adds goes into OPTS.
+include "dist/bayan-json.cyr"
+
+var OPTS = JSON_OPT_KEEP_DUPLICATES;
+
+fn out(s): i64 { print(s, strlen(s)); return 0; }
+
+fn out_err(msg, pos): i64 {
+    out("refused, ");
+    out(msg);
+    out(" at ");
+    fmt_int(pos);
+    return 0;
+}
+
+# Returns 1 when the tree parsed with OPTS and its member `a` is the integer 1.
+fn row(label, doc): i64 {
+    var n = strlen(doc);
+    var ps = alloc(bayan_json_parse_state_size());
+    out(label);
+    out("\n  tree, defaults: ");
+    if (bayan_json_v_parse_ctx(ps, doc, n) == 0) {
+        out_err(bayan_json_state_error(ps), bayan_json_state_error_pos(ps));
+    } else {
+        out("parsed");
+    }
+    out("\n  tree, options:  ");
+    var v = bayan_json_v_parse_opts(ps, doc, n, OPTS, JSON_MAX_DEPTH_CEILING);
+    var ok = 0;
+    if (v == 0) {
+        out_err(bayan_json_state_error(ps), bayan_json_state_error_pos(ps));
+    } else {
+        out("parsed, a = ");
+        var a = bayan_json_v_obj_get_by_cstr(v, "a");
+        fmt_int(bayan_json_v_int(a));
+        if (bayan_json_v_tag(a) == JTAG_INT && bayan_json_v_int(a) == 1) { ok = 1; }
+    }
+    out("\n  stream, options: ");
+    var h = bayan_json_stream_handler_new(0);
+    if (bayan_json_stream_parse_opts(doc, n, h, OPTS, JSON_MAX_DEPTH_CEILING) != 0) {
+        out_err(bayan_json_last_error(), bayan_json_last_error_pos());
+    } else {
+        out("parsed");
+    }
+    out("\n  flat:            ");
+    var pairs = bayan_json_parse(str_new(doc, n));
+    fmt_int(vec_len(pairs));
+    out(" pairs\n");
+    return ok;
+}
+
+# {"a":1,"extra":100...0}: a 401-digit integer, 10^400.
+fn long_int_doc(): i64 {
+    var head = "{\"a\":1,\"extra\":1";
+    var lh = strlen(head);
+    var b = alloc(lh + 400 + 2);
+    memcpy(b, head, lh);
+    var i = 0;
+    while (i < 400) { store8(b + lh + i, 48); i = i + 1; }
+    store8(b + lh + 400, 125);
+    store8(b + lh + 401, 0);
+    return b;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var d1 = "{\"a\":1,\"extra\":1e400}";
+    var first = row(d1, d1);
+    var d2 = "{\"a\":1,\"extra\":[-1e400]}";
+    row(d2, d2);
+    var d3 = "{\"a\":1,\"extra\":{\"x\":1.5e309}}";
+    row(d3, d3);
+    row("{\"a\":1,\"extra\":100...0} (a 401-digit integer)", long_int_doc());
+    println("controls, in the same member:");
+    var c1 = "{\"a\":1,\"extra\":1e-400}";
+    row(c1, c1);
+    var c2 = "{\"a\":1,\"extra\":18446744073709551616}";
+    row(c2, c2);
+    var c3 = "{\"a\":1,\"extra\":1.7976931348623157e308}";
+    row(c3, c3);
+    if (first == 1) { return 0; }
+    return 1;
+}
+
+var r = main();
+sys_exit_group(r);
