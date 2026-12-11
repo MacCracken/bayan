@@ -10,6 +10,10 @@
 #
 # Core operations: add, sub, mul, mod, compare, shift
 # For Ed25519/secp256k1 curve arithmetic.
+#
+# The functions that make a u256 (_zero, _from, _clone, _from_hex) and bayan_u256_to_hex allocate
+# on default_alloc(), and return 0 when the allocation is refused (1.11.3; they stored through address 0). Every other
+# one works in the caller's 32 bytes and takes no heap.
 
 # ================================================================
 # Limb access (32 bytes = 4 × 8)
@@ -19,7 +23,8 @@ const U256_SIZE = 32;
 
 # Create a zero u256
 fn bayan_u256_zero(): i64 {
-    var r = alloc(32);
+    var r = alloc_via(default_alloc(), U256_SIZE);
+    if (r == 0) { return 0; }
     store64(r, 0);
     store64(r + 8, 0);
     store64(r + 16, 0);
@@ -29,7 +34,8 @@ fn bayan_u256_zero(): i64 {
 
 # Create u256 from a single 64-bit value
 fn bayan_u256_from(val): i64 {
-    var r = alloc(32);
+    var r = alloc_via(default_alloc(), U256_SIZE);
+    if (r == 0) { return 0; }
     store64(r, val);
     store64(r + 8, 0);
     store64(r + 16, 0);
@@ -48,7 +54,8 @@ fn bayan_u256_copy(dst, src): i64 {
 
 # Clone u256 (allocates new)
 fn bayan_u256_clone(a): i64 {
-    var r = alloc(32);
+    var r = alloc_via(default_alloc(), U256_SIZE);
+    if (r == 0) { return 0; }
     bayan_u256_copy(r, a);
     return r;
 }
@@ -234,37 +241,36 @@ fn _u256_ult(x, y): i64 {
 # a[i]*b[j] + tmp + carry is at most (2^64-1)^2 + 2*(2^64-1) = 2^128 - 1, so
 # its high word is at most 2^64-1.
 fn bayan_u256_mul(r, a, b): i64 {
-    # Schoolbook multiplication: 4×4 limbs
-    var tmp[64];  # 8 limbs temp (512 bits)
-    memset(&tmp, 0, 64);
+    var tmp[64];
+    _u256_mul_limbs(&tmp, a, b, 4);
+    bayan_u256_copy(r, &tmp);
+    return 0;
+}
+
+# out[0, 8) = the low n limbs of a * b, n being 4 (mod 2^256) or 8 (the whole 512-bit product);
+# the limbs past n are 0 and not the product's. The one multiplication behind bayan_u256_mul and
+# bayan_u256_mulmod. `out` is 64 bytes of the caller's and may not overlap a or b.
+fn _u256_mul_limbs(out, a, b, n): i64 {
+    memset(out, 0, 64);
+    var lo[8];
+    var hi[8];
     var i = 0;
     while (i < 4) {
         var carry = 0;
         var j = 0;
-        while (j < 4) {
-            if (i + j < 4) {
-                var lo[8];
-                var hi[8];
-                _mul64(load64(a + i * 8), load64(b + j * 8), &lo, &hi);
-                var prev = load64(&tmp + (i + j) * 8);
-                var s1 = prev + load64(&lo);
-                var c1 = 0;
-                if (_u256_ult(s1, prev) == 1) { c1 = 1; }
-                var s2 = s1 + carry;
-                var c2 = 0;
-                if (_u256_ult(s2, s1) == 1) { c2 = 1; }
-                store64(&tmp + (i + j) * 8, s2);
-                carry = load64(&hi) + c1 + c2;
-            }
+        while (j < 4 && i + j < n) {
+            _mul64(load64(a + i * 8), load64(b + j * 8), &lo, &hi);
+            var prev = load64(out + (i + j) * 8);
+            var s1 = prev + load64(&lo);
+            var s2 = s1 + carry;
+            store64(out + (i + j) * 8, s2);
+            carry = load64(&hi) + _u256_ult(s1, prev) + _u256_ult(s2, s1);
             j = j + 1;
         }
+        # Row i's carry is limb i + 4, which no earlier row has reached.
+        if (i + 4 < n) { store64(out + (i + 4) * 8, carry); }
         i = i + 1;
     }
-    # Copy low 4 limbs to result
-    store64(r, load64(&tmp));
-    store64(r + 8, load64(&tmp + 8));
-    store64(r + 16, load64(&tmp + 16));
-    store64(r + 24, load64(&tmp + 24));
     return 0;
 }
 
@@ -319,25 +325,40 @@ fn bayan_u256_shr1(r, a): i64 {
 # second, i.e. longer than the age of the universe.
 #
 # Replaced with binary long division: shift a one bit at a time into a running
-# remainder and subtract p whenever it fits. That is exactly 256 iterations for
-# any input, with no data-dependent bound left for a caller to trip over.
+# remainder and subtract p whenever it fits. That is at most 256 iterations for
+# any input (leading zero limbs are skipped from 1.11.3), so no value makes it run
+# on. The count and the subtractions do depend on the values: not constant time.
 fn bayan_u256_mod(r, a, p): i64 {
-    if (bayan_u256_is_zero(p) == 1) {
-        bayan_u256_copy(r, bayan_u256_zero());
+    return _u256_reduce(r, a, 4, p);
+}
+
+# r = limbs[0, n) mod p, n being 4 or 8, by the binary long division above: at most 64n steps, the
+# leading zero limbs skipped. Returns 0, or 0 - 1 with r zero when p is. r may alias limbs or p.
+#
+# THE SHIFT'S CARRY MATTERS HERE (1.11.3). The remainder stays below p, so doubling it reaches at
+# most 2p - 1, which passes 2^256 when p > 2^255. A 256-bit dividend never gets there with such a p
+# (its remainder is the dividend's own leading bits until the last step), but a 512-bit one does,
+# and the truncated remainder then compares below p: the bit shl1 carries out says p still fits.
+#
+# The remainder is on the frame: until 1.11.3 each call took 32 bytes of heap that nothing freed.
+fn _u256_reduce(r, limbs, n, p): i64 {
+    var rem[U256_SIZE];
+    memset(&rem, 0, U256_SIZE);
+    if (bayan_u256_is_zero(p)) {
+        bayan_u256_copy(r, &rem);
         return 0 - 1;
     }
-    var rem = bayan_u256_zero();
-    var i = 255;
+    var top = n - 1;
+    while (top >= 0 && load64(limbs + top * 8) == 0) { top = top - 1; }
+    var i = top * 64 + 63;
     while (i >= 0) {
-        # rem = rem * 2 + bit i of a
-        bayan_u256_shl1(rem, rem);
-        var limb = load64(a + (i / 64) * 8);
-        var bit = (limb >> (i % 64)) & 1;
-        if (bit == 1) { store64(rem, load64(rem) | 1); }
-        if (bayan_u256_cmp(rem, p) >= 0) { bayan_u256_sub(rem, rem, p); }
+        # rem = rem * 2 + bit i
+        var out = bayan_u256_shl1(&rem, &rem);
+        store64(&rem, load64(&rem) | ((load64(limbs + (i / 64) * 8) >> (i % 64)) & 1));
+        if (out == 1 || bayan_u256_cmp(&rem, p) >= 0) { bayan_u256_sub(&rem, &rem, p); }
         i = i - 1;
     }
-    bayan_u256_copy(r, rem);
+    bayan_u256_copy(r, &rem);
     return 0;
 }
 
@@ -364,21 +385,29 @@ fn bayan_u256_submod(r, a, b, p): i64 {
     return 0;
 }
 
-# r = (a * b) mod p
+# r = (a * b) mod p, for any a, b and p. Returns 0, or 0 - 1 when p == 0 (r is set to zero).
+# r may alias a, b or p.
+#
+# The whole 512-bit product is reduced (1.11.3). Until then this was bayan_u256_mul, which keeps
+# 256 bits, and then bayan_u256_mod: the high half of the product was gone before the reduction, so
+# the answer was wrong whenever a * b reached 2^256, which is nearly every pair of field elements.
+# No row saw it: the one value checked was 7 * 9 mod 10. tests/fixtures/numeric/u256.vec, from
+# Python's integers, now covers the module.
 fn bayan_u256_mulmod(r, a, b, p): i64 {
-    bayan_u256_mul(r, a, b);
-    bayan_u256_mod(r, r, p);
-    return 0;
+    var wide[64];
+    _u256_mul_limbs(&wide, a, b, 8);
+    return _u256_reduce(r, &wide, 8, p);
 }
 
 # ================================================================
 # Hex conversion
 # ================================================================
 
-# Format u256 as 64-char hex string (big-endian, no prefix)
+# Format u256 as a 64-char hex string (big-endian, no prefix), or 0 when its allocation is refused
 fn bayan_u256_to_hex(a): i64 {
     var hex = "0123456789abcdef";
-    var buf = alloc(65);
+    var buf = alloc_via(default_alloc(), 65);
+    if (buf == 0) { return 0; }
     var bi = 0;
     var i = 3;
     while (i >= 0) {
@@ -395,10 +424,9 @@ fn bayan_u256_to_hex(a): i64 {
     return buf;
 }
 
-# Parse hex string to u256 (big-endian, up to 64 chars)
-# Parse a hex string into a u256. Returns the value, or 0 (a NULL pointer,
+# Parse a hex string (big-endian, up to 64 chars) into a u256. Returns the value, or 0 (a NULL pointer,
 # distinguishable from a pointer to the value zero) when the input is not a
-# representable hex number.
+# representable hex number or the allocation is refused.
 #
 # VALIDATION (added in 1.5.1 — this used to accept anything).
 #
@@ -412,7 +440,6 @@ fn bayan_u256_to_hex(a): i64 {
 # non-hex byte is not a digit; answering anyway is the shape this library
 # exists to remove.
 fn bayan_u256_from_hex(s): i64 {
-    var r = bayan_u256_zero();
     var len = strlen(s);
     if (len == 0)  { return 0; }
     if (len > 64)  { return 0; }
@@ -426,6 +453,9 @@ fn bayan_u256_from_hex(s): i64 {
         if (ok == 0) { return 0; }
         v0 = v0 + 1;
     }
+    # After the validation: a refused string takes no heap (1.11.3).
+    var r = bayan_u256_zero();
+    if (r == 0) { return 0; }
     var i = 0;
     while (i < len) {
         # Shift left by 4 bits

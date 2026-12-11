@@ -5,6 +5,10 @@
 # footer, and tables whose cells wrap by measure, whose rows break across pages
 # and whose header repeats on each page. Every row reads the written file back
 # through bayan's own reader: pages, text, and where on the page it landed.
+#
+# The 1.11.3 rows are at the end: a header too tall to repeat, rows drawn below
+# the page or dropped, the substitute's width, TABs, copied cells, margins, and
+# one refused allocation at every point of a report.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -307,6 +311,492 @@ var b6t = bayan_pdf_extract_text(pf_back(d6));
 assert_eq(pf_count(b6t, "log line "), 120, "table: every line of it is drawn");
 assert_eq(pf_count(b6t, "Log"), bayan_pdf_flow_page_count(f6), "table: under a header on each page");
 assert_eq(str_contains_cstr(b6t, "log line 119"), 1, "table: to the last");
+
+# ============================================================================
+# The 1.11.3 rows.
+
+# `n` lines of `word`, one to a line.
+fn pf_lines(word, n): Str {
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < n) { str_builder_add_cstr(sb, word); str_builder_putc(sb, 10); i = i + 1; }
+    return str_builder_build(sb);
+}
+# Text positions outside the margins over a whole document (pf_tm_ok's sum).
+fn pf_off(doc): i64 {
+    var bad = 0;
+    var k = 0;
+    while (k < bayan_pdf_page_count(doc)) { bad = bad + pf_tm_ok(doc, bayan_pdf_page(doc, k)); k = k + 1; }
+    return bad;
+}
+# A two-column table in `doc`: a header of `hl` lines, then `rows` one-line rows.
+fn pf_table(doc, hl, rows): i64 {
+    var fl = bayan_pdf_flow_new(doc, A4W, A4H);
+    var t = bayan_pdf_table_new(fl, 2);
+    bayan_pdf_table_cell(t, pf_lines("H", hl));
+    bayan_pdf_table_end_header(t);
+    var i = 0;
+    var rc = 0;
+    while (i < rows) {
+        bayan_pdf_table_cell(t, str_from("rr"));
+        rc = rc + bayan_pdf_table_end_row(t);
+        i = i + 1;
+    }
+    bayan_pdf_table_end(t);
+    if (rc != 0) { return 0; }
+    return fl;
+}
+
+test_group("table: a header too tall to repeat is drawn once (1.11.3)");
+# A header taller than the page was redrawn whole for every row: 8,000 lines and
+# 2,000 rows, 18 KB of cells, made an 849 MB file.
+var h1 = bayan_pdf_new();
+var h1f = pf_table(h1, 120, 60);
+assert_neq(h1f, 0, "tall header: every row is laid out");
+var h1b = bayan_pdf_to_bytes(h1);
+var h2 = bayan_pdf_new();
+pf_table(h2, 480, 240);
+assert_lt(str_len(bayan_pdf_to_bytes(h2)), str_len(h1b) * 5,
+  "tall header: four times the input is about four times the file (was sixteen)");
+var h1r = bayan_pdf_parse(h1b);
+var h1t = bayan_pdf_extract_text(h1r);
+assert_eq(pf_count(h1t, "H"), 120, "tall header: each of its lines is drawn once");
+assert_eq(pf_count(h1t, "rr"), 60, "tall header: and every row");
+assert_eq(pf_off(h1r), 0, "tall header: all inside the margins, split between lines across pages");
+assert_eq(bayan_pdf_page_count(h1r), 5, "tall header: (three pages of header, the rows after it)");
+
+# The limit is three quarters of the body: 36 lines of 14 pt on this page.
+var h36 = bayan_pdf_new();
+var h36f = pf_table(h36, 36, 30);
+assert_eq(pf_count(bayan_pdf_extract_text(pf_back(h36)), "H"), 36 * bayan_pdf_flow_page_count(h36f),
+  "header: one of 36 lines still repeats on every page");
+var h37 = bayan_pdf_new();
+var h37f = pf_table(h37, 37, 30);
+assert_eq(pf_count(bayan_pdf_extract_text(pf_back(h37)), "H"), 37, "header: one of 37 is drawn once");
+assert_eq(bayan_pdf_flow_page_count(h37f), 2, "header: (and the rows go on without it)");
+
+# A header that fitted until the margins changed stops repeating.
+var hm = bayan_pdf_new();
+var hmf = bayan_pdf_flow_new(hm, A4W, A4H);
+var hmt = bayan_pdf_table_new(hmf, 1);
+bayan_pdf_table_cell(hmt, pf_lines("H", 10));
+bayan_pdf_table_end_header(hmt);
+bayan_pdf_flow_set_margins(hmf, 72000, 72000, 72000, 842000 - 72000 - 174000);
+var hm_i = 0;
+while (hm_i < 30) { bayan_pdf_table_cell(hmt, str_from("rr")); bayan_pdf_table_end_row(hmt); hm_i = hm_i + 1; }
+var hmtx = bayan_pdf_extract_text(pf_back(hm));
+assert_eq(pf_count(hmtx, "H"), 10, "header: one that no longer fits under new margins is not repeated");
+assert_eq(pf_count(hmtx, "rr"), 30, "header: and the rows are all there");
+bayan_pdf_flow_set_margins(hmf, 72000, 72000, 72000, 72000);
+hm_i = 0;
+while (hm_i < 80) { bayan_pdf_table_cell(hmt, str_from("rr")); bayan_pdf_table_end_row(hmt); hm_i = hm_i + 1; }
+assert_eq(pf_count(bayan_pdf_extract_text(pf_back(hm)), "H"), 10, "header: nor once they are changed back");
+# Under three quarters is not enough on its own: a one-line header on a body of
+# 39 pt leaves 19, and a line of a row needs 20.
+var ho = bayan_pdf_new();
+var hof = bayan_pdf_flow_new(ho, A4W, 183000);
+bayan_pdf_flow_set_margins(hof, 72000, 72000, 72000, 72000);
+var hot = bayan_pdf_table_new(hof, 1);
+bayan_pdf_table_cell(hot, str_from("H"));
+bayan_pdf_table_end_header(hot);
+var ho_i = 0;
+while (ho_i < 4) { bayan_pdf_table_cell(hot, str_from("rr")); bayan_pdf_table_end_row(hot); ho_i = ho_i + 1; }
+assert_eq(pf_count(bayan_pdf_extract_text(pf_back(ho)), "H"), 1,
+  "header: one that leaves no whole line for a row is not repeated");
+# A second header takes the first one's place.
+var hs = bayan_pdf_new();
+var hsf = bayan_pdf_flow_new(hs, A4W, A4H);
+var hst = bayan_pdf_table_new(hsf, 1);
+bayan_pdf_table_cell(hst, str_from("First"));
+bayan_pdf_table_end_header(hst);
+bayan_pdf_table_cell(hst, str_from("Second"));
+bayan_pdf_table_end_header(hst);
+var hs_i = 0;
+while (hs_i < 80) { bayan_pdf_table_cell(hst, str_from("rr")); bayan_pdf_table_end_row(hst); hs_i = hs_i + 1; }
+var hstx = bayan_pdf_extract_text(pf_back(hs));
+assert_eq(pf_count(hstx, "First"), 1, "header: a second header replaces the first");
+assert_eq(pf_count(hstx, "Second"), bayan_pdf_flow_page_count(hsf), "header: and is the one that repeats");
+
+# ============================================================================
+test_group("table: no line is drawn below the page (1.11.3)");
+# A header that left less than one line (49 of them leave 6 pt here) sent the
+# rest of a row off the bottom, and every call answered 0.
+var lw = bayan_pdf_new();
+var lwf = bayan_pdf_flow_new(lw, A4W, A4H);
+var lwt = bayan_pdf_table_new(lwf, 1);
+bayan_pdf_table_cell(lwt, pf_lines("H", 49));
+bayan_pdf_table_end_header(lwt);
+bayan_pdf_table_cell(lwt, pf_lines("body", 60));
+assert_eq(bayan_pdf_table_end_row(lwt), 0, "row: sixty lines after a header of forty-nine");
+var lwr = pf_back(lw);
+assert_eq(pf_count(bayan_pdf_extract_text(lwr), "body"), 60, "row: all drawn");
+assert_eq(pf_off(lwr), 0, "row: and all inside the margins");
+# A body shorter than one line and its padding: a line to a page.
+var sb1 = bayan_pdf_new();
+var sb1f = bayan_pdf_flow_new(sb1, A4W, 163000);
+bayan_pdf_flow_set_margins(sb1f, 72000, 72000, 72000, 72000);
+var sb1t = bayan_pdf_table_new(sb1f, 1);
+bayan_pdf_table_cell(sb1t, pf_lines("body", 6));
+assert_eq(bayan_pdf_table_end_row(sb1t), 0, "row: six lines on a body of 19 pt");
+assert_eq(bayan_pdf_flow_page_count(sb1f), 6, "row: take a page each (all six were on the first)");
+
+# ============================================================================
+test_group("table: a refused header text costs no row (1.11.3)");
+# The header holds one codepoint Helvetica-Bold lacks. The refusal at each page
+# break was taken for a page that could not be made, and the row dropped.
+var rh = bayan_pdf_new();
+bayan_pdf_set_allow_errors(rh, 1);
+var rhf = bayan_pdf_flow_new(rh, A4W, A4H);
+var rht = bayan_pdf_table_new(rhf, 2);
+bayan_pdf_table_cell(rht, str_from("✓"));
+bayan_pdf_table_cell(rht, str_from("Name"));
+assert_eq(bayan_pdf_table_end_header(rht), 0 - 1, "refused header: end_header says so");
+var rh_i = 0;
+var rh_rc = 0;
+while (rh_i < 200) {
+    bayan_pdf_table_cell(rht, str_from("rr"));
+    rh_rc = rh_rc + bayan_pdf_table_end_row(rht);
+    rh_i = rh_i + 1;
+}
+assert_eq(rh_rc, 0, "refused header: the 200 rows are laid out");
+var rhx = bayan_pdf_extract_text(pf_back(rh));
+assert_eq(pf_count(rhx, "rr"), 200, "refused header: and none is missing");
+assert_eq(pf_count(rhx, "Name"), bayan_pdf_flow_page_count(rhf), "refused header: the rest of it repeats");
+assert_eq(bayan_pdf_flow_finish(rhf), 0 - 1, "refused header: finish still reports the refusal");
+
+# ============================================================================
+test_group("flow: what the substitute draws is what is measured (1.11.3)");
+# U+2014 is a full em in Helvetica, where '?', which was measured, is 0.556.
+var sd = bayan_pdf_new();
+bayan_pdf_set_substitute(sd, 8212);
+var sdf = bayan_pdf_flow_new(sd, A4W, A4H);
+bayan_pdf_flow_set_footer(sdf, str_from("日"), 9000);
+var sd_sb = str_builder_new();
+var sd_i = 0;
+while (sd_i < 60) { str_builder_add_cstr(sd_sb, "日"); sd_i = sd_i + 1; }
+assert_eq(bayan_pdf_flow_paragraph(sdf, str_builder_build(sd_sb)), 0, "substitute: a paragraph of it");
+var sdt = bayan_pdf_table_new(sdf, 1);
+bayan_pdf_table_set_width(sdt, 0, 60000);
+bayan_pdf_table_cell(sdt, str_from("日日日日日"));
+bayan_pdf_table_end_row(sdt);
+assert_eq(bayan_pdf_flow_finish(sdf), 0, "substitute: (and a footer)");
+var sdr = pf_back(sd);
+var sdx = bayan_pdf_extract_text(sdr);
+assert_eq(str_contains_cstr(sdx, "—————————————————————————————————————————\n"), 1,
+  "substitute: 41 em dashes, 451 pt, to a line");
+assert_eq(str_contains_cstr(sdx, "——————————————————————————————————————————"), 0,
+  "substitute: and never 42 (it was all 60)");
+assert_eq(pf_count(sdx, "\n————\n"), 1, "substitute: a cell of 54 pt holds four");
+assert_eq(str_contains_cstr(bayan_pdf_page_content(sdr, bayan_pdf_page(sdr, 0)), "1 0 0 1 293 36 Tm"), 1,
+  "substitute: and the footer is centred on its own 9 pt (it started at the centre)");
+
+# ============================================================================
+test_group("flow: a TAB is drawn as the space it is measured as (1.11.3)");
+var tb = bayan_pdf_new();
+var tbf = bayan_pdf_flow_new(tb, A4W, A4H);
+bayan_pdf_flow_set_font(tbf, SET, 11000, 14000);
+bayan_pdf_flow_set_heading_font(tbf, SET);
+bayan_pdf_flow_set_footer(tbf, str_from("foot\ter"), 9000);
+assert_eq(bayan_pdf_flow_paragraph(tbf, str_from("name\tvalue ✓")), 0,
+  "tab: a paragraph in a set (U+0009 has no glyph there)");
+assert_eq(bayan_pdf_flow_heading(tbf, str_from("head\ting"), 2), 0, "tab: a heading");
+var tbt = bayan_pdf_table_new(tbf, 1);
+bayan_pdf_table_cell(tbt, str_from("ce\tll"));
+assert_eq(bayan_pdf_table_end_row(tbt), 0, "tab: a cell");
+assert_eq(bayan_pdf_flow_finish(tbf), 0, "tab: a footer");
+var tbx = bayan_pdf_extract_text(pf_back(tb));
+assert_eq(str_contains_cstr(tbx, "name value ✓"), 1, "tab: and each is there with a space");
+assert_eq(str_contains_cstr(tbx, "head ing"), 1, "tab: (heading)");
+assert_eq(str_contains_cstr(tbx, "ce ll"), 1, "tab: (cell)");
+assert_eq(str_contains_cstr(tbx, "foot er"), 1, "tab: (footer)");
+
+# ============================================================================
+test_group("flow: cells and footers are copied (1.11.3)");
+# One buffer serves every cell, the header's included, and then the footer.
+var cb = bayan_pdf_new();
+var cbf = bayan_pdf_flow_new(cb, A4W, A4H);
+var cbt = bayan_pdf_table_new(cbf, 3);
+var cbuf = alloc(8);
+store8(cbuf + 1, 46);
+var cs = str_new(cbuf, 2);
+fn cb_row(): i64 {
+    var i = 0;
+    while (i < 3) { store8(cbuf, 49 + i); bayan_pdf_table_cell(cbt, cs); i = i + 1; }
+    return 0;
+}
+cb_row();
+bayan_pdf_table_end_header(cbt);
+var cb_i = 0;
+while (cb_i < 60) { cb_row(); bayan_pdf_table_end_row(cbt); cb_i = cb_i + 1; }
+bayan_pdf_table_end(cbt);
+store8(cbuf, 70);
+bayan_pdf_flow_set_footer(cbf, cs, 9000);
+store8(cbuf, 71);
+bayan_pdf_flow_finish(cbf);
+var cbx = bayan_pdf_extract_text(pf_back(cb));
+var cb_n = 60 + bayan_pdf_flow_page_count(cbf);
+assert_eq(pf_count(cbx, "1."), cb_n, "copied: every first cell, and the header on each page, is 1");
+assert_eq(pf_count(cbx, "2."), cb_n, "copied: every second is 2");
+assert_eq(pf_count(cbx, "3."), cb_n, "copied: and every third 3 (they were all 3)");
+assert_eq(pf_count(cbx, "F."), bayan_pdf_flow_page_count(cbf), "copied: the footer is what it was when it was set");
+
+# ============================================================================
+test_group("flow: margins always leave a column (1.11.3)");
+var mg = bayan_pdf_new();
+var mgf = bayan_pdf_flow_new(mg, A4W, A4H);
+var HALF = 4611686018427387904;                 # 2^62, twice which is negative
+assert_eq(bayan_pdf_flow_set_margins(mgf, HALF, 0, HALF, 0), 0 - 1, "margins: two whose sum overflows are refused");
+assert_eq(bayan_pdf_flow_set_margins(mgf, 0, HALF, 0, HALF), 0 - 1, "margins: either way");
+assert_eq(bayan_pdf_flow_set_margins(mgf, 300000, 0, 295000, 0), 0 - 1, "margins: so is a column of nothing");
+assert_eq(bayan_pdf_flow_set_margins(mgf, 300000, 0, 294999, 0), 0, "margins: and not one of 1 mpt");
+var sm = bayan_pdf_new();
+var smf = bayan_pdf_flow_new(sm, 140000, 140000);
+var sm_sb = str_builder_new();
+var sm_i = 0;
+while (sm_i < 200) { str_builder_add_cstr(sm_sb, "x"); sm_i = sm_i + 1; }
+bayan_pdf_flow_paragraph(smf, str_builder_build(sm_sb));
+assert_lt(bayan_pdf_flow_page_count(smf), 6, "margins: a 140 pt page starts with a column (it had one letter a page)");
+assert_eq(_pdfk_width(smf), 70000, "margins: of half the page");
+assert_eq(_pdfk_width(bayan_pdf_flow_new(sm, 147400, 147400)), 73700, "margins: and of a 52 mm label (it was 3.4 pt)");
+assert_eq(_pdfk_width(bayan_pdf_flow_new(sm, 287996, 287996)), 143998, "margins: up to 288 pt");
+assert_eq(_pdfk_width(bayan_pdf_flow_new(sm, 288000, 288000)), 144000, "margins: from which they are 72 pt, as before");
+
+# ============================================================================
+test_group("flow: a refused allocation never loses text unrecorded (1.11.3)");
+# An allocator that frees, counts what is live, and refuses its ro_fail'th
+# request.
+var ro_live: i64[2048];
+var ro_n = 0;
+var ro_req = 0;
+var ro_fail = 0;
+fn ro_alloc(state, size): i64 {
+    ro_req = ro_req + 1;
+    if (ro_req == ro_fail) { return 0; }
+    var p = alloc(size);
+    if (p != 0 && ro_n < 2048) { store64(&ro_live + ro_n * 8, p); ro_n = ro_n + 1; }
+    return p;
+}
+fn ro_free(state, ptr): i64 {
+    var i = ro_n - 1;
+    while (i >= 0) {
+        if (load64(&ro_live + i * 8) == ptr) {
+            ro_n = ro_n - 1;
+            store64(&ro_live + i * 8, load64(&ro_live + ro_n * 8));
+            return 0;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+fn ro_realloc(state, old, osz, nsz): i64 { return 0; }        # nothing here asks for one
+fn ro_reset(state): i64 { return 0; }
+var RO = allocator_new(&ro_alloc, &ro_realloc, &ro_free, &ro_reset, 0);
+
+# A report with one of everything, on RO. ro_told is 1 when a constructor
+# answered 0, which its caller cannot miss; ro_fin is bayan_pdf_flow_finish's
+# answer. The bytes are written with nothing refused.
+var ro_told = 0;
+var ro_fin = 0;
+fn ro_report(fail): Str {
+    ro_req = 0;
+    ro_n = 0;
+    ro_fail = fail;
+    ro_told = 1;
+    ro_fin = 0;
+    var d = bayan_pdf_new_a(RO);
+    if (d == 0) { return str_from(""); }
+    var fl = bayan_pdf_flow_new(d, 300000, 260000);
+    if (fl == 0) { return str_from(""); }
+    bayan_pdf_flow_set_footer(fl, str_from("page {page} of {pages}"), 8000);
+    bayan_pdf_flow_heading(fl, str_from("A heading"), 1);
+    bayan_pdf_flow_rule(fl);
+    bayan_pdf_flow_paragraph(fl, str_from("A paragraph\twith a tab, long enough to wrap onto a second line."));
+    var t = bayan_pdf_table_new(fl, 2);
+    if (t == 0) { return str_from(""); }
+    bayan_pdf_table_cell(t, str_from("Name"));
+    bayan_pdf_table_cell(t, str_from("Value"));
+    bayan_pdf_table_end_header(t);
+    var i = 0;
+    while (i < 8) {
+        bayan_pdf_table_cell(t, str_from("a name"));
+        bayan_pdf_table_cell(t, str_from("a value that wraps in its column"));
+        bayan_pdf_table_end_row(t);
+        i = i + 1;
+    }
+    bayan_pdf_table_end(t);
+    bayan_pdf_flow_paragraph(fl, str_from("AMOUNT DUE"));
+    ro_fin = bayan_pdf_flow_finish(fl);
+    ro_told = 0;
+    ro_fail = 0;
+    return bayan_pdf_to_bytes_a(default_alloc(), d);
+}
+var ro_ref = ro_report(0);
+var ro_total = ro_req;
+assert_gt(str_len(ro_ref), 2000, "refused: the report is written when nothing is");
+assert_gt(ro_total, 200, "refused: from some hundreds of allocations");
+var ro_silent = 0;
+var ro_short = 0;
+var ro_k = 1;
+while (ro_k <= ro_total) {
+    var ro_b = ro_report(ro_k);
+    if (ro_told == 0) {
+        if (str_len(ro_b) != 0 && str_eq(ro_b, ro_ref) == 0) { ro_short = ro_short + 1; }
+        if (ro_fin == 0 && str_eq(ro_b, ro_ref) == 0) { ro_silent = ro_silent + 1; }
+    }
+    ro_k = ro_k + 1;
+}
+assert_eq(ro_short, 0, "refused: whichever one is refused, the file is whole or it is not written");
+assert_eq(ro_silent, 0, "refused: and finish says when it is not");
+
+# The same, where the layer's own vecs have to grow: a seventeenth page, and a
+# row of seventeen columns. ro_req counts the refusable part alone.
+fn ro_wide(fail): i64 {
+    ro_fail = 0;
+    ro_n = 0;
+    var d = bayan_pdf_new_a(RO);
+    var fl = bayan_pdf_flow_new(d, A4W, A4H);
+    var i = 0;
+    while (i < 15) { bayan_pdf_flow_paragraph(fl, str_from("x")); bayan_pdf_flow_page_break(fl); i = i + 1; }
+    var t = bayan_pdf_table_new(fl, 17);
+    ro_req = 0;
+    ro_fail = fail;
+    i = 0;
+    while (i < 17) { bayan_pdf_table_cell(t, str_from("c")); i = i + 1; }
+    bayan_pdf_table_end_row(t);
+    bayan_pdf_flow_page_break(fl);
+    ro_fail = 0;
+    if (bayan_pdf_flow_finish(fl) != 0) { return 0; }
+    var b = bayan_pdf_to_bytes_a(default_alloc(), d);
+    if (pf_count(b, "(c) Tj") == 17 && bayan_pdf_flow_page_count(fl) == bayan_pdf_page_count(d)) { return 0; }
+    return 1;
+}
+assert_eq(ro_wide(0), 0, "refused: seventeen pages and seventeen columns are drawn when nothing is");
+var rw_total = ro_req;
+var rw_bad = 0;
+var rw_k = 1;
+while (rw_k <= rw_total) { rw_bad = rw_bad + ro_wide(rw_k); rw_k = rw_k + 1; }
+assert_eq(rw_bad, 0, "refused: and finish says so when any of it is missing");
+
+# What laying text out takes, it gives back: a paragraph and a row leave only
+# the page's content, whose one buffer is replaced as it grows.
+ro_req = 0;
+ro_n = 0;
+var kd = bayan_pdf_new_a(RO);
+var kf = bayan_pdf_flow_new(kd, A4W, A4H);
+bayan_pdf_flow_paragraph(kf, str_from("the first makes the page and registers the font"));
+var kt = bayan_pdf_table_new(kf, 2);
+var kb = ro_n;
+bayan_pdf_table_cell(kt, str_from("Name"));
+bayan_pdf_table_cell(kt, str_from("Value"));
+bayan_pdf_table_end_header(kt);
+var kn = ro_n;
+bayan_pdf_flow_paragraph(kf,
+  str_from("a second,\twith a tab, and long enough that it has to wrap onto another line of the column it is in"));
+assert_eq(ro_n, kn, "given back: a paragraph keeps nothing but what it drew");
+bayan_pdf_table_cell(kt, str_from("one cell"));
+bayan_pdf_table_cell(kt, str_from("and another, which wraps in its column because it is long enough to"));
+bayan_pdf_table_end_row(kt);
+assert_eq(ro_n, kn, "given back: nor does a row");
+bayan_pdf_table_cell(kt, str_from("Name"));
+bayan_pdf_table_cell(kt, str_from("Value"));
+bayan_pdf_table_end_header(kt);
+assert_eq(ro_n, kn, "given back: nor a second header, which replaces the first");
+bayan_pdf_table_end(kt);
+assert_eq(ro_n, kb + 7, "given back: nor the header, once the table has ended (the 7 are its font's and the q stack)");
+# Nor does text in a set, whose standard-14 member is shown through a run of its own.
+var ks = bayan_pdf_fontset_new_a(RO);
+bayan_pdf_fontset_add(ks, PDF_FONT_HELVETICA);
+bayan_pdf_flow_set_font(kf, ks, 11000, 14000);
+var ks_p = str_from("a run whose encoded copy and its Str stayed with the allocator");
+bayan_pdf_flow_paragraph(kf, ks_p);
+kn = ro_n;
+bayan_pdf_flow_paragraph(kf, ks_p);
+assert_eq(ro_n, kn, "given back: nor a paragraph in a font set");
+bayan_pdf_flow_set_font(kf, PDF_FONT_HELVETICA, 11000, 14000);
+bayan_pdf_flow_set_footer(kf, str_from("one"), 9000);
+kn = ro_n;
+bayan_pdf_flow_set_footer(kf, str_from("another"), 9000);
+assert_eq(ro_n, kn, "given back: nor a footer that another replaces");
+ro_req = 0;
+ro_fail = 2;
+assert_eq(bayan_pdf_flow_set_footer(kf, str_from("refused"), 9000), 0 - 1,
+  "given back: (one whose copy is refused fails)");
+ro_fail = 0;
+assert_eq(ro_n, kn, "given back: nor does that");
+# A footer's text, past the builder's first 64 bytes, at each refusal.
+fn ro_foot(): i64 {
+    var fmt = "page {page} of {pages} of a report whose footer is longer than sixty-four bytes";
+    return _pdfk_footer_text(RO, str_from(fmt), 1, 2);
+}
+ro_req = 0;
+var ft_ok = ro_foot();
+var ft_total = ro_req;
+var ft_bad = 0;
+var ft_k = 1;
+kn = ro_n;
+while (ft_k <= ft_total) {
+    ro_req = 0;
+    ro_fail = ft_k;
+    if (ro_foot() != 0 || ro_n != kn) { ft_bad = ft_bad + 1; }
+    ft_k = ft_k + 1;
+}
+ro_fail = 0;
+assert_eq(ft_bad, 0, "given back: nor a footer's text that could not be built");
+var fd = bayan_pdf_new_a(RO);
+var ff = bayan_pdf_flow_new(fd, A4W, A4H);
+bayan_pdf_flow_paragraph(ff, str_from("p"));
+bayan_pdf_flow_set_footer(ff, str_from("page {page} of {pages}"), 9000);
+kn = ro_n;
+assert_eq(bayan_pdf_flow_finish(ff), 0, "given back: finish draws one footer");
+assert_eq(ro_n, kn + 1,
+  "given back: and keeps none of its text (the 1 is the page outgrowing its builder's own 64 bytes)");
+# A constructor that cannot finish keeps nothing but, at most, the 24-byte
+# header lib/vec.cyr's vec_new_a leaves when its buffer is refused.
+fn ro_ctor(k): i64 {
+    if (k == 0) { return bayan_pdf_flow_new(kd, A4W, A4H); }
+    return bayan_pdf_table_new(kf, 2);
+}
+fn ro_held(k): i64 {
+    ro_req = 0;
+    ro_fail = 0;
+    ro_ctor(k);
+    var total = ro_req;
+    var worst = 0;
+    var i = 1;
+    while (i <= total) {
+        var before = ro_n;
+        ro_req = 0;
+        ro_fail = i;
+        if (ro_ctor(k) != 0) { return 99; }
+        if (ro_n - before > worst) { worst = ro_n - before; }
+        i = i + 1;
+    }
+    ro_fail = 0;
+    return worst;
+}
+assert_lte(ro_held(0), 1, "given back: flow_new, when it is refused");
+assert_lte(ro_held(1), 1, "given back: and table_new");
+
+# A caller that does not look at what table_new answered goes on without the table: finish and the
+# write must say so.
+var nt = bayan_pdf_new_a(RO);
+var ntf = bayan_pdf_flow_new(nt, A4W, A4H);
+bayan_pdf_flow_paragraph(ntf, str_from("Invoice"));
+ro_req = 0;
+ro_fail = 1;
+var ntt = bayan_pdf_table_new(ntf, 2);
+ro_fail = 0;
+assert_eq(ntt, 0, "refused: table_new answers 0");
+assert_eq(bayan_pdf_table_cell(ntt, str_from("lost")), 0 - 1, "refused: (a cell of no table is refused)");
+bayan_pdf_flow_paragraph(ntf, str_from("Amount due: 100.00"));
+assert_eq(bayan_pdf_flow_finish(ntf), 0 - 1, "refused: finish says the document is not whole (it answered 0)");
+assert_eq(str_len(bayan_pdf_to_bytes(nt)), 0, "refused: and it is not written");
+var nf = bayan_pdf_new_a(RO);
+ro_req = 0;
+ro_fail = 1;
+assert_eq(bayan_pdf_flow_new(nf, A4W, A4H), 0, "refused: flow_new answers 0");
+ro_fail = 0;
+assert_eq(bayan_pdf_doc_error_count(nf), 1, "refused: and records it");
 
 var r = assert_summary();
 syscall(SYS_EXIT, r);

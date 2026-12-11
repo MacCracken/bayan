@@ -43,8 +43,12 @@ Usage:
     python3 scripts/gen-toml-tree-vectors.py <outdir>               # writes <outdir>/tree.vec
     python3 scripts/gen-toml-tree-vectors.py <outdir> --gen N --seed S --no-hand
         # a differential run of N generated (and N mutated) documents from seed S
+    python3 scripts/gen-toml-tree-vectors.py --sums
+        # the rows of tests/toml_conformance.tcyr: a digest of tomllib's answers to every document
+        # of a few small grammars (1.11.3; see sums())
 """
 import datetime
+import itertools
 import os
 import random
 import struct
@@ -482,10 +486,95 @@ def string_vector_docs(path):
     return docs
 
 
+# ---------------------------------------------------------------------------
+# The exhaustive families (1.11.3), as digests
+# ---------------------------------------------------------------------------
+
+# Grammars: (what goes before, the tokens, what joins them, what goes after, the most tokens).
+PRODUCTS = {
+    "CF_DOC": ("", ["a", "=", "1", ".", "[", "]", "{", "}", ",", '"', "\n", " ", "#"], "", "", 4),
+    "CF_NUM": ("a=", ["0", "1", "9", "_", ".", "e", "+", "-", "x", "b", "o"], "", "", 4),
+    "CF_MLB": ('a="""', ['"', "\\", "\n", "\r", " ", "\t", "n", "u"], "", '"""', 5),
+    "CF_LIT": ("a='", ["'", "\n", "\r", "a", "\\", "#"], "", "'", 5),
+    "CF_STMT": ("", ["[a]", "[a.b]", "[a.b.c]", "[b]", "[[a]]", "[[a.b]]", "[[a.b.c]]", "a = 1", "a.b = 1",
+                     "a.b.c = 1", "b = 1", "b.c = 1", "b.c.d = 1", "c = 1", "a = {}", "a = []", "a = [{}]",
+                     "b = {}", "b = {c = 1}", "a = {b.c = 1}", "b = [{}]"], "\n", "\n", 3),
+    "CF_INL": ("t = {", ["a = 1", "a.b = 1", "a.b.c = 1", "b = 1", "a = {}", "a = {b = 1}", "a = []", "a = [{}]",
+                         "a.b = {}", "a.b = []", "a.b = {c.d = 1}", "b.a = 1", "a.c = 1", "a.b.d = 1"],
+               ", ", "}\n", 3),
+}
+YEARS = ["0000", "0001", "1900", "2000", "2023", "2024", "9999", "a979"]
+TIMES = ["@:30:30Z", "12:@:30Z", "12:30:@Z", "12:30:30+@:00", "12:30:30-00:@"]
+BYTES = ["a@1\n", "a@ = 1\n", "a = @1\n", "a = 1@\n", 'a = "@"\n', "a = '@'\n", 'a = """@"""\n', "a = '''@'''\n",
+         "# @\n", "a = [@1]\n", "a = {@b = 1}\n", "[@a]\n", 'a = "\\@"\n', 'a = """\\@"""\n',
+         "a = 2000-01-01@12:30:30\n", '"@" = 1\n', "a = 1e@5\n", "a = 0x@\n", "a = 0xA@\n", "a = 0o1@\n",
+         "a = 0b1@\n", "a = [1@\n]\n", "a = [@\n1]\n", 'a = "\\u004@"\n', "a = 1 @\n", "a = 12@30:30\n", "a = 12:30@30\n",
+         "a = 2000@01-01\n", "a = 2000-01@01\n", "a = 2000-01-01T12:30:30+01@00\n"]
+PREFIXES = ['a = "x\\u00e9\\U0001F600\\""\n', 'a = """\nx\\\n  y""""\n', "a = '''x'''''\n",
+            "a = 1979-05-27T07:32:00.123-07:00\n", "a = 07:32:00.5\n", "a = 0x7FFF_FFFF\n", "a = -1_000.5e-1_0\n",
+            "a = +inf\n", "a = -nan\n", "a = true\n", "a = false\n", "a = [1, [2, 3], # c\n]\n",
+            "a = {b = 1, c.d = {e = 2}}\n", "[a . \"b\" . 'c']\n", "[[a.b]]\nc = 1\r\n", '"k\\t" = true # c\r\n']
+HEX4 = "078DdEFg"
+PLANES = ["0000", "0001", "000F", "0010", "0011", "1000", "FFFF", "000g"]
+
+# Nesting by each route a container opens, `@` being 120 to 131 parts of a dotted key or, for the
+# last, as many brackets: the cap is 128, the root table counted.
+DEEP = ["x = {@ = 1}\n", "x = {a.b.c = 1, a.b.@ = 1}\n", "x = {a = {b.@ = []}}\n", "[a.b]\n[a.b.@]\n", "[[a]]\n[a.@]\n",
+        "[[@]]\n", "[[a]]\n[[a.@]]\n", "[[a]]\n[a.b]\n@ = {}\n", "[a]\nb.c = 1\nb.@ = 1\n", "[[a]]\nb = [{c.d = @}]\n"]
+
+
+def sums_rows():
+    """Yield (family, row, the row's documents): every document the family holds, in the order
+    tests/toml_conformance.tcyr builds them."""
+    for fam, (pre, toks, sep, post, most) in PRODUCTS.items():
+        for i, first in enumerate(toks):
+            yield fam, i, [(pre + sep.join((first,) + rest) + post).encode("utf-8")
+                           for n in range(most) for rest in itertools.product(toks, repeat=n)]
+    for i, y in enumerate(YEARS):
+        yield "CF_DATE", i, [f"x = {y}-{mo:02d}-{da:02d}\n".encode() for mo in range(14) for da in range(33)]
+    for i, t in enumerate(TIMES):
+        yield "CF_TIME", i, [("x = 2000-01-01T" + t.replace("@", f"{v:02d}") + "\n").encode() for v in range(100)]
+    for i, c in enumerate(BYTES):
+        a, b = c.encode().split(b"@")
+        yield "CF_BYTE", i, [a + bytes([v]) + b for v in range(256)]
+    for i, d in enumerate(HEX4):
+        yield "CF_U4", i, [('a = "\\u' + d + "".join(r) + '"\n').encode() for r in itertools.product(HEX4, repeat=3)]
+    for i, p in enumerate(PLANES):
+        yield "CF_U8", i, [('a = "\\U' + p + "".join(r) + '"\n').encode() for r in itertools.product("0D8F", repeat=4)]
+    for i in range(8):
+        yield "CF_UTF8", i, [b'a = "' + bytes([128 + i * 16 + lo, b1, b2, b3]) + b'"\n' for lo in range(16)
+                             for b1 in (0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0)
+                             for b2 in (0x41, 0x7F, 0x80, 0xBF, 0xC0) for b3 in (0x41, 0x7F, 0x80, 0xBF, 0xC0)]
+    for i, t in enumerate(PREFIXES):
+        yield "CF_PRE", i, [t.encode()[:n] for n in range(len(t) + 1)]
+    for i, t in enumerate(DEEP):
+        yield "CF_DEEP", i, [t.replace("@", "[" * n + "]" * n if t.endswith("@}]\n") else ".".join("k" * n)).encode()
+                             for n in range(120, 132)]
+
+
+def sums():
+    """Print one cf_row(family, row, documents, accepted, digest) per row. The digest is FNV-1a 64
+    over the answers in the canonical form, `E` for a refusal, a newline after each."""
+    total = 0
+    for fam, row, docs in sums_rows():
+        h, ok = 0xCBF29CE484222325, 0
+        for doc in docs:
+            want = expect(doc)
+            ok += want != "E"
+            for b in (want + "\n").encode("ascii"):
+                h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        total += len(docs)
+        print(f"cf_row({fam}, {row}, {len(docs)}, {ok}, 0x{h:016X});")
+    print(f"# {total} documents", file=sys.stderr)
+
+
 def main():
     args = sys.argv[1:]
     if not args:
         sys.exit(__doc__)
+    if args == ["--sums"]:
+        sums()
+        return
     outdir = args[0]
     ngen, seed, with_hand = 800, 1100, True
     i = 1

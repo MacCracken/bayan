@@ -1,0 +1,409 @@
+# tests/json_hardening.tcyr — the 1.11.3 audit's JSON findings (docs/audit/2026-12-10-audit.md), each
+# against the answer it replaced: a null where a pair, a key or a vec should be, a refused
+# allocation, a failed read, a pointer index that wrapped, a byte hidden behind a backslash, a stale
+# error, memory an allocator that frees never got back, and the UTF-8 check that now covers a run.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/dtoa.cyr"
+include "src/json.cyr"
+
+alloc_init();
+
+var HP[48];
+fn _ht(doc: cstring): i64 { return bayan_json_v_parse_ctx(&HP, doc, strlen(doc)); }
+fn _hflat(doc: cstring): i64 { return bayan_json_parse(str_new(doc, strlen(doc))); }
+fn _hp(v, ptr: cstring): i64 { return bayan_json_v_pointer_cstr(v, ptr, strlen(ptr)); }
+
+# --- an allocator that counts -------------------------------------------------
+# Every live block {ptr, size}, so a row can ask what a call left behind; HA_FAIL refuses the n-th
+# request after arming (0: none).
+var HA_MAX = 4096;
+var HA_P = alloc(HA_MAX * 16);
+var HA_N = 0;
+var HA_REQ = 0;
+var HA_FAIL = 0;
+var HA_BIG = 0;          # the largest request since the last arming
+var HA_BADFREE = 0;
+fn _ha_alloc(st, size): i64 {
+    HA_REQ = HA_REQ + 1;
+    if (size > HA_BIG) { HA_BIG = size; }
+    if (HA_REQ == HA_FAIL || HA_N >= HA_MAX) { return 0; }
+    var p = alloc(size);
+    if (p == 0) { return 0; }
+    store64(HA_P + HA_N * 16, p);
+    store64(HA_P + HA_N * 16 + 8, size);
+    HA_N = HA_N + 1;
+    return p;
+}
+fn _ha_realloc(st, old, os, ns): i64 { return 0; }
+fn _ha_free(st, p): i64 {
+    var i = 0;
+    while (i < HA_N) {
+        if (load64(HA_P + i * 16) == p) {
+            HA_N = HA_N - 1;
+            store64(HA_P + i * 16, load64(HA_P + HA_N * 16));
+            store64(HA_P + i * 16 + 8, load64(HA_P + HA_N * 16 + 8));
+            return 0;
+        }
+        i = i + 1;
+    }
+    HA_BADFREE = HA_BADFREE + 1;
+    return 0;
+}
+fn _ha_reset(st): i64 { HA_N = 0; return 0; }
+var HA = allocator_new(&_ha_alloc, &_ha_realloc, &_ha_free, &_ha_reset, alloc(24));
+fn _ha_arm(fail): i64 { HA_N = 0; HA_REQ = 0; HA_BIG = 0; HA_FAIL = fail; return 0; }
+fn _ha_bytes(): i64 {
+    var t = 0;
+    var i = 0;
+    while (i < HA_N) { t = t + load64(HA_P + i * 16 + 8); i = i + 1; }
+    return t;
+}
+# Live blocks of at least `size` bytes.
+fn _ha_big(size): i64 {
+    var t = 0;
+    var i = 0;
+    while (i < HA_N) { if (load64(HA_P + i * 16 + 8) >= size) { t = t + 1; } i = i + 1; }
+    return t;
+}
+var H_DEF = default_alloc();
+
+# {"k0":0, ... "k<n-1>":0 and then `tail`: past 32 keys an object's key set is a table on the heap.
+fn _hkeys(n, tail: cstring): Str {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{");
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { str_builder_add_cstr(sb, ","); }
+        str_builder_add_cstr(sb, "\"k");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, "\":0");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, tail);
+    return str_builder_build(sb);
+}
+
+test_group("json builders: null pairs, keys and values are refused, not read (1.11.3)");
+var dup = "{\"a\":1,\"a\":2}";
+assert_eq(_hflat(dup), 0, "build: a repeated key makes bayan_json_parse answer 0");
+assert_eq(bayan_json_build(_hflat(dup)), 0, "build: and bayan_json_build of that 0 is 0 (SIGSEGV)");
+var np = vec_new();
+vec_push(np, 0);
+assert_eq(bayan_json_build(np), 0, "build: a null pair");
+var nk = vec_new();
+vec_push(nk, bayan_json_pair_new(0, str_from("v")));
+assert_eq(bayan_json_build(nk), 0, "build: a null key");
+var nv = vec_new();
+vec_push(nv, bayan_json_pair_new_kind(str_from("k"), 0, JSON_K_BARE));
+assert_eq(bayan_json_build(nv), 0, "build: a null value");
+assert_eq(bayan_json_v_build(bayan_json_v_str_new(0)), 0, "v_build: a string node holding no Str");
+var nko = bayan_json_v_obj_new();
+assert_eq(bayan_json_v_obj_set(nko, 0, bayan_json_v_int_new(1)), 0 - 1, "obj_set: a null key is refused");
+assert_eq(bayan_json_v_obj_set_a(default_alloc(), nko, 0, bayan_json_v_int_new(1)), 0 - 1, "obj_set_a: the same");
+assert_eq(bayan_json_v_obj_len(nko), 0, "obj_set: and nothing is stored");
+assert_eq(bayan_json_v_obj_get_by_cstr(nko, "x"), 0, "obj_get_by_cstr: so a lookup has no null to read");
+assert_eq(str_eq_cstr(bayan_json_v_build(nko), "{}"), 1, "v_build: nor has the builder");
+var okp = vec_new();
+vec_push(okp, bayan_json_pair_new(str_from("k"), str_from("v\"w")));
+assert_eq(str_eq_cstr(bayan_json_build(okp), "{\"k\": \"v\\\"w\"}"), 1, "build: whole pairs build as before");
+
+test_group("json files: Ok always holds a vec, and a failed read is not the end of the file (1.11.3)");
+file_write_all("build/hard-dup.json", dup, strlen(dup));
+var fr_tag, fr_v = bayan_json_parse_file_r("build/hard-dup.json");
+assert_eq(is_err_result(fr_tag), 1, "parse_file_r: a repeated key is an Err (it was Ok(0))");
+assert_eq(fr_v, JsonParseErr, "parse_file_r: JsonParseErr");
+assert_eq(streq(bayan_json_last_error(), "duplicate key"), 1, "parse_file_r: last_error names it");
+assert_eq(vec_len(bayan_json_parse_file("build/hard-no-such-file.json")), 0, "parse_file: a missing file is an empty vec");
+assert_eq(streq(bayan_json_last_error(), "duplicate key"), 0, "parse_file: and no longer reports the last document's error");
+# A directory opens and its first read fails (EISDIR): the reader's one failure a test can make
+# without a debugger. The 64 KiB-in case is the same branch (the audit drove it with ptrace).
+assert_eq(_json_slurp("build"), 0, "slurp: a failed read is 0, not the bytes so far");
+
+test_group("json refusals: 'out of memory' is recorded, and parse_file_r is Err at every point (1.11.3)");
+var rf_doc = str_from("{\"alpha\":1,\"beta\":\"two\",\"gamma\":[3]}");
+_ha_arm(0);
+assert_eq(vec_len(bayan_json_parse_a(HA, rf_doc)), 3, "parse_a: three pairs");
+var rf_n = HA_REQ;
+var rf_ok = 0;
+var rf_i = 1;
+while (rf_i <= rf_n) {
+    _hflat(dup);
+    _ha_arm(rf_i);
+    if (bayan_json_parse_a(HA, rf_doc) == 0) {
+        if (streq(bayan_json_last_error(), "out of memory") == 1) { rf_ok = rf_ok + 1; }
+    }
+    rf_i = rf_i + 1;
+}
+assert_gt(rf_n, 8, "parse_a: the sweep has points");
+assert_eq(rf_ok, rf_n, "parse_a: each refused point answers 0 and says 'out of memory', not the last call's reason");
+file_write_all("build/hard-ok.json", str_data(rf_doc), str_len(rf_doc));
+_ha_arm(0);
+_default_allocator = HA;
+var rr_tag, rr_v = bayan_json_parse_file_r("build/hard-ok.json");
+_default_allocator = H_DEF;
+assert_eq(is_err_result(rr_tag), 0, "parse_file_r: reads the file");
+var rr_n = HA_REQ;
+var rr_bad = 0;
+rf_i = 1;
+while (rf_i <= rr_n) {
+    _ha_arm(rf_i);
+    _default_allocator = HA;
+    var rq_tag, rq_v = bayan_json_parse_file_r("build/hard-ok.json");
+    _default_allocator = H_DEF;
+    if (is_err_result(rq_tag) == 0) { rr_bad = rr_bad + 1; }
+    elif (rq_v != JsonIoErr) { rr_bad = rr_bad + 1; }
+    rf_i = rf_i + 1;
+}
+assert_eq(rr_bad, 0, "parse_file_r: every refused point is Err(JsonIoErr), never Ok(0)");
+_ha_arm(1);
+_default_allocator = HA;
+var rh = bayan_json_stream_handler_new(0);
+_default_allocator = H_DEF;
+assert_eq(rh, 0, "stream_handler_new: a refused handler is 0 (it was written through)");
+
+test_group("json flat: a byte behind a backslash is checked like any other (1.11.3)");
+var fb[24];
+memcpy(&fb, "{\"a\":\"x\\yz\",\"b\":1}", 18);
+fn _fb(c): i64 { store8(&fb + 8, c); return vec_len(bayan_json_parse(str_new(&fb, 18))); }
+assert_eq(_fb(0x6E), 2, "flat: \\n is text");
+assert_eq(_fb(0x01), 0, "flat: a raw 0x01 after a backslash ends the parse at its member");
+assert_eq(_fb(0xFF), 0, "flat: so does a byte that is not UTF-8");
+assert_eq(_fb(0x5C), 2, "flat: an escaped backslash does not escape what follows");
+assert_eq(_fb(0x22), 2, "flat: an escaped quote does not end the string");
+store8(&fb + 8, 0xC3); store8(&fb + 9, 0xA9);
+assert_eq(vec_len(bayan_json_parse(str_new(&fb, 18))), 2, "flat: a whole UTF-8 sequence there is text, as it was");
+
+test_group("json pointer: no index wraps, and no lookup allocates (1.11.3)");
+var pa = _ht("[10,11,12]");
+assert_eq(bayan_json_v_int(_hp(pa, "/2")), 12, "pointer: /2");
+assert_eq(_hp(pa, "/92233720368547758080"), 0, "pointer: 5 * 2^64 is not element 0");
+assert_eq(_hp(pa, "/92233720368547758081"), 0, "pointer: nor one past it element 1");
+assert_eq(_hp(pa, "/18446744073709551618"), 0, "pointer: nor 2^64 + 2 element 2");
+assert_eq(_hp(pa, "/100000000000000000"), 0, "pointer: 10^17 is past any array");
+var po = _ht("{\"a/b\":1,\"m~n\":2,\"\":3,\"~1\":4,\"/\":5,\"~\":6,\"a\":{\"a/b\":[7,8]},\"a~\":9}");
+var pu = alloc_used();
+assert_eq(bayan_json_v_int(_hp(po, "/a~1b")), 1, "pointer: ~1 is /");
+assert_eq(bayan_json_v_int(_hp(po, "/m~0n")), 2, "pointer: ~0 is ~");
+assert_eq(bayan_json_v_int(_hp(po, "/")), 3, "pointer: the empty key");
+assert_eq(bayan_json_v_int(_hp(po, "/~01")), 4, "pointer: ~01 is ~1, not /");
+assert_eq(bayan_json_v_int(_hp(po, "/~1")), 5, "pointer: ~1 alone");
+assert_eq(bayan_json_v_int(_hp(po, "/~0")), 6, "pointer: ~0 alone");
+assert_eq(bayan_json_v_int(_hp(po, "/a/a~1b/1")), 8, "pointer: below the top, through an array");
+assert_eq(_hp(po, "/a~"), 0, "pointer: a lone ~ at the end is no escape, whatever keys there are");
+assert_eq(bayan_json_v_pointer_cstr(po, "/a~0", 3), 0, "pointer: even when the byte past its length would make one");
+assert_eq(_hp(po, "/~2"), 0, "pointer: nor is ~2");
+assert_eq(_hp(po, "/m~n"), 0, "pointer: nor an unescaped ~");
+assert_eq(_hp(po, "/a/a~1b/~1"), 0, "pointer: an escape is no index");
+assert_eq(_hp(po, "/a/a~1b/2"), 0, "pointer: past the end");
+assert_eq(bayan_json_v_int(bayan_json_v_pointer(po, str_new("/a~1bc", 5))), 1, "pointer: a Str, by its length");
+assert_eq(alloc_used() - pu, 16, "pointer: 14 lookups took no heap (the 16 bytes are that Str)");
+
+test_group("json stream: the _a form takes everything from its allocator (1.11.3)");
+var sk_n = 0;
+var sk_l = 0;
+fn _sk_key(ctx, k): i64 { sk_n = sk_n + 1; sk_l = sk_l + str_len(k); return 0; }
+fn _sk_str(ctx, v): i64 { sk_l = sk_l + str_len(v); return 0; }
+var skh = bayan_json_stream_handler_new(0);
+bayan_json_stream_on(skh, JS_EV_KEY, &_sk_key);
+bayan_json_stream_on(skh, JS_EV_STRING, &_sk_str);
+var sk_doc = _hkeys(40, ",\"s\":\"text\"}");
+_ha_arm(0);
+assert_eq(bayan_json_stream_parse_opts_a(HA, str_data(sk_doc), str_len(sk_doc), skh, 0, 0), 0, "stream_a: parses");
+assert_eq(sk_n, 41, "stream_a: every key fires");
+assert_gt(HA_REQ, 80, "stream_a: through `a`");
+assert_eq(HA_BIG, 32 * 4 * 24, "stream_a: the key set's table, past 32 keys, among them");
+assert_eq(_ha_big(1024), 0, "stream_a: and gives its key set's table back");
+sk_n = 0;
+assert_eq(bayan_json_stream_parse_opts(str_data(sk_doc), str_len(sk_doc), skh, 0, 0), 0, "stream: the old entry is the same");
+assert_eq(sk_n, 41, "stream: with the same events");
+_ha_arm(3);
+assert_eq(bayan_json_stream_parse_opts_a(HA, str_data(sk_doc), str_len(sk_doc), skh, 0, 0), 0 - 1, "stream_a: a refusal is -1");
+assert_eq(streq(bayan_json_last_error(), "out of memory in string"), 1, "stream_a: by name");
+
+test_group("json: a refused document gives its key sets back (1.11.3)");
+fn _leaves(doc: Str, stream): i64 {
+    _ha_arm(0);
+    var rc = 0;
+    if (stream == 1) { rc = bayan_json_stream_parse_opts_a(HA, str_data(doc), str_len(doc), skh, 0, 0); }
+    elif (stream == 2) { rc = bayan_json_parse_a(HA, doc) - 1; }
+    else { rc = bayan_json_v_parse_ctx_a(HA, &HP, str_data(doc), str_len(doc)) - 1; }
+    if (rc != 0 - 1) { return 0 - 1; }
+    return _ha_big(1024);
+}
+var lv_i = 0;
+while (lv_i < 2) {
+    assert_eq(_leaves(_hkeys(40, ",\"k7\":1}"), lv_i), 0, "refused: a repeated key");
+    assert_eq(_leaves(_hkeys(40, ","), lv_i), 0, "refused: no key after a comma");
+    assert_eq(_leaves(_hkeys(40, ",\"z\""), lv_i), 0, "refused: the end where a colon belongs");
+    assert_eq(_leaves(_hkeys(40, ",\"z\" 1}"), lv_i), 0, "refused: a byte that is not the colon");
+    assert_eq(_leaves(_hkeys(40, ",\"z\":x}"), lv_i), 0, "refused: a bad value");
+    assert_eq(_leaves(_hkeys(40, ",\"z\":1"), lv_i), 0, "refused: the end where the object should close");
+    assert_eq(_leaves(_hkeys(40, ",\"z\":1]"), lv_i), 0, "refused: the wrong closer");
+    lv_i = lv_i + 1;
+}
+assert_eq(_leaves(_hkeys(40, ",\"k7\":1}"), 2), 0, "refused: nor does the flat parse keep its table");
+
+var fl_doc = _hkeys(40, "}");
+_ha_arm(0);
+bayan_json_parse_a(HA, fl_doc);
+var fl_n = HA_REQ;
+var fl_i = 1;
+var fl_bad = 0;
+while (fl_i <= fl_n) {
+    _ha_arm(fl_i);
+    if (bayan_json_parse_a(HA, fl_doc) != 0) { fl_bad = fl_bad + 1; }
+    fl_bad = fl_bad + _ha_big(1024);
+    fl_i = fl_i + 1;
+}
+assert_eq(fl_bad, 0, "refused: a refused allocation in the flat parse gives its table back too");
+
+test_group("json build: the builder and its buffers go back to the allocator (1.11.3)");
+var sb_doc = _hkeys(200, ",\"s\":\"text\"}");
+var sb_v = bayan_json_v_parse_buf(str_data(sb_doc), str_len(sb_doc));
+_ha_arm(0);
+var sb_s = bayan_json_v_build_a(HA, sb_v);
+assert_eq(str_eq(sb_s, sb_doc), 1, "build_a: the document");
+assert_eq(HA_N, 2, "build_a: two blocks are left, the Str and its bytes");
+assert_eq(_ha_bytes(), str_len(sb_doc) + 1 + 16, "build_a: of the result's own size");
+var sb_n = HA_REQ;
+var sb_i = 1;
+var sb_left = 0;
+var sb_zero = 0;
+while (sb_i <= sb_n) {
+    _ha_arm(sb_i);
+    if (bayan_json_v_build_a(HA, sb_v) == 0) { sb_zero = sb_zero + 1; }
+    sb_left = sb_left + HA_N;
+    sb_i = sb_i + 1;
+}
+assert_gt(sb_n, 6, "build_a: the sweep reaches the grows");
+assert_eq(sb_zero, sb_n, "build_a: every refused point is 0");
+assert_eq(sb_left, 0, "build_a: with nothing left behind");
+_ha_arm(0);
+var sb_p = bayan_json_v_build_pretty_a(HA, sb_v, 2);
+assert_eq(HA_N, 2, "build_pretty_a: the same");
+assert_eq(HA_BADFREE, 0, "json: nothing was freed twice, or that the allocator did not give");
+
+test_group("json: a parsed tree keeps no buffer a container outgrew (1.11.3)");
+# The blocks a tree is made of: a cell; a container's vec and its buffer; a pair, its key's Str and
+# bytes; a string's Str and bytes.
+fn _ht_blocks(v): i64 {
+    var n = 1;
+    var i = 0;
+    var t = bayan_json_v_tag(v);
+    if (t == JTAG_STR) { return 3; }
+    if (t == JTAG_ARR) {
+        n = 3;
+        while (i < bayan_json_v_arr_len(v)) { n = n + _ht_blocks(bayan_json_v_arr_get(v, i)); i = i + 1; }
+    }
+    if (t == JTAG_OBJ) {
+        n = 3;
+        while (i < bayan_json_v_obj_len(v)) { n = n + 3 + _ht_blocks(bayan_json_v_obj_val(v, i)); i = i + 1; }
+    }
+    return n;
+}
+var gr_doc = _hkeys(50, ",\"a\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],\"s\":\"t\"}");
+_ha_arm(0);
+var gr_v = bayan_json_v_parse_ctx_a(HA, &HP, str_data(gr_doc), str_len(gr_doc));
+assert_eq(HA_N, _ht_blocks(gr_v), "tree: every block it holds is one the tree is made of");
+
+test_group("json: a small container takes a small vec (1.11.3)");
+_ha_arm(0);
+var sc = bayan_json_v_arr_new_a(HA);
+assert_eq(_ha_bytes(), 80, "container: 24 + 24 + 4 * 8 bytes, where it took 176");
+var sc_i = 0;
+while (sc_i < 1000) { bayan_json_v_arr_push_a(HA, sc, bayan_json_v_int_new(sc_i)); sc_i = sc_i + 1; }
+var sc_bad = 0;
+sc_i = 0;
+while (sc_i < 1000) { if (bayan_json_v_int(bayan_json_v_arr_get(sc, sc_i)) != sc_i) { sc_bad = sc_bad + 1; } sc_i = sc_i + 1; }
+assert_eq(bayan_json_v_arr_len(sc), 1000, "container: and grows as before");
+assert_eq(sc_bad, 0, "container: in order");
+sc_i = 1;
+while (sc_i <= 3) {
+    _ha_arm(sc_i);
+    assert_eq(bayan_json_v_obj_new_a(HA), 0, "container: each refused allocation is 0");
+    assert_eq(HA_N, 0, "container: and leaves nothing");
+    sc_i = sc_i + 1;
+}
+
+test_group("json strings: one UTF-8 check a run gives every sequence its old answer (1.11.3)");
+# What 1.11.2's loop answered, a character at a time, for a body with no quote, backslash or control
+# byte: the offset of the first byte that starts no well-formed sequence, or n.
+fn _old_bad(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) < 128) { i = i + 1; }
+        else {
+            var k = _jp_utf8_len(p, n, i);
+            if (k == 0) { return i; }
+            i = i + k;
+        }
+    }
+    return n;
+}
+var ue: u8[4] = { 0xE2, 0x82, 0xAC, 0 };
+assert_eq(_jp_utf8_bad(&ue, 0, 3), 3, "utf8: a whole sequence");
+assert_eq(_jp_utf8_bad(&ue, 0, 2), 0, "utf8: one the run cuts is bad, whatever lies past the run");
+assert_eq(_jp_utf8_bad(&ue, 0, 1), 0, "utf8: cut after its lead");
+# Every lead from 0x7F, every second byte, four tails, at three offsets in a word, in a string long
+# enough for the word loop: [ "aaa<lead><second><t1><t2>bbbbbbbbbb" ].
+var ud[40];
+var u_bad = 0;
+var u_n = 0;
+var u_ok = 0;
+fn _u_one(off, b0, b1, b2, b3): i64 {
+    var n = off + 14;
+    memset(&ud, 0x61, 40);
+    store8(&ud, 91); store8(&ud + 1, 34);
+    var q = &ud + 2 + off;
+    store8(q, b0); store8(q + 1, b1); store8(q + 2, b2); store8(q + 3, b3);
+    store8(&ud + 2 + n, 34); store8(&ud + 3 + n, 93);
+    var want = _old_bad(&ud + 2, n);
+    var v = bayan_json_v_parse_ctx(&HP, &ud, n + 4);
+    u_n = u_n + 1;
+    if (want == n) {
+        u_ok = u_ok + 1;
+        if (v == 0) { u_bad = u_bad + 1; return 0; }
+        var s = bayan_json_v_str(bayan_json_v_arr_get(v, 0));
+        if (str_len(s) != n || memeq(str_data(s), &ud + 2, n) != 1) { u_bad = u_bad + 1; }
+        return 0;
+    }
+    if (v != 0) { u_bad = u_bad + 1; return 0; }
+    if (streq(bayan_json_state_error(&HP), "invalid UTF-8 in string") != 1) { u_bad = u_bad + 1; }
+    if (bayan_json_state_error_pos(&HP) != want + 2) { u_bad = u_bad + 1; }
+    return 0;
+}
+var u0 = 0x7F;
+while (u0 < 256) {
+    var u1 = 0x23;
+    while (u1 < 256) {
+        if (u1 != 92) {
+            _u_one(0, u0, u1, 0x80, 0xBF);
+            _u_one(3, u0, u1, 0x61, 0x80);
+            _u_one(6, u0, u1, 0x80, 0x61);
+            _u_one(7, u0, u1, 0xC2, 0x80);
+        }
+        u1 = u1 + 1;
+    }
+    u0 = u0 + 1;
+}
+assert_gt(u_n, 100000, "utf8: the sweep ran");
+assert_gt(u_ok, 3000, "utf8: with valid strings in it");
+assert_eq(u_bad, 0, "utf8: the same acceptance, value, message and offset as a character at a time");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

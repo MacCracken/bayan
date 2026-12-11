@@ -1,0 +1,1227 @@
+# pdf_text.tcyr — what 1.11.3 fixed in the PDF reader's text extraction and in the
+# embedded TrueType subsets.
+#
+# The files are built here, byte by byte, so each row shows the shape it is about.
+# A row about COST asserts on counts and heap (alloc_used), never on time: the
+# shapes below cost seconds and gigabytes through 1.11.2, and what made them cheap
+# is that the memory, the retries and the parses are bounded.
+#
+# The fonts are tests/fixtures/fonts/bayan-test-sans.ttf (scripts/gen-test-fonts.py)
+# and small ones put together by pt_font.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/pdf.cyr"
+
+alloc_init();
+
+# --- a checking allocator --------------------------------------------------------
+#
+# 32 bytes of 0xAB on each side of a block of exactly the size asked for, fresh
+# bytes 0xCD, freed bytes 0xDD, a live count, and one allocation (PA_NTH, counted
+# from 0) refused, or with PA_STICKY every one from there on.
+const PA_MAX = 40000;
+var PA_T = alloc(PA_MAX * 24);              # {ptr, size, live} each
+var PA_N = 0;
+var PA_CNT = 0;
+var PA_NTH = 0 - 1;
+var PA_STICKY = 0;
+
+fn pa_alloc(state, size): i64 {
+    var k = PA_CNT;
+    PA_CNT = PA_CNT + 1;
+    if (PA_NTH >= 0 && (k == PA_NTH || (PA_STICKY == 1 && k > PA_NTH))) { return 0; }
+    if (size <= 0) { return 0; }
+    var b = alloc(size + 64);
+    memset(b, 171, 32);
+    memset(b + 32, 205, size);
+    memset(b + 32 + size, 171, 32);
+    if (PA_N < PA_MAX) {
+        store64(PA_T + PA_N * 24, b + 32);
+        store64(PA_T + PA_N * 24 + 8, size);
+        store64(PA_T + PA_N * 24 + 16, 1);
+        PA_N = PA_N + 1;
+    }
+    return b + 32;
+}
+fn pa_free(state, p): i64 {
+    if (p == 0) { return 0; }
+    var i = PA_N - 1;
+    while (i >= 0) {
+        if (load64(PA_T + i * 24) == p) {
+            store64(PA_T + i * 24 + 16, 0);
+            memset(p, 221, load64(PA_T + i * 24 + 8));
+            return 0;
+        }
+        i = i - 1;
+    }
+    assert_eq(p, 0, "allocator: a pointer it never gave out was freed");
+    return 0;
+}
+fn pa_realloc(state, old, on, nn): i64 {
+    var p = pa_alloc(state, nn);
+    if (p == 0) { return 0; }
+    if (nn < on) { memcpy(p, old, nn); }
+    else { memcpy(p, old, on); }
+    pa_free(state, old);
+    return p;
+}
+fn pa_reset(state): i64 { return 0; }
+var PA = allocator_new(&pa_alloc, &pa_realloc, &pa_free, &pa_reset, 0);
+fn pa_clear(): i64 { PA_N = 0; PA_CNT = 0; PA_NTH = 0 - 1; PA_STICKY = 0; return 0; }
+fn pa_live(): i64 {
+    var c = 0;
+    var i = 0;
+    while (i < PA_N) { c = c + load64(PA_T + i * 24 + 16); i = i + 1; }
+    return c;
+}
+# Blocks written past either end.
+fn pa_bad(): i64 {
+    var c = 0;
+    var i = 0;
+    while (i < PA_N) {
+        var p = load64(PA_T + i * 24);
+        var n = load64(PA_T + i * 24 + 8);
+        var bad = 0;
+        var k = 0;
+        while (k < 32) {
+            if (load8(p - 32 + k) != 171 || load8(p + n + k) != 171) { bad = 1; }
+            k = k + 1;
+        }
+        c = c + bad;
+        i = i + 1;
+    }
+    return c;
+}
+
+# --- a PDF, object by object -----------------------------------------------------
+const PT_CAP = 4194304;
+var PB = alloc(PT_CAP);                     # the file so far
+var PN = 0;
+var PO = alloc(8 * 8192);                   # object offsets, by number
+var PX = 0;                                 # objects so far
+
+fn pt_put(s: cstring): i64 { var n = strlen(s); memcpy(PB + PN, s, n); PN = PN + n; return 0; }
+fn pt_str(s: Str): i64 { memcpy(PB + PN, str_data(s), str_len(s)); PN = PN + str_len(s); return 0; }
+fn pt_num(v): i64 { var b[24]; var n = fmt_int_buf(v, &b); memcpy(PB + PN, &b, n); PN = PN + n; return 0; }
+fn pt_rep(s: cstring, k): i64 { while (k > 0) { pt_put(s); k = k - 1; } return 0; }
+fn pt_open(): i64 { PN = 0; PX = 0; pt_put("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"); return 0; }
+fn pt_obj(): i64 { PX = PX + 1; store64(PO + PX * 8, PN); pt_num(PX); pt_put(" 0 obj\n"); return PX; }
+fn pt_end(): i64 { pt_put("\nendobj\n"); return 0; }
+fn pt_one(s: cstring): i64 { pt_obj(); pt_put(s); return pt_end(); }
+# A stream object: `dict` is what its dictionary holds besides /Length.
+fn pt_stream(dict: cstring, s: Str): i64 {
+    pt_obj();
+    pt_put("<< "); pt_put(dict); pt_put(" /Length "); pt_num(str_len(s)); pt_put(" >>\nstream\n");
+    pt_str(s);
+    pt_put("\nendstream");
+    return pt_end();
+}
+fn pt_close(): i64 {
+    var x = PN;
+    pt_put("xref\n0 "); pt_num(PX + 1); pt_put("\n0000000000 65535 f \n");
+    var i = 1;
+    while (i <= PX) {
+        var d = 1000000000;
+        while (d > 0) { store8(PB + PN, 48 + (load64(PO + i * 8) / d) % 10); PN = PN + 1; d = d / 10; }
+        pt_put(" 00000 n \n");
+        i = i + 1;
+    }
+    pt_put("trailer\n<< /Size "); pt_num(PX + 1);
+    pt_put(" /Root 1 0 R >>\nstartxref\n"); pt_num(x); pt_put("\n%%EOF\n");
+    return 0;
+}
+# The file, in a block of its own, parsed through `a`.
+fn pt_parse_a(a): i64 {
+    var b = alloc(PN + 8);
+    memcpy(b, PB, PN);
+    var ps[_PDF_STATE_SIZE];
+    return bayan_pdf_parse_ctx_a(a, &ps, b, PN);
+}
+fn pt_parse(): i64 { return pt_parse_a(default_alloc()); }
+# `s` repeated `k` times, with a NUL after it.
+fn pt_many(s: cstring, k): Str {
+    var n = strlen(s);
+    var b = alloc(n * k + 8);
+    var i = 0;
+    while (i < k) { memcpy(b + i * n, s, n); i = i + 1; }
+    store8(b + n * k, 0);
+    return str_new(b, n * k);
+}
+# One page: objects 1..3 are the catalog, the page tree and the page, 4 its
+# content; what `res` names starts at object 5.
+fn pt_page(res: cstring, content: Str): i64 {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_one("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pt_obj();
+    pt_put("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << ");
+    pt_put(res);
+    pt_put(" >> >>");
+    pt_end();
+    return pt_stream("", content);
+}
+# 1 when the text of `doc` is `want`.
+fn pt_text_is(doc, want: cstring): i64 { return str_eq_cstr(bayan_pdf_extract_text(doc), want); }
+fn pt_err_has(doc, needle: cstring): i64 { return str_contains_cstr(str_from(bayan_pdf_doc_error(doc)), needle); }
+
+fn pt_type0(extra: cstring): i64 {
+    pt_obj();
+    pt_put("<< /Type /Font /Subtype /Type0 /BaseFont /X /DescendantFonts [] ");
+    pt_put(extra);
+    pt_put(" >>");
+    return pt_end();
+}
+
+# The memo of `kind` on a parsed cell (src/pdf.cyr, PdfMemo), or 0; kind 0 counts them.
+fn pt_memo(o, kind): i64 {
+    var m = load64(o + 24);
+    var n = 0;
+    while (m != 0) {
+        if (load64(m) == kind) { return m; }
+        n = n + 1;
+        m = load64(m + 16);
+    }
+    if (kind == 0) { return n; }
+    return 0;
+}
+
+# ============================================================================
+test_group("CMaps: one count of codes for the whole CMap, one parse for every font that names it");
+# A block of `beginbfrange` maps 262,144 codes to two codepoints each: 24 bytes of
+# heap a code. The count restarted at each block, so four of them cost four times.
+var bf_blk = str_builder_new();
+str_builder_add_cstr(bf_blk, "4 beginbfrange ");
+str_builder_add(bf_blk, pt_many("<0000><FFFF><00200020>", 4));
+str_builder_add_cstr(bf_blk, " endbfrange\n");
+store8(load64(bf_blk) + load64(bf_blk + 8), 0);         # its bytes, as a C string
+var bf_tok = load64(bf_blk);
+var bf_doc = 0;
+fn bf_heap(blocks, fonts): i64 {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_one("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pt_obj();
+    pt_put("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources << /Font << ");
+    var i = 0;
+    while (i < fonts) { pt_put("/F"); pt_num(i); pt_put(" "); pt_num(6 + i); pt_put(" 0 R "); i = i + 1; }
+    pt_put(">> >> >>");
+    pt_end();
+    pt_stream("", str_from("BT ET"));
+    pt_stream("", pt_many(bf_tok, blocks));
+    i = 0;
+    while (i < fonts) { pt_type0("/Encoding /Identity-H /ToUnicode 5 0 R"); i = i + 1; }
+    pt_close();
+    var u = alloc_used();
+    bf_doc = pt_parse();
+    bayan_pdf_extract_text(bf_doc);
+    return alloc_used() - u;
+}
+var bf_1 = bf_heap(1, 1);
+assert_eq(bayan_pdf_doc_error_count(bf_doc), 0, "cmap: 262,144 codes are within the bound");
+assert_lt(bf_heap(4, 1), bf_1 * 2, "cmap: four blocks cost what one does");
+assert_eq(pt_err_has(bf_doc, "maps more than 262,144 codes"), 1, "cmap: and the rest is refused by name");
+bf_blk = pt_many("<0000><FFFF><00200020>", 16);
+bf_tok = str_data(bf_blk);
+memcpy(bf_tok, "beginbfrange          ", 22);       # over the first
+assert_lt(bf_heap(1, 1), bf_1 * 2, "cmap: nor does one block of fifteen ranges cost more");
+bf_tok = "4 beginbfrange <0000><FFFF><00200020> endbfrange ";
+bf_1 = bf_heap(4, 1);
+assert_lt(bf_heap(4, 4), bf_1 * 2, "cmap: four fonts naming one /ToUnicode parse it once");
+
+# `<0000> <FFFF> <0000>` is the whole CMap several libraries write for every font, and a merged file
+# has one for each of its fonts. Listed a code at a time it took 1 MiB of the document's CMap limit,
+# so the 519th font of a merged file, and every one after it, gave no text.
+test_group("CMaps: a range of whole pages is kept as a run (1.11.3)");
+var ru_a = default_alloc();
+var ru_m = 0;
+fn ru_parse(text: cstring): i64 {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_one("<< /Type /Pages /Kids [] /Count 0 >>");
+    pt_close();
+    ru_m = _pdfu_cmap_a(ru_a, pt_parse(), str_from(text));
+    return load64(ru_m + 16);
+}
+# The codepoint code `c` maps to, or 0 - 1.
+fn ru_cp(c): i64 {
+    var v = _pdfu_map_get(ru_m, c);
+    if ((v & 1) == 0) { return 0 - 1; }
+    return v / 2;
+}
+assert_eq(ru_parse("1 beginbfrange <0000> <FFFF> <0000> endbfrange"), 63488, "run: every code but the surrogates is mapped");
+assert_lt(load64(ru_m + 40), 4096, "run: in under 4 KB (it took 526 KB)");
+assert_eq(ru_cp(0), 0, "run: the first code");
+assert_eq(ru_cp(0x41), 0x41, "run: one inside the first page");
+assert_eq(ru_cp(0xD7FF), 0xD7FF, "run: the last before the surrogates");
+assert_eq(ru_cp(0xD800), 0 - 1, "run: none of those");
+assert_eq(ru_cp(0xE000), 0xE000, "run: the first after them");
+assert_eq(ru_cp(0xFFFF), 0xFFFF, "run: the last code");
+var ru_bad = 0;
+var ru_i = 0;
+ru_parse("2 beginbfrange <0010> <0452> <4E05> <0500> <07FF> <D83DDE00> endbfrange 1 beginbfchar <0155> <0041> endbfchar");
+while (ru_i < 0x900) {
+    var ru_w = 0 - 1;
+    if (ru_i >= 0x10 && ru_i <= 0x452) { ru_w = 0x4E05 + ru_i - 0x10; }
+    if (ru_i >= 0x500 && ru_i <= 0x7FF) { ru_w = 0x1F600 + ru_i - 0x500; }
+    if (ru_i == 0x155) { ru_w = 0x41; }
+    if (ru_cp(ru_i) != ru_w) { ru_bad = ru_bad + 1; }
+    ru_i = ru_i + 1;
+}
+assert_eq(ru_bad, 0, "run: ragged ends, an astral range, and a code written over a run all read as listed codes do");
+assert_eq(load64(ru_m + 16), 0x443 + 0x300, "run: and are counted once");
+ru_parse("3 beginbfchar <0105> <0031> <0107> <0032> <01FF> <0033> endbfchar 1 beginbfrange <0100> <01FF> <0400> endbfrange");
+assert_eq(ru_cp(0x105), 0x405, "run: a range over codes already listed replaces them");
+assert_eq(ru_cp(0x1FF), 0x4FF, "run: to its end");
+assert_eq(load64(ru_m + 16), 256, "run: counting each once");
+assert_eq(ru_parse("2 beginbfrange <0000> <00FF> <0100> <0000> <00FF> <0200> endbfrange"), 256, "run: one over another counts once too");
+assert_eq(ru_cp(7), 0x207, "run: and the later one stands");
+ru_parse("1 beginbfrange <0000> <01FF> <D7801234> endbfrange");
+assert_eq(ru_cp(0), 0 - 1, "run: a destination of two codepoints is a ligature, not a run");
+assert_neq(_pdfu_map_get(ru_m, 0), 0, "run: (and is mapped)");
+ru_parse("2 beginbfrange <0000> <00FF> <D760> <0100> <01FF> <DBFFDF80> endbfrange");
+assert_eq(ru_cp(0x9F), 0xD7FF, "run: a range that reaches the surrogates stops there");
+assert_eq(ru_cp(0xA0), 0 - 1, "run: code by code");
+assert_eq(ru_cp(0x17F), 0x10FFFF, "run: as one that reaches the last codepoint does");
+assert_eq(ru_cp(0x180), 0 - 1, "run: and no further");
+# The document's own bound (PdfDoc + 264): a font whose CMap is past it has none.
+pt_page("/Font << /F1 5 0 R >>", str_from("BT /F1 9 Tf <0001> Tj ET"));
+pt_type0("/Encoding /Identity-H /ToUnicode 6 0 R");
+pt_stream("", str_from("1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar"));
+pt_close();
+var bf_d = pt_parse();
+assert_eq(pt_text_is(bf_d, "A"), 1, "cmap: a small CMap reads");
+assert_eq(load64(bf_d + 264), 91 + 8 + 56 + 2048 * 2,
+  "cmap: and what it cost is counted on the document: its bytes, one code, the record and two pages");
+bf_d = pt_parse();
+store64(bf_d + 264, 536870913);
+assert_eq(str_len(bayan_pdf_extract_text(bf_d)), 0, "cmap: past 512 MiB of CMap work a document's CMaps are not read");
+assert_eq(pt_err_has(bf_d, "CMap work exceeds the per-document limit"), 1, "cmap: by name");
+
+# ============================================================================
+test_group("fonts: each font's map is kept, however many there are");
+# K pages sharing one /Font dictionary of K fonts. The map cache held 256, and past
+# it each page parsed the rest again: 300 of each took 55 MB.
+var fc_map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0001> <0040> <0041> endbfrange";
+fn fc_heap(k): i64 {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_obj();
+    pt_put("<< /Type /Pages /Resources << /Font 3 0 R >> /Count "); pt_num(k); pt_put(" /Kids [");
+    var i = 0;
+    while (i < k) { pt_num(6 + i); pt_put(" 0 R "); i = i + 1; }
+    pt_put("] >>");
+    pt_end();
+    pt_obj();
+    pt_put("<< ");
+    i = 0;
+    while (i < k) { pt_put("/G"); pt_num(i); pt_put(" "); pt_num(6 + k + i); pt_put(" 0 R "); i = i + 1; }
+    pt_put(">>");
+    pt_end();
+    pt_stream("", str_from("BT /G7 9 Tf <0001> Tj /G299 9 Tf <0002> Tj ET"));
+    pt_stream("", str_from(fc_map));
+    i = 0;
+    while (i < k) { pt_one("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>"); i = i + 1; }
+    i = 0;
+    while (i < k) { pt_type0("/Encoding /Identity-H /ToUnicode 5 0 R"); i = i + 1; }
+    pt_close();
+    var u = alloc_used();
+    bf_doc = pt_parse();
+    bayan_pdf_extract_text(bf_doc);
+    return alloc_used() - u;
+}
+var fc_1 = fc_heap(150);
+assert_lt(fc_heap(300), fc_1 * 3, "fonts: twice the pages and fonts, about twice the heap");
+assert_eq(str_eq_cstr(bayan_pdf_page_extract_text(bf_doc, bayan_pdf_page(bf_doc, 299)), "AB"), 1,
+  "fonts: the first and the last font of 300 both decode");
+
+# Nor does a `Tf` cost anything once its font has been read.
+pt_page("/Font << /F1 5 0 R >>", pt_many("/F1 1 Tf\n", 5000));
+pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X >>");
+pt_close();
+var tf_d = pt_parse();
+var tf_u = alloc_used();
+bayan_pdf_extract_text(tf_d);
+assert_lt(alloc_used() - tf_u, 16384, "fonts: 5,000 Tf of one font keep no heap");
+
+# A dictionary of 16 entries or more is searched by a sorted index, kept on it. The
+# answers are the plain search's: the first of two equal keys, no near miss.
+var fi_show = "/Fb 1 Tf (x) Tj /Fa 1 Tf (x) Tj /F 1 Tf (x) Tj /Fabc 1 Tf (x) Tj /Z1 1 Tf (x) Tj /Fab 1 Tf (x) Tj";
+fn fi_doc(n): i64 {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_one("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pt_obj();
+    pt_put("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources << /Font << ");
+    pt_put("/Fb 5 0 R /Fa 6 0 R /Fb 6 0 R ");
+    var i = 0;
+    while (i < n) { pt_put("/Z"); pt_num(i); pt_put(" 6 0 R "); i = i + 1; }
+    pt_put("/F 5 0 R /Fabc 5 0 R >> >> >>");
+    pt_end();
+    pt_stream("", str_from(fi_show));
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Differences [120 /one] >> >>");
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Differences [120 /two] >> >>");
+    pt_close();
+    return pt_parse();
+}
+fn fi_fonts(d): i64 {
+    var pd = bayan_pdf_page_dict(bayan_pdf_page(d, 0));
+    return bayan_pdf_dict_lookup(d, bayan_pdf_dict_lookup(d, pd, "Resources"), "Font");
+}
+var fi_s = fi_doc(3);
+var fi_l = fi_doc(40);
+assert_eq(pt_text_is(fi_s, "12112x"), 1, "lookup: the plain search, the first of two equal keys");
+assert_eq(pt_text_is(fi_l, "12112x"), 1, "lookup: and the index answers the same");
+assert_eq(bayan_pdf_doc_error_count(fi_l), 1, "lookup: (a font it lacks is recorded)");
+assert_eq(bayan_pdf_doc_error_count(fi_s), 1, "lookup: (by both)");
+assert_eq(load64(fi_fonts(fi_s) + 24), 0, "lookup: eight entries need no index");
+assert_neq(pt_memo(fi_fonts(fi_l), 4), 0, "lookup: forty-five are put in order once, on the dictionary");
+# Fonts nothing can decode are warned about on every page that could use them.
+fn fi_warned(n): i64 {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_one("<< /Type /Pages /Kids [3 0 R 3 0 R 3 0 R] /Count 3 /Resources << /Font 4 0 R >> >>");
+    pt_one("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>");
+    pt_obj();
+    pt_put("<< ");
+    var i = 0;
+    while (i < n) { pt_put("/Z"); pt_num(i); pt_put(" 5 0 R "); i = i + 1; }
+    pt_put(">>");
+    pt_end();
+    pt_type0("/Encoding /Identity-H");
+    pt_close();
+    var d = pt_parse();
+    bayan_pdf_extract_text(d);
+    return bayan_pdf_doc_error_count(d);
+}
+assert_eq(fi_warned(5), 15, "fonts: five such fonts, three pages");
+assert_eq(fi_warned(20), 60, "fonts: and twenty, whose dictionary is walked once");
+bayan_pdf_obj_dict_set(fi_fonts(fi_l), "Fab", bayan_pdf_obj_dict_get(fi_fonts(fi_l), "Fb"));
+assert_eq(pt_text_is(fi_l, "121121"), 1, "lookup: an entry added since is found");
+
+# ============================================================================
+test_group("malformed operands: what the scan reads again is bounded");
+# An unterminated `(` fails at the end of the stream and the scan goes on from the
+# next byte, so a page of them was read once for each.
+pt_page("/Font << >>", pt_many("(", 20000));
+pt_close();
+var mo_d = pt_parse();
+bayan_pdf_extract_text(mo_d);
+assert_lt(bayan_pdf_doc_error_count(mo_d), 1000, "retry: 20,000 open parentheses are not all tried");
+assert_lt(load64(mo_d + 200), 536870912 - 1048576, "retry: what was read again is charged as page content");
+# A number too large is found so at its end, and named by its start.
+var mo_z = pt_many("0", 20000);
+memset(str_data(mo_z) + 19960, 57, 40);
+pt_page("/Font << >>", mo_z);
+pt_close();
+mo_d = pt_parse();
+bayan_pdf_extract_text(mo_d);
+assert_lt(bayan_pdf_doc_error_count(mo_d), 1000, "retry: nor is a 20,000-digit number");
+# `[` nested past the cap: 23 KB of cells each, all kept.
+pt_page("/Font << >>", pt_many("[", 20000));
+pt_close();
+mo_d = pt_parse();
+var mo_u = alloc_used();
+bayan_pdf_extract_text(mo_d);
+assert_lt(alloc_used() - mo_u, 1048576, "retry: nested brackets keep no heap");
+assert_lt(bayan_pdf_doc_error_count(mo_d), 1000, "retry: and what they build counts as work");
+# In a CMap nothing recorded that it was given up on.
+pt_page("/Font << /F1 5 0 R >>", str_from("BT /F1 9 Tf (A) Tj ET"));
+pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /ToUnicode 6 0 R >>");
+pt_stream("", pt_many("(", 20000));
+pt_close();
+mo_d = pt_parse();
+assert_eq(pt_text_is(mo_d, "A"), 1, "retry: a CMap of open parentheses leaves the font its base encoding");
+assert_eq(pt_err_has(mo_d, "too many malformed tokens"), 1, "retry: and is given up on by name");
+# Damage a file really has is read past, as it was.
+var mo_b = str_builder_new();
+var mo_i = 0;
+while (mo_i < 40) { str_builder_add_cstr(mo_b, "BT (one) Tj ET ( <4x [ (a) "); mo_i = mo_i + 1; }
+str_builder_add_cstr(mo_b, "BT (last) Tj ET");
+pt_page("/Font << >>", str_builder_build(mo_b));
+pt_close();
+mo_d = pt_parse();
+var mo_t = bayan_pdf_extract_text(mo_d);
+assert_eq(memeq(str_data(mo_t) + str_len(mo_t) - 4, "last", 4), 1, "retry: forty broken operands do not end the page");
+assert_eq(pt_err_has(mo_d, "too many"), 0, "retry: (nor come near the bound)");
+
+# ============================================================================
+test_group("operands: a page keeps its text, not its operands");
+fn op_heap(tok: cstring, k): i64 {
+    pt_page("", pt_many(tok, k));
+    pt_close();
+    var d = pt_parse();
+    var u = alloc_used();
+    bayan_pdf_extract_text(d);
+    return (alloc_used() - u) / (strlen(tok) * k);
+}
+assert_lt(op_heap("[]", 50000), 8, "operands: a run of `[]` with no operator is dropped as it goes");
+assert_lt(op_heap("[(He)-12(llo)]TJ\n", 8000), 8, "operands: kerned text costs a few bytes a byte");
+pt_page("", pt_many("[(dropped)]q\n", 5000));
+pt_close();
+tf_d = pt_parse();
+tf_u = alloc_used();
+bayan_pdf_extract_text(tf_d);
+assert_lt(alloc_used() - tf_u, 16384, "operands: and what an operator has read is gone after it");
+# What an operator needs is still there after a large operand: the array's string,
+# and the string of `\"` under a pile of them.
+var op_b = str_builder_new();
+str_builder_add_cstr(op_b, "BT [");
+mo_i = 0;
+while (mo_i < 9000) { str_builder_add_cstr(op_b, "(ab) -500 "); mo_i = mo_i + 1; }
+str_builder_add_cstr(op_b, "(end)] TJ 1 2 (next) \" ET");
+pt_page("", str_builder_build(op_b));
+pt_close();
+var op_t = bayan_pdf_extract_text(pt_parse());
+assert_eq(str_len(op_t), 9000 * 3 + 3 + 5, "operands: a 90 KB array shows whole");
+assert_eq(memeq(str_data(op_t) + str_len(op_t) - 8, "end\nnext", 8), 1, "operands: and the run after it");
+# The newest 64 pending operands are kept.
+var op_c = str_builder_new();
+str_builder_add_cstr(op_c, "BT /F1 (gone) ");
+mo_i = 0;
+while (mo_i < 70) { str_builder_add_cstr(op_c, "1 "); mo_i = mo_i + 1; }
+str_builder_add_cstr(op_c, "' (kept) ");
+mo_i = 0;
+while (mo_i < 63) { str_builder_add_cstr(op_c, "1 "); mo_i = mo_i + 1; }
+str_builder_add_cstr(op_c, "' ET");
+pt_page("", str_builder_build(op_c));
+pt_close();
+assert_eq(pt_text_is(pt_parse(), "kept"), 1, "operands: the 64 newest are the ones an operator reads");
+
+# ============================================================================
+test_group("text: bounded by what a document may produce");
+# One code, eight codepoints past the BMP: 32 bytes of text for a byte of content.
+var tx_b = str_builder_new();
+str_builder_add_cstr(tx_b, "1 beginbfchar <41> <");
+str_builder_add(tx_b, pt_many("D83DDE00", 8));
+str_builder_add_cstr(tx_b, "> endbfchar");
+var tx_e = str_builder_build(tx_b);
+fn tx_doc(k): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "BT /F1 1 Tf (");
+    str_builder_add(sb, pt_many("A", k));
+    str_builder_add_cstr(sb, ")Tj ET");
+    pt_page("/Font << /F1 5 0 R >>", str_builder_build(sb));
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /ToUnicode 6 0 R >>");
+    pt_stream("", tx_e);
+    pt_close();
+    return pt_parse();
+}
+var tx_d = tx_doc(65536);
+var tx_u = alloc_used();
+var tx_t = bayan_pdf_extract_text(tx_d);
+assert_eq(str_len(tx_t), 65536 * 32, "text: 2 MB from 64 KB");
+assert_lt(alloc_used() - tx_u, 65536 * 64, "text: and less than twice that of heap (it was eight times)");
+assert_eq(load8(str_data(tx_t) + str_len(tx_t)), 0, "text: NUL-terminated");
+assert_eq(load64(tx_d + 256), 65536 * 32, "text: counted on the document");
+store64(tx_d + 256, 268435456 - 65536 * 32);
+assert_eq(str_len(bayan_pdf_extract_text(tx_d)), 65536 * 32, "text: 256 MiB of it is allowed");
+assert_eq(bayan_pdf_doc_error_count(tx_d), 0, "text: (with no error)");
+assert_eq(str_len(bayan_pdf_extract_text(tx_d)), 0, "text: and no more");
+assert_eq(pt_err_has(tx_d, "extracted text exceeds the per-document limit"), 1, "text: by name");
+# Short runs are counted as they are written: the page stops with what it has.
+pt_page("/Font << /F1 5 0 R >>", str_from("BT (one) Tj 0 -9 Td (two) Tj 0 -9 Td /F1 1 Tf (AA) Tj ET"));
+pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /ToUnicode 6 0 R >>");
+pt_stream("", tx_e);
+pt_close();
+tx_d = pt_parse();
+store64(tx_d + 256, 268435456 - 10);
+assert_eq(pt_text_is(tx_d, "one\ntwo"), 1, "text: a page that passes the limit keeps what came before");
+assert_eq(bayan_pdf_doc_error_count(tx_d), 1, "text: one error");
+# A font with no map of its own is counted too, 256 bytes at a time.
+var tx_w = str_builder_new();
+str_builder_add_cstr(tx_w, "BT (one) Tj 0 -9 Td (");
+str_builder_add(tx_w, pt_many("\x80", 1000));
+str_builder_add_cstr(tx_w, ") Tj ET");
+pt_page("", str_builder_build(tx_w));
+pt_close();
+tx_d = pt_parse();
+assert_eq(str_len(bayan_pdf_extract_text(tx_d)), 3 + 1 + 3000, "text: a thousand euro signs are 3,000 bytes");
+assert_eq(load64(tx_d + 256), 3003, "text: (counted)");
+store64(tx_d + 256, 268435456 - 1000);
+assert_eq(str_len(bayan_pdf_extract_text(tx_d)), 3 + 1 + 768, "text: and stop at the limit");
+assert_eq(bayan_pdf_doc_error_count(tx_d), 1, "text: with one error");
+
+# ============================================================================
+test_group("composite fonts: the code width is the encoding's");
+var cw_one = "begincodespacerange <00><FF> endcodespacerange beginbfrange <41><5A><0041> <4145><4145><0078> endbfrange";
+fn cw_text(enc: cstring, encmap: cstring): Str {
+    pt_page("/Font << /F1 5 0 R >>", str_from("BT /F1 12 Tf 20 700 Td (HEL~LO) Tj (AE) Tj ET"));
+    pt_type0(enc);
+    pt_stream("", str_from(cw_one));
+    pt_stream("/Type /CMap /CMapName /X", str_from(encmap));
+    pt_close();
+    return bayan_pdf_extract_text(pt_parse());
+}
+var cw_enc = "1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange";
+assert_eq(str_eq_cstr(cw_text("/Encoding 7 0 R /ToUnicode 6 0 R", cw_enc), "HELLOAE"), 1,
+  "width: an embedded one-byte /Encoding is read a byte at a time; a code its CMap lacks shows nothing");
+assert_eq(str_eq_cstr(cw_text("/Encoding 7 0 R /ToUnicode 6 0 R", "/CMapName /X def"), "HELLOAE"), 1,
+  "width: one that declares no codespace takes the /ToUnicode's");
+assert_eq(str_eq_cstr(cw_text("/Encoding /Identity-H /ToUnicode 6 0 R", ""), "x"), 1,
+  "width: /Identity-H is two bytes whatever the /ToUnicode declares");
+assert_eq(str_eq_cstr(cw_text("/Encoding /Identity-V /ToUnicode 6 0 R", ""), "x"), 1, "width: and /Identity-V");
+cw_enc = "1 begincodespacerange <0000> <FFFF> endcodespacerange";
+assert_eq(str_eq_cstr(cw_text("/Encoding 7 0 R /ToUnicode 6 0 R", cw_enc), "x"), 1,
+  "width: and an embedded two-byte /Encoding");
+cw_enc = "2 begincodespacerange <00> <80> <8140> <9FFC> endcodespacerange";
+assert_eq(str_eq_cstr(cw_text("/Encoding 7 0 R /ToUnicode 6 0 R", cw_enc), "x"), 1, "width: the widest of several");
+
+# ============================================================================
+test_group("glyph names: the rest of Latin Extended-A");
+fn gn_text(diff: cstring, show: cstring): Str {
+    pt_page("/Font << /F1 5 0 R >>", str_from(show));
+    pt_obj();
+    pt_put("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [");
+    pt_put(diff);
+    pt_put("] >> >>");
+    pt_end();
+    pt_close();
+    return bayan_pdf_extract_text(pt_parse());
+}
+# As TeX's T1 fonts spell them, in the Cork encoding's slots.
+assert_eq(str_eq_cstr(gn_text("160 /abreve /aogonek /cacute /ccaron /dcaron /ecaron /eogonek 187 /zdotaccent",
+      "BT /F1 9 Tf (wi\\246c, \\273e) Tj ET"), "więc, że"), 1, "names: Polish");
+assert_eq(str_eq_cstr(gn_text("165 /ecaron 176 /rcaron 178 /scaron",
+      "BT /F1 9 Tf (\\260eka, m\\245sto, \\262kola) Tj ET"), "řeka, město, škola"), 1, "names: Czech");
+assert_eq(str_eq_cstr(gn_text("174 /ohungarumlaut 182 /uhungarumlaut 167 /gbreve",
+      "BT /F1 9 Tf (es\\256, gy\\266r\\266, da\\247) Tj ET"), "eső, gyűrű, dağ"), 1, "names: Hungarian and Turkish");
+assert_eq(str_eq_cstr(gn_text("200 /scommaaccent /tcommaaccent /g43 /zz",
+      "BT /F1 9 Tf (\\310\\311\\312\\313) Tj ET"), "șţÊË"), 1, "names: Romanian, and two names nothing knows");
+# Every name 1.11.3 added, then the ends of the table and some it must not find.
+var GN = "Amacron=0100 amacron=0101 Abreve=0102 abreve=0103 Cdot=010A Cdotaccent=010A cdot=010B cdotaccent=010B Dcaron=010E dcaron=010F Dcroat=0110 Dslash=0110 dcroat=0111 dmacron=0111 Emacron=0112 emacron=0113 Ebreve=0114 ebreve=0115 Edot=0116 Edotaccent=0116 edot=0117 edotaccent=0117 Eogonek=0118 eogonek=0119 Ecaron=011A ecaron=011B Gbreve=011E gbreve=011F Gdot=0120 Gdotaccent=0120 gdot=0121 gdotaccent=0121 Gcommaaccent=0122 gcommaaccent=0123 Hbar=0126 hbar=0127 Imacron=012A imacron=012B Ibreve=012C ibreve=012D Iogonek=012E iogonek=012F Idot=0130 IJ=0132 ij=0133 Kcommaaccent=0136 kcommaaccent=0137 kgreenlandic=0138 Lcommaaccent=013B lcommaaccent=013C Lcaron=013D lcaron=013E Ldot=013F Ldotaccent=013F ldot=0140 ldotaccent=0140 Ncommaaccent=0145 ncommaaccent=0146 Ncaron=0147 ncaron=0148 napostrophe=0149 quoterightn=0149 Eng=014A eng=014B Omacron=014C omacron=014D Obreve=014E obreve=014F Odblacute=0150 Ohungarumlaut=0150 odblacute=0151 ohungarumlaut=0151 Rcommaaccent=0156 rcommaaccent=0157 Rcaron=0158 rcaron=0159 Tcommaaccent=0162 tcommaaccent=0163 Tcaron=0164 tcaron=0165 Tbar=0166 tbar=0167 Umacron=016A umacron=016B Ubreve=016C ubreve=016D Udblacute=0170 Uhungarumlaut=0170 udblacute=0171 uhungarumlaut=0171 Uogonek=0172 uogonek=0173 Zdot=017B Zdotaccent=017B zdot=017C zdotaccent=017C longs=017F slong=017F Scommaaccent=0218 scommaaccent=0219 A=0041 AE=00C6 edieresis=00EB edot=0117 ecircumflex=00EA germandbls=00DF quotesingle=0027 zcaron=017E zero=0030 A.sc=0041 zdot.alt=017C u1F600=1F600 uni0119=0119 =0000 a=0061 AA=0000 Aacut=0000 Aacutes=0000 eogone=0000 zerox=0000 zz=0000 !=0000 ~=0000 edot=0117 g43=0000 ";  #skip-lint: one literal
+var gn_at = 0;
+var gn_n = 0;
+var gn_bad = 0;
+while (load8(GN + gn_at) != 0) {
+    var gn_e = gn_at;
+    while (load8(GN + gn_e) != 61) { gn_e = gn_e + 1; }
+    var gn_v = 0;
+    var gn_h = gn_e + 1;
+    while (load8(GN + gn_h) != 32) { gn_v = gn_v * 16 + _pdfe_hexval(load8(GN + gn_h)); gn_h = gn_h + 1; }
+    if (_pdfu_glyph_cp(str_new(GN + gn_at, gn_e - gn_at)) != gn_v) { gn_bad = gn_bad + 1; }
+    gn_n = gn_n + 1;
+    gn_at = gn_h + 1;
+}
+assert_eq(gn_n, 125, "names: a hundred added, and the edges of the table");
+assert_eq(gn_bad, 0, "names: each answers the Adobe Glyph List's codepoint, or 0");
+# An array of names is placed once, however many fonts share it.
+pt_page("/Font << /F1 5 0 R /F2 6 0 R >>", str_from("BT /F1 9 Tf (A) Tj /F2 9 Tf (A) Tj ET"));
+pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Differences 7 0 R >> >>");
+pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /Y /Encoding << /Differences 7 0 R >> >>");
+pt_one("[65 /eogonek]");
+pt_close();
+var gn_d = pt_parse();
+assert_eq(pt_text_is(gn_d, "ęę"), 1, "names: a /Differences two fonts share reads in both");
+assert_eq(pt_memo(bayan_pdf_obj(gn_d, 7), 0), 1, "names: and its table is made once and kept on the array");
+
+# ============================================================================
+test_group("Form XObjects: text in one is not read, and the page says so");
+var fo_im = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+pt_page("/XObject << /Fm0 5 0 R /Im0 6 0 R >>", str_from("q /Im0 Do Q BT (page) Tj ET q /Fm0 Do Q q /Fm0 Do Q"));
+pt_stream("/Type /XObject /Subtype /Form /BBox [0 0 595 842]", str_from("BT (inside the form) Tj ET"));
+pt_stream(fo_im, str_from("x"));
+pt_close();
+var fo_d = pt_parse();
+assert_eq(pt_text_is(fo_d, "page"), 1, "form: the page's own text is read");
+assert_eq(bayan_pdf_doc_error_count(fo_d), 1, "form: one warning, though it is drawn twice");
+assert_eq(pt_err_has(fo_d, "Form XObject"), 1, "form: naming what was not read");
+pt_page("/XObject << /Im0 5 0 R >>", str_from("q /Im0 Do Q /Nope Do Do"));
+pt_stream(fo_im, str_from("x"));
+pt_close();
+fo_d = pt_parse();
+bayan_pdf_extract_text(fo_d);
+assert_eq(bayan_pdf_doc_error_count(fo_d), 0, "form: an image, a name the page lacks and a bare Do are not one");
+# What tells them apart is read off the dictionary's bytes: the XObject is not resolved, so one whose
+# own data is damaged costs the page nothing.
+fn fo_kind(dict: cstring): i64 {
+    pt_page("/XObject << /X 5 0 R >>", str_from("BT (page) Tj ET /X Do"));
+    pt_one(dict);
+    pt_close();
+    var d = pt_parse();
+    if (str_eq_cstr(bayan_pdf_extract_text(d), "page") != 1) { return 0 - 1; }
+    return bayan_pdf_doc_error_count(d);
+}
+assert_eq(fo_kind("<< /Subtype /Form >>"), 1, "form: /Subtype /Form is one");
+assert_eq(fo_kind("<</A<</Subtype/Image>>/B[/Subtype/Image]/C(\\)>>/Subtype /Image())/D<3E3E>%>>\n/Subtype/Form>>"), 1,
+  "form: whatever comes before the key");
+assert_eq(fo_kind("<</A<</Subtype/Form>>/B[/Subtype/Form]/C(/Subtype/Form)/Subtype/Image>>"), 0, "form: and only the key at the top counts");
+assert_eq(fo_kind("<< /Subtype /FormX >>"), 0, "form: a longer name is not it");
+assert_eq(fo_kind("<< /Subtype"), 0, "form: nor a dictionary that ends there");
+assert_eq(fo_kind("<< /Subtype /Image /Length 99999 >> stream\nxx"), 0, "form: an image whose /Length is wrong puts no error on the page");
+# A warning gives the message up to the first error, which is why the text is short.
+pt_open();
+pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+pt_one("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>");
+pt_one("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources << /XObject << /X 5 0 R >> >> >>");
+pt_stream("", str_from("BT (one) Tj ET /X Do"));
+pt_one("<< /Subtype /Form >>");
+pt_one("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 7 0 R >>");
+pt_stream("/Filter /ASCIIHexDecode", str_from("damaged"));
+pt_close();
+fo_d = pt_parse();
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(fo_d), "one\n"), 1, "form: (the second page cannot be read)");
+assert_eq(bayan_pdf_doc_error_count(fo_d), 2, "form: a warning and an error");
+assert_eq(pt_err_has(fo_d, "ASCIIHex"), 1, "form: and the message is the error's");
+
+# ============================================================================
+test_group("extraction: a refused allocation is an error, never a shorter text");
+var oo_map = "begincodespacerange <0000><FFFF> endcodespacerange beginbfchar <0001><0041><0002><00660069> endbfchar";
+fn oo_file(): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "BT (first run) Tj 0 -14 Td [(ke) -200 (rned, and long enough to make the output ) ");
+    str_builder_add_cstr(sb, "(builder grow past its first block)] TJ /F2 12 Tf <00010002> Tj ");
+    str_builder_add_cstr(sb, "/F3 12 Tf (A) Tj /F1 12 Tf ");
+    str_builder_add_cstr(sb, "0 -14 Td (a second line, as long again as that one, so that ");
+    str_builder_add_cstr(sb, "it has to grow once more) Tj ");
+    str_builder_add_cstr(sb, "0 -14 Td (last \\200 line) Tj ET");
+    pt_page("/Font << /F1 5 0 R /F2 6 0 R /F3 8 0 R >>", str_builder_build(sb));
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    pt_type0("/Encoding /Identity-H /ToUnicode 7 0 R");
+    pt_stream("", str_from(oo_map));
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Differences [65 /eogonek] >> >>");
+    return pt_close();
+}
+oo_file();
+var oo_w = str_builder_new();
+str_builder_add_cstr(oo_w, "first run\nke rned, and long enough to make the output ");
+str_builder_add_cstr(oo_w, "builder grow past its first blockAfię\n");
+str_builder_add_cstr(oo_w, "a second line, as long again as that one, so that it has to grow once more\nlast € line");
+str_builder_putc(oo_w, 0);
+var OO_WANT = load64(oo_w);
+assert_eq(pt_text_is(pt_parse(), OO_WANT), 1, "oom: the text, with nothing refused");
+# Refuse each allocation of the extraction in turn: alone, then with every later
+# one. `own` 1 puts the document on the refusing allocator too.
+fn oo_sweep(own, sticky, what: cstring): i64 {
+    var silent = 0;
+    var part = 0;
+    var refused = 0;
+    var k = 0;
+    while (k < 400) {
+        pa_clear();
+        var d = 0;
+        if (own == 1) { d = pt_parse_a(PA); }
+        else { d = pt_parse(); }
+        var pg = bayan_pdf_page(d, 0);
+        # The objects are the parser's allocations, not this sweep's.
+        var o = 1;
+        while (o <= 8) { bayan_pdf_obj(d, o); o = o + 1; }
+        var live = pa_live();
+        PA_CNT = 0; PA_NTH = k; PA_STICKY = sticky;
+        var t = 0;
+        if (k % 2 == 0) { t = bayan_pdf_page_extract_text_a(PA, d, pg); }
+        else { t = bayan_pdf_extract_text_a(PA, d); }
+        var did = 0;
+        if (PA_CNT > k) { did = 1; }
+        PA_NTH = 0 - 1;
+        if (did == 0) { break; }
+        refused = refused + 1;
+        if (t == 0) { silent = silent + 1; }
+        elif (str_eq_cstr(t, OO_WANT) == 0) {
+            if (bayan_pdf_doc_error_count(d) == 0) { silent = silent + 1; }
+            if (str_len(t) != 0) { part = part + 1; }
+            if (own == 0 && pa_live() != live) { part = part + 1000; }
+        }
+        if (pa_bad() != 0) { part = part + 100000; }
+        k = k + 1;
+    }
+    assert_gt(refused, 2, what);
+    assert_eq(silent, 0, "oom: no wrong text without an error, and never 0");
+    assert_eq(part, 0, "oom: no part of a text, and what was taken is given back");
+    return refused;
+}
+pa_clear();
+assert_eq(str_eq_cstr(bayan_pdf_extract_text_a(PA, pt_parse()), OO_WANT), 1, "oom: through an allocator that frees");
+assert_eq(pa_live(), 2, "oom: which is left with the text and its Str");
+# The join of a /Contents array is the caller's, and goes back too.
+pt_open();
+pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+pt_one("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+pt_one("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents [4 0 R 5 0 R 4 0 R] >>");
+pt_stream("", str_from("BT (ab) Tj ET"));
+pt_stream("", str_from("BT (cd) Tj ET"));
+pt_close();
+pa_clear();
+assert_eq(str_eq_cstr(bayan_pdf_extract_text_a(PA, pt_parse()), "ab\ncd\nab"), 1, "oom: a page of three streams");
+assert_eq(pa_live(), 2, "oom: leaves no more than a page of one");
+oo_file();
+oo_sweep(0, 0, "oom: the caller's allocations, one at a time");
+oo_sweep(0, 1, "oom: and every one from there on");
+assert_gt(oo_sweep(1, 0, "oom: the document's allocations too"), 12, "oom: (more of them)");
+oo_sweep(1, 1, "oom: and every one from there on");
+
+# --- a TrueType font, table by table ----------------------------------------------
+var FB = 0;                                 # the font being written
+var FN = 0;
+fn pf_16(v): i64 { store8(FB + FN, (v / 256) & 255); store8(FB + FN + 1, v & 255); FN = FN + 2; return 0; }
+fn pf_32(v): i64 { pf_16((v / 65536) & 65535); return pf_16(v & 65535); }
+fn pf_zero(n): i64 { memset(FB + FN, 0, n); FN = FN + n; return 0; }
+# A simple outline (a square) padded to `n` bytes.
+fn pf_box(n): Str {
+    var b = alloc(n + 8);
+    memset(b, 0, n);
+    store8(b + 1, 1);                       # one contour
+    store8(b + 11, 3);                      # its last point
+    memset(b + 14, 1, 4);                   # four on-curve points
+    store8(b + 18, 1);
+    return str_new(b, n);
+}
+# A composite of `k` copies of glyph `g`.
+fn pf_comp(g, k): Str {
+    var b = alloc(10 + k * 6 + 8);
+    memset(b, 0, 10 + k * 6);
+    store8(b, 255); store8(b + 1, 255);     # -1 contours
+    var i = 0;
+    while (i < k) {
+        if (i + 1 < k) { store8(b + 10 + i * 6 + 1, 32); }        # MORE_COMPONENTS
+        store8(b + 10 + i * 6 + 2, g / 256);
+        store8(b + 10 + i * 6 + 3, g & 255);
+        i = i + 1;
+    }
+    return str_new(b, 10 + k * 6);
+}
+fn pf_tab(k, tag: cstring, at): i64 {
+    memcpy(FB + 12 + k * 16, tag, 4);
+    var end = FN;
+    FN = 12 + k * 16 + 4;
+    pf_32(0); pf_32(at); pf_32(end - at);
+    FN = end;
+    while (FN % 4 != 0) { store8(FB + FN, 0); FN = FN + 1; }
+    return 0;
+}
+# A font of the outlines in `gl` whose format 12 cmap is `gr`, {first, last,
+# glyph} each; `name` a whole name table, or 0. The first PF_OVER of cvt, fpgm
+# and prep are laid over the whole file.
+var PF_OVER = 0;
+fn pt_font(gl, gr, name: Str): Str {
+    var ng = vec_len(gl);
+    var sz = 4096 + ng * 8 + vec_len(gr) * 4;
+    var i = 0;
+    while (i < ng) { sz = sz + str_len(vec_get(gl, i)) + 4; i = i + 1; }
+    if (name != 0) { sz = sz + str_len(name); }
+    FB = alloc(sz);
+    memset(FB, 0, 256);
+    FN = 0;
+    var nt = 7 + PF_OVER;
+    if (name != 0) { nt = nt + 1; }
+    pf_32(65536); pf_16(nt); pf_16(0); pf_16(0); pf_16(0);
+    FN = 12 + nt * 16;
+    var at = FN;
+    pf_16(0); pf_16(1); pf_16(3); pf_16(10); pf_32(12);
+    var groups = vec_len(gr) / 3;
+    pf_16(12); pf_16(0); pf_32(16 + groups * 12); pf_32(0); pf_32(groups);
+    i = 0;
+    while (i < vec_len(gr)) { pf_32(vec_get(gr, i)); i = i + 1; }
+    pf_tab(0, "cmap", at);
+    at = FN;
+    var loca = alloc(ng * 8 + 16);
+    i = 0;
+    while (i < ng) {
+        store64(loca + i * 8, FN - at);
+        memcpy(FB + FN, str_data(vec_get(gl, i)), str_len(vec_get(gl, i)));
+        FN = FN + str_len(vec_get(gl, i));
+        while (FN % 4 != 0) { store8(FB + FN, 0); FN = FN + 1; }
+        i = i + 1;
+    }
+    store64(loca + ng * 8, FN - at);
+    pf_tab(1, "glyf", at);
+    at = FN;
+    pf_32(65536); pf_32(0); pf_32(0); pf_32(1594834165); pf_16(0); pf_16(1000);
+    pf_zero(16); pf_16(0); pf_16(0); pf_16(1000); pf_16(800);
+    pf_zero(6); pf_16(1); pf_16(0);
+    pf_tab(2, "head", at);
+    at = FN;
+    pf_32(65536); pf_16(800); pf_16(65336); pf_zero(26); pf_16(1);
+    pf_tab(3, "hhea", at);
+    at = FN;
+    pf_16(600); pf_zero(ng * 2);
+    pf_tab(4, "hmtx", at);
+    at = FN;
+    i = 0;
+    while (i <= ng) { pf_32(load64(loca + i * 8)); i = i + 1; }
+    pf_tab(5, "loca", at);
+    at = FN;
+    pf_32(65536); pf_16(ng); pf_zero(26);
+    pf_tab(6, "maxp", at);
+    if (name != 0) {
+        at = FN;
+        memcpy(FB + FN, str_data(name), str_len(name));
+        FN = FN + str_len(name);
+        pf_tab(7 + PF_OVER, "name", at);
+    }
+    at = FN;
+    i = 0;
+    while (i < PF_OVER) {
+        memcpy(FB + 12 + (7 + i) * 16, "cvt fpgmprep" + i * 4, 4);
+        FN = 12 + (7 + i) * 16 + 8;
+        pf_32(0); pf_32(at);
+        i = i + 1;
+    }
+    FN = at;
+    return str_new(FB, FN);
+}
+fn pf_load(gl, gr): i64 { return bayan_pdf_ttf_load(pt_font(gl, gr, 0)); }
+fn pf_group(gr, first, last, g): i64 { vec_push(gr, first); vec_push(gr, last); return vec_push(gr, g); }
+fn pf_page(doc): i64 { return bayan_pdf_add_page(doc, 595000, 842000); }
+fn pf_at(pg, f, y, s: Str): i64 { return bayan_pdf_text_at(pg, f, 12000, 20000, y, s); }
+
+# The CIDFontType2 dictionary of the first Type0 font in a written document.
+fn pf_cidfont(d): i64 {
+    var t0 = bayan_pdf_resolve(d, bayan_pdf_obj_dict_value(fi_fonts(d), 0));
+    var df = bayan_pdf_dict_lookup(d, t0, "DescendantFonts");
+    return bayan_pdf_resolve(d, bayan_pdf_obj_array_get(df, 0));
+}
+fn pf_program(d): Str {
+    var desc = bayan_pdf_dict_lookup(d, pf_cidfont(d), "FontDescriptor");
+    return bayan_pdf_stream_data(d, bayan_pdf_dict_lookup(d, desc, "FontFile2"));
+}
+fn pf_u16(p, o): i64 { return load8(p + o) * 256 + load8(p + o + 1); }
+# numGlyphs of a subset program: its maxp, found in the directory.
+fn pf_ng(prog: Str): i64 {
+    var p = str_data(prog);
+    var i = 0;
+    while (i < pf_u16(p, 4)) {
+        if (memeq(p + 12 + i * 16, "maxp", 4) == 1) {
+            return pf_u16(p, pf_u16(p, 12 + i * 16 + 8) * 65536 + pf_u16(p, 12 + i * 16 + 10) + 4);
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+var SANS_N: i64[1];
+var SANS_P = file_read_whole("tests/fixtures/fonts/bayan-test-sans.ttf", &SANS_N);
+var SANS_B = str_new(SANS_P, load64(&SANS_N));
+var SANS = bayan_pdf_ttf_load(SANS_B);
+assert_neq(SANS, 0, "fonts: the fixture loads");
+
+# ============================================================================
+test_group("subsets: codepoints that share a glyph share its outline");
+# The fixture maps U+002D and U+2010 to one glyph. Each has a number of its own in
+# the content stream and the /ToUnicode, and /CIDToGIDMap sends both to one outline.
+var sh_w = bayan_pdf_new();
+var sh_p = pf_page(sh_w);
+assert_eq(pf_at(sh_p, SANS, 700000, str_from("a‐b-cé")), 0, "share: both hyphens are shown");
+var sh_d = bayan_pdf_parse(bayan_pdf_to_bytes(sh_w));
+assert_eq(pt_text_is(sh_d, "a‐b-cé"), 1, "share: and each extracts as itself");
+var sh_m = bayan_pdf_dict_lookup(sh_d, pf_cidfont(sh_d), "CIDToGIDMap");
+assert_eq(bayan_pdf_obj_is_stream(sh_m), true, "share: the font has a /CIDToGIDMap stream");
+var sh_b = bayan_pdf_stream_data(sh_d, sh_m);
+# .notdef, a, U+2010, b, U+002D, c, é, and é's two components: e, the acute.
+assert_eq(str_len(sh_b), 9 * 2, "share: two bytes for each of nine CIDs");
+assert_eq(pf_u16(str_data(sh_b), 4), pf_u16(str_data(sh_b), 8), "share: the two hyphens' CIDs name one glyph");
+assert_eq(pf_u16(str_data(sh_b), 4), 2, "share: (the second)");
+assert_eq(pf_u16(str_data(sh_b), 16), 7, "share: and the ones after it close up");
+var sh_g = pf_program(sh_d);
+assert_eq(pf_ng(sh_g), 8, "share: the program holds eight outlines");
+assert_eq(bayan_pdf_obj_array_len(bayan_pdf_obj_array_get(bayan_pdf_dict_lookup(sh_d, pf_cidfont(sh_d), "W"), 1)), 9,
+  "share: and /W a width for each CID");
+# é's components are renamed to the program's numbers, not the CIDs.
+var sh_gp = str_data(sh_g);
+var sh_i = 0;
+var sh_glyf = 0;
+var sh_loca = 0;
+while (sh_i < pf_u16(sh_gp, 4)) {
+    var sh_o = pf_u16(sh_gp, 12 + sh_i * 16 + 8) * 65536 + pf_u16(sh_gp, 12 + sh_i * 16 + 10);
+    if (memeq(sh_gp + 12 + sh_i * 16, "glyf", 4) == 1) { sh_glyf = sh_o; }
+    if (memeq(sh_gp + 12 + sh_i * 16, "loca", 4) == 1) { sh_loca = sh_o; }
+    sh_i = sh_i + 1;
+}
+var sh_e = sh_glyf + pf_u16(sh_gp, sh_loca + 5 * 4) * 65536 + pf_u16(sh_gp, sh_loca + 5 * 4 + 2);
+assert_eq(pf_u16(sh_gp, sh_e), 65535, "share: e-acute is glyph 5, a composite");
+assert_eq(pf_u16(sh_gp, sh_e + 12), 6, "share: of glyph 6");
+assert_eq(pf_u16(sh_gp, sh_e + 20), 7, "share: and glyph 7");
+# With no sharing the map stays the name it was.
+sh_w = bayan_pdf_new();
+pf_at(pf_page(sh_w), SANS, 700000, str_from("abcé"));
+sh_d = bayan_pdf_parse(bayan_pdf_to_bytes(sh_w));
+assert_eq(bayan_pdf_obj_name_eq(bayan_pdf_dict_lookup(sh_d, pf_cidfont(sh_d), "CIDToGIDMap"), "Identity"), true,
+  "share: /Identity when no glyph is shared");
+# 94 letters on one 50 KB outline wrote a 4.7 MB file.
+var sb_gl = vec_new();
+vec_push(sb_gl, pf_box(40)); vec_push(sb_gl, pf_box(50000));
+var sb_gr = vec_new();
+var sb_i = 33;
+while (sb_i < 127) { pf_group(sb_gr, sb_i, sb_i, 1); sb_i = sb_i + 1; }
+var sb_t = alloc(95);
+sb_i = 0;
+while (sb_i < 94) { store8(sb_t + sb_i, 33 + sb_i); sb_i = sb_i + 1; }
+store8(sb_t + 94, 0);
+var sb_f = pf_load(sb_gl, sb_gr);
+sh_w = bayan_pdf_new();
+assert_eq(pf_at(pf_page(sh_w), sb_f, 700000, str_new(sb_t, 94)), 0, "share: 94 letters on one glyph");
+var sb_o = bayan_pdf_to_bytes(sh_w);
+assert_lt(str_len(sb_o), 60000, "share: are one outline in the file");
+assert_eq(pt_text_is(bayan_pdf_parse(sb_o), sb_t), 1, "share: and 94 letters in its text");
+# The document counts the shared ones; it does not list them to search.
+assert_eq(load64(_pdft_emb_of(sh_w, sb_f) + 40), 93, "share: 93 of them share");
+# The tables a subset copies whole may all be laid over one 1.2 MB file.
+var ov_gl = vec_new();
+vec_push(ov_gl, pf_box(40)); vec_push(ov_gl, pf_box(40)); vec_push(ov_gl, pf_box(1200000));
+PF_OVER = 1;
+var ov_f = pf_load(ov_gl, sb_gr);
+assert_neq(ov_f, 0, "bound: a font whose cvt is the whole file loads");
+sh_w = bayan_pdf_new();
+pf_at(pf_page(sh_w), ov_f, 700000, str_from("A"));
+assert_gt(str_len(bayan_pdf_to_bytes(sh_w)), 1200000, "bound: and its subset, about the size of the font, is written");
+PF_OVER = 3;
+ov_f = pf_load(ov_gl, sb_gr);
+PF_OVER = 0;
+sh_w = bayan_pdf_new();
+pf_at(pf_page(sh_w), ov_f, 700000, str_from("A"));
+assert_eq(str_len(bayan_pdf_to_bytes(sh_w)), 0, "bound: a subset past twice the font is not");
+assert_eq(pt_err_has(sh_w, "larger than twice the font"), 1, "bound: by name");
+
+# ============================================================================
+test_group("subsets: an outline is checked once, with the bounds it had");
+# 63 copies of 63 boxes visit 4,033 glyphs, and were walked for every letter. The
+# verdict is kept: the same bytes, damaged after the first use, are not read again.
+var vs_gl = vec_new();
+vec_push(vs_gl, pf_box(40)); vec_push(vs_gl, pf_box(40));
+vec_push(vs_gl, pf_comp(1, 63)); vec_push(vs_gl, pf_comp(2, 63));       # 1 + 63 * 64 = 4,033
+vec_push(vs_gl, pf_comp(1, 64)); vec_push(vs_gl, pf_comp(4, 63));       # 1 + 63 * 65 = 4,096
+vec_push(vs_gl, pf_comp(4, 64));                                        # 1 + 64 * 65 = 4,161
+vec_push(vs_gl, pf_comp(1, 1));                                         # 7: two levels
+var vs_i = 0;
+while (vs_i < 8) { vec_push(vs_gl, pf_comp(7 + vs_i, 1)); vs_i = vs_i + 1; }   # 8..15: three to ten
+vec_push(vs_gl, pf_comp(17, 1)); vec_push(vs_gl, pf_comp(16, 1));       # 16, 17: each other
+vec_push(vs_gl, pf_comp(99, 1));                                        # 18: no such glyph
+vec_push(vs_gl, pf_comp(14, 2));                                        # 19: nine levels under it
+vec_push(vs_gl, pf_comp(1, 5000));                                      # 20
+vs_i = 0;
+while (vs_i < 20) {                                                     # 21..40: eleven to thirty
+    if (vs_i == 0) { vec_push(vs_gl, pf_comp(15, 1)); }
+    else { vec_push(vs_gl, pf_comp(20 + vs_i, 1)); }
+    vs_i = vs_i + 1;
+}
+var vs_gr = vec_new();
+pf_group(vs_gr, 65, 85, 1);                                             # A..U: glyphs 1..21
+var vs_s = pt_font(vs_gl, vs_gr, 0);
+var vs_f = bayan_pdf_ttf_load(vs_s);
+fn vs_ok(g): i64 { var b = _PDF_TT_MAX_VISIT; return _pdft_glyph_ok(vs_f, g, 0, &b); }
+assert_eq(vs_ok(3), 1, "outline: 4,033 glyphs in a tree");
+assert_eq(vs_ok(5), 1, "outline: 4,096 are the most");
+assert_eq(vs_ok(6), 0, "outline: 4,161 are refused");
+assert_eq(vs_ok(20), 0, "outline: and so are 5,000 parts");
+assert_eq(vs_ok(19), 0, "outline: ten levels are refused");
+assert_eq(vs_ok(15), 0, "outline: however they are reached");
+assert_eq(vs_ok(14), 1, "outline: and the nine under them are not blamed for it");
+assert_eq(vs_ok(16), 0, "outline: a cycle is refused");
+assert_eq(vs_ok(17), 0, "outline: from either end");
+assert_eq(vs_ok(18), 0, "outline: and a part the font lacks");
+assert_eq(vs_ok(1), 1, "outline: a plain glyph is sound");
+# From the bottom up, each resting on what was found of the one below: the same.
+vs_f = bayan_pdf_ttf_load(vs_s);
+vs_i = 7;
+while (vs_i < 15 && vs_ok(vs_i) == 1) { vs_i = vs_i + 1; }
+assert_eq(vs_i, 15, "outline: two to nine levels, one by one");
+if (vs_ok(15) == 0) { vs_i = 21; }
+while (vs_i > 20 && vs_i <= 40 && vs_ok(vs_i) == 0) { vs_i = vs_i + 1; }
+assert_eq(vs_i, 41, "outline: and ten to thirty are refused");
+var vs_w = bayan_pdf_new();
+assert_eq(pf_at(pf_page(vs_w), vs_f, 700000, str_from("CC")), 0, "outline: a run of the nested glyph is shown");
+var vs_j = 0;
+var vs_bytes = str_data(vs_s);
+while (vs_j + 8 < str_len(vs_s)) {
+    # Every component that names glyph 2 (the inner composite) now names 999.
+    if (pf_u16(vs_bytes, vs_j) == 32 && pf_u16(vs_bytes, vs_j + 2) == 2) {
+        store8(vs_bytes + vs_j + 2, 3);
+        store8(vs_bytes + vs_j + 3, 231);
+    }
+    vs_j = vs_j + 2;
+}
+assert_eq(pf_at(pf_page(bayan_pdf_new()), vs_f, 700000, str_from("CC")), 0,
+  "outline: another document does not check it again");
+assert_eq(pf_at(pf_page(bayan_pdf_new()), bayan_pdf_ttf_load(vs_s), 700000, str_from("C")), 0 - 1,
+  "outline: (the damage is real: a new load refuses it)");
+
+# ============================================================================
+test_group("fonts: the PostScript name is looked for within a bound");
+# Records of 65,535 bytes may all name the same ones. `k` of them hold nothing a
+# name may, and the record after them holds one.
+fn pn_name(k, each, cp): Str {
+    var gl = vec_new();
+    vec_push(gl, pf_box(40)); vec_push(gl, pf_box(40));
+    var gr = vec_new();
+    pf_group(gr, 65, 65, 1);
+    var n = 6 + (k + 1) * 12 + 65600;
+    FB = alloc(n); FN = 0;
+    memset(FB, 0, n);
+    pf_16(0); pf_16(k + 1); pf_16(6 + (k + 1) * 12);
+    var i = 0;
+    while (i < k) { pf_16(1); pf_16(0); pf_16(0); pf_16(6); pf_16(each); pf_16(0); i = i + 1; }
+    pf_16(1); pf_16(0); pf_16(0); pf_16(6); pf_16(4); pf_16(65535);
+    memcpy(FB + 6 + (k + 1) * 12 + 65535, "Late", 4);
+    var f = bayan_pdf_ttf_load(pt_font(gl, gr, str_new(FB, n)));
+    return load64(f + 152);
+}
+assert_eq(str_eq_cstr(pn_name(0, 0, 0), "Late"), 1, "name: the first record that holds one");
+assert_eq(str_eq_cstr(pn_name(20, 1000, 0), "Late"), 1, "name: records that hold none are passed over");
+assert_eq(str_eq_cstr(pn_name(1000, 65535, 0), "BayanFont"), 1, "name: but not a thousand of 64 KB each");
+
+# ============================================================================
+test_group("fonts: U+0000 is not a character to show");
+var nu_gl = vec_new();
+vec_push(nu_gl, pf_box(40)); vec_push(nu_gl, pf_box(40)); vec_push(nu_gl, pf_box(40));
+var nu_gr = vec_new();
+pf_group(nu_gr, 0, 1, 1); pf_group(nu_gr, 65, 66, 1);
+var nu_f = pf_load(nu_gl, nu_gr);
+assert_eq(bayan_pdf_font_has(nu_f, 0), false, "nul: no font has it, though this cmap maps it");
+assert_eq(bayan_pdf_font_has(nu_f, 1), true, "nul: (and U+0001, which it has)");
+assert_eq(bayan_pdf_measure(nu_f, 1000, str_new("A\x00B", 3)), 0 - 1, "nul: a run that holds one has no width");
+var nu_w = bayan_pdf_new();
+assert_eq(pf_at(pf_page(nu_w), nu_f, 700000, str_new("A\x00B", 3)), 0 - 1, "nul: and is refused");
+assert_eq(pt_err_has(nu_w, "U+0000 has no glyph"), 1, "nul: by name");
+
+# ============================================================================
+test_group("fonts: a refused load gives back what it took");
+fn rl_sweep(sticky): i64 {
+    var kept = 0;
+    var k = 0;
+    while (k < 40) {
+        pa_clear();
+        PA_NTH = k; PA_STICKY = sticky;
+        var f = bayan_pdf_ttf_load_a(PA, SANS_B);
+        if (PA_CNT <= k) { assert_neq(f, 0, "load: with nothing refused it loads"); break; }
+        if (f != 0 || pa_live() != 0) { kept = kept + 1; }
+        if (str_contains_cstr(str_from(bayan_pdf_last_error()), "out of memory") == 0) { kept = kept + 100; }
+        k = k + 1;
+    }
+    assert_gt(k, 3, "load: each allocation was refused in turn");
+    return kept;
+}
+assert_eq(rl_sweep(0), 0, "load: a refused allocation leaves no block and says why");
+assert_eq(rl_sweep(1), 0, "load: nor do all from there on");
+pa_clear();
+assert_eq(bayan_pdf_ttf_load_a(PA, str_new(SANS_P, load64(&SANS_N) / 2)), 0, "load: half a font is refused");
+assert_eq(pa_live(), 1, "load: keeping only the message that names the table");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_last_error()), "runs past the end"), 1, "load: still there to read");
+
+# ============================================================================
+test_group("showing text: a run that fails leaves the document as it was");
+# One allocation refused while a run is shown, then a good run, then the file. The
+# subset's lists were left one apart, and the next run ended the process; or an open
+# `<0001...` swallowed the run after it.
+var fr_a = str_from("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789‐-éЁ");
+var fr_k = 0;
+var fr_refused = 0;
+var fr_bad = 0;
+var fr_over = 0;
+while (fr_k < 80) {
+    pa_clear();
+    var fr_d = bayan_pdf_new_a(PA);
+    var fr_p = pf_page(fr_d);
+    pf_at(fr_p, SANS, 700000, str_from("first é"));
+    bayan_pdf_text_begin(fr_p);
+    bayan_pdf_text_font(fr_p, SANS, 9000);
+    var fr_at = load64(load64(fr_p + 24) + 8);
+    var fr_sel = load64(fr_p + 80);
+    PA_CNT = 0; PA_NTH = fr_k;
+    var fr_rc = bayan_pdf_text_show(fr_p, fr_a);
+    PA_NTH = 0 - 1;
+    if (fr_rc != 0) {
+        fr_refused = fr_refused + 1;
+        if (load64(load64(fr_p + 24) + 8) != fr_at || load64(fr_p + 80) != fr_sel) { fr_bad = fr_bad + 1; }
+        if (bayan_pdf_doc_error_count(fr_d) != 1) { fr_bad = fr_bad + 100; }
+        var fr_e = _pdft_emb_of(fr_d, SANS);
+        if (vec_len(load64(fr_e + 16)) != vec_len(load64(fr_e + 24))) { fr_bad = fr_bad + 1000; }
+    }
+    bayan_pdf_text_end(fr_p);
+    if (fr_rc == 0 && PA_CNT <= fr_k) { break; }
+    if (pf_at(fr_p, SANS, 660000, str_from("GOOD é RUN ‐-")) != 0) { fr_bad = fr_bad + 10000; }
+    bayan_pdf_set_allow_errors(fr_d, 1);
+    var fr_o = bayan_pdf_parse(bayan_pdf_to_bytes(fr_d));
+    if (fr_rc != 0 && pt_text_is(fr_o, "first é\n\nGOOD é RUN ‐-") == 0) { fr_bad = fr_bad + 100000; }
+    fr_over = fr_over + pa_bad();
+    fr_k = fr_k + 1;
+}
+assert_gt(fr_refused, 8, "refused run: each allocation was refused in turn");
+assert_eq(fr_bad, 0, "refused run: nothing in the content stream, one error, and the next run reads back");
+assert_eq(fr_over, 0, "subset: no buffer is written past its end");
+# A composite whose part could not be numbered gives its own number back: é takes
+# the sixteenth place in the lists, and they must grow for its `e`.
+pa_clear();
+var fc_d = bayan_pdf_new_a(PA);
+var fc_p = pf_page(fc_d);
+pf_at(fc_p, SANS, 700000, str_from("abcdfghijklmno"));
+bayan_pdf_text_begin(fc_p);
+bayan_pdf_text_font(fc_p, SANS, 9000);
+bayan_pdf_text_show(fc_p, str_from("a"));
+PA_CNT = 0; PA_NTH = 0;
+assert_eq(bayan_pdf_text_show(fc_p, str_from("é")), 0 - 1, "refused run: a composite, its parts not numbered");
+PA_NTH = 0 - 1;
+assert_eq(vec_len(load64(_pdft_emb_of(fc_d, SANS) + 16)), 15, "refused run: takes no number");
+assert_eq(bayan_pdf_text_show(fc_p, str_from("é")), 0, "refused run: and is shown when there is memory");
+bayan_pdf_text_end(fc_p);
+bayan_pdf_set_allow_errors(fc_d, 1);
+assert_eq(pt_text_is(bayan_pdf_parse(bayan_pdf_to_bytes(fc_d)), "abcdfghijklmno\naé"), 1, "refused run: as itself");
+# In a set the `Tf` a refused run wrote goes with it.
+var fs_s = bayan_pdf_fontset_new();
+bayan_pdf_fontset_add(fs_s, PDF_FONT_HELVETICA);
+bayan_pdf_fontset_add(fs_s, SANS);
+var fs_k = 0;
+var fs_bad = 0;
+var fs_tf = 0;
+while (fs_k < 80) {
+    pa_clear();
+    var fs_d = bayan_pdf_new_a(PA);
+    var fs_p = pf_page(fs_d);
+    bayan_pdf_text_begin(fs_p);
+    bayan_pdf_text_font(fs_p, fs_s, 9000);
+    bayan_pdf_text_show(fs_p, str_from("plain"));
+    var fs_sel = load64(fs_p + 80);
+    var fs_n = load64(load64(fs_p + 24) + 8);
+    PA_CNT = 0; PA_NTH = fs_k;
+    var fs_rc = bayan_pdf_text_show(fs_p, str_from("more Ёé plain"));
+    if (fs_rc == 0) { break; }
+    if (load64(load64(fs_p + 24) + 8) != fs_n || load64(fs_p + 80) != fs_sel) { fs_bad = fs_bad + 1; }
+    if (_pdft_emb_of(fs_d, SANS) != 0) { fs_tf = fs_tf + 1; }
+    fs_k = fs_k + 1;
+}
+PA_NTH = 0 - 1;
+assert_gt(fs_k, 8, "refused run: a set's, refused at each step of taking up a new face");
+assert_gt(fs_tf, 2, "refused run: (some of them after its Tf)");
+assert_eq(fs_bad, 0, "refused run: leaves no Tf in the stream and the face in force as it was");
+
+# ============================================================================
+test_group("showing text: a line keeps its own bytes of heap");
+var hp_d = bayan_pdf_new();
+var hp_p = pf_page(hp_d);
+var hp_l = str_from("the quick brown fox jumps over the lazy dog and then it does that again 01234567");
+pf_at(hp_p, SANS, 700000, hp_l);
+var hp_u = alloc_used();
+var hp_i = 0;
+while (hp_i < 200) { pf_at(hp_p, SANS, 700000, hp_l); hp_i = hp_i + 1; }
+assert_lt((alloc_used() - hp_u) / 200, 2000, "heap: an 80-character line in a TrueType font keeps under 2,000 bytes");
+
+# ============================================================================
+test_group("operands: one may hold 128 MiB and no more");
+# Pinned on the scratch itself: a page that reaches it needs as much heap. The bound
+# is twice the largest stream, so a string always fits.
+var sc: i64[64];                            # room for _PDF_SCR_SLOTS
+_pdfu_scr_init(&sc, default_alloc());
+assert_neq(_pdfu_scr_alloc(&sc, 10), 0, "scratch: ten bytes");
+assert_eq(load64(&sc + 80), 16, "scratch: are counted as sixteen");
+store64(&sc + 80, 134217728 - 8);
+assert_neq(_pdfu_scr_alloc(&sc, 8), 0, "scratch: the last eight of 128 MiB");
+assert_eq(_pdfu_scr_alloc(&sc, 1), 0, "scratch: and not one past it");
+assert_eq(load64(&sc + 88), 2, "scratch: which is a limit, not a refused allocation");
+_pdfu_scr_begin(&sc, 10);
+assert_eq(load64(&sc + 88), 0, "scratch: the next stream starts again");
+assert_neq(_pdfu_scr_alloc(&sc, 100000), 0, "scratch: and takes a large block");
+var sc_p = _pdfu_scr_alloc(&sc, 5000);
+_pdfu_scr_empty(&sc);
+_pdfu_scr_alloc(&sc, 100000);
+assert_eq(_pdfu_scr_alloc(&sc, 5000), sc_p, "scratch: emptied, it hands out the same blocks");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

@@ -29,6 +29,15 @@
 #     bayan_markdown_last_error(), rather than recursing without a bound.
 #   - A BACKTICK RUN OF MORE THAN 1,000 opens no code span (_MD_MAX_TICKS, cmark's bound), so that
 #     a line of unmatched runs costs one scan.
+#   - REFERENCES REPEAT AT MOST max(document length, 100,000) BYTES of url and title
+#     (_MD_REF_BYTES_MIN, cmark's bound; 1.11.3). A reference past that is its source text, as one
+#     with no definition is: without a bound, a long URL referenced many times makes the HTML
+#     quadratic in the document.
+#   - TABLES ARE FILLED OUT WITH AT MOST 524,288 EMPTY CELLS A DOCUMENT (_MD_MAX_FILLED_CELLS). Past
+#     it a line is not a table row, and opens no table.
+#   - BYTES THAT ARE NOT UTF-8 PASS THROUGH to the tree and the HTML as they came (percent-encoded
+#     in a URL), so the HTML of such a document is not UTF-8 either. Where the grammar asks what
+#     character one is, it is U+FFFD. Only NUL is replaced, as the spec says.
 #   - A REFUSED ALLOCATION returns 0, with "out of memory" as the error. Every allocation goes
 #     through the allocator the _a functions are given (default_alloc() otherwise).
 #
@@ -85,9 +94,19 @@ const _MD_MAX_DEPTH = 128;
 const _MD_MAX_TICKS = 1000;
 
 # A short table row is filled out with empty cells, so a wide header and many one-cell rows would
-# make output quadratic in the input. Past this many filled cells (cmark-gfm's bound), lines stop
-# being rows of that table.
+# make output quadratic in the input. Past this many filled cells in the document, lines stop being
+# table rows. The number is cmark-gfm's, which counts it per table; counted so (until 1.11.3), every
+# 4 KB table of 512 columns spent it again, and 33 KB of them made an 844 MB tree.
 const _MD_MAX_FILLED_CELLS = 524288;
+
+# Each reference writes its definition's url and title again, so one long definition used n times
+# would make output quadratic in the input: 40 KB wrote 67 MB until 1.11.3. A document's references
+# may repeat its own length in all, or this many bytes when it is shorter (cmark's bound, its
+# max_ref_size); a later one is text.
+const _MD_REF_BYTES_MIN = 100000;
+
+# The spec's limit on a link label, in characters.
+const _MD_MAX_LABEL = 999;
 
 # --- Nodes ---------------------------------------------------------------------------------------
 # One 128-byte cell per node, children as a doubly linked list.
@@ -111,7 +130,8 @@ const _MN_SIZE   = 128;
 
 var _md_last_err = "";
 
-# 0 for none: what the last failed bayan_markdown_parse said.
+# What the last failed bayan_markdown_parse said: a C string, "" before the first failure (never 0).
+# A parse that succeeds leaves it alone, so read it only after one that returned 0.
 fn bayan_markdown_last_error(): i64 { return _md_last_err; }
 
 # --- Growable byte buffers -----------------------------------------------------------------------
@@ -188,7 +208,7 @@ const _MP_PCTAB    = 128;   # partially consumed tab
 const _MP_LINENO   = 136;
 const _MP_REFS     = 144;   # vec of [label Str, url Str, title Str] triples
 const _MP_ERR      = 152;   # cstring, 0 while fine
-const _MP_DEPTH    = 160;   # open container depth
+const _MP_REFLEFT  = 160;   # bytes of url and title that references may still repeat
 const _MP_DELIMS   = 168;   # inline: top of the delimiter stack
 const _MP_BRACKETS = 176;   # inline: top of the bracket stack
 const _MP_SUBJ     = 184;   # inline: subject ptr
@@ -199,7 +219,11 @@ const _MP_TICKSCAN = 216;   # inline: memo filled for this subject
 const _MP_LINKS    = 224;   # inline: links made so far (a link opener pushed before the last is inactive)
 const _MP_REFIDX   = 232;   # the definitions sorted by label, first of each label only
 const _MP_REFN     = 240;
-const _MP_SIZE     = 248;
+const _MP_FILLED   = 248;   # table cells filled in so far, over the document
+const _MP_PREVBL   = 256;   # 1 when the line before this one was blank
+const _MP_TICKTOP  = 264;   # inline: the highest slot of the backtick memo that may not be -1
+const _MP_SPECIAL  = 272;   # inline: 256 bytes, 1 for each byte that starts an inline construct
+const _MP_SIZE     = 528;
 
 fn _mp_a(p): i64 { return load64(p + _MP_A); }
 
@@ -261,11 +285,17 @@ fn _mn_is_open(n): i64 { return load64(n + _MN_FLAGS) & 1; }
 # --- Byte classes --------------------------------------------------------------------------------
 fn _md_is_sp(c): i64 { if (c == 32 || c == 9) { return 1; } return 0; }
 
-# Space, tab, LF, VT, FF, CR: the bytes `trim` and blank-line tests treat as space.
+# Space, tab, LF, VT, FF, CR (C's isspace): what is collapsed in a link label, trimmed from an info
+# string and, as cmark-gfm has it, from a table cell, and what ends an extended autolink.
 fn _md_is_ws(c): i64 {
     if (c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13) { return 1; }
     return 0;
 }
+
+# Space, tab or line ending: what the spec strips from a paragraph's or heading's ends, and all a
+# blank block holds. VT and FF are content (1.11.3: trimmed with _md_is_ws, they vanished, and a
+# paragraph of nothing else went with them).
+fn _md_is_spnl(c): i64 { if (c == 32 || c == 9 || c == 10) { return 1; } return 0; }
 
 fn _md_is_digit(c): i64 { if (c >= 48 && c <= 57) { return 1; } return 0; }
 
@@ -317,14 +347,16 @@ fn _md_cp_is_punct(cp): i64 {
     return 0;
 }
 
-# The code point that ends just before s[i] (s[0..i)), or 10 (a newline) at the start.
+# The code point that ends just before s[i] (s[0..i)), or 10 (a newline) at the start. When what
+# decodes there does not end at i, the byte before i belongs to no character and is U+FFFD, as
+# _md_cp_at reads it (until 1.11.3 the character before a stray byte was taken).
 fn _md_cp_before(s, i): i64 {
     if (i <= 0) { return 10; }
     var j = i - 1;
     var k = 0;
     while (j > 0 && k < 3 && (load8(s + j) & 192) == 128) { j = j - 1; k = k + 1; }
     var cp[8];
-    _mdu_decode_utf8(s, j, i, &cp);
+    if (_mdu_decode_utf8(s, j, i, &cp) != i - j) { return 65533; }
     return load64(&cp);
 }
 
@@ -334,6 +366,13 @@ fn _md_cp_at(s, n, i): i64 {
     var cp[8];
     _mdu_decode_utf8(s, i, n, &cp);
     return load64(&cp);
+}
+
+# The length in bytes of the character at s[i], i < n: 1 for a byte that is not UTF-8.
+fn _md_cp_len(s, n, i): i64 {
+    if (load8(s + i) < 128) { return 1; }
+    var cp[8];
+    return _mdu_decode_utf8(s, i, n, &cp);
 }
 
 # --- Entities ------------------------------------------------------------------------------------
@@ -607,7 +646,8 @@ fn _md_ref_index(p): i64 {
     return 0;
 }
 
-# The definition for a normalized label, as its [label, url, title] triple, or 0.
+# The definition for a normalized label, as its [label, url, title] triple, or 0 when there is none
+# or the document's references have no room left for its url and title (_MD_REF_BYTES_MIN).
 fn _md_ref_find(p, label): i64 {
     var idx = load64(p + _MP_REFIDX);
     var lo = 0;
@@ -616,7 +656,13 @@ fn _md_ref_find(p, label): i64 {
         var mid = (lo + hi) / 2;
         var t = load64(idx + mid * 8);
         var c = _md_label_cmp(label, load64(t));
-        if (c == 0) { return t; }
+        if (c == 0) {
+            var left = load64(p + _MP_REFLEFT) - str_len(load64(t + 8));
+            if (load64(t + 16) != 0) { left = left - str_len(load64(t + 16)); }
+            if (left < 0) { return 0; }
+            store64(p + _MP_REFLEFT, left);
+            return t;
+        }
         if (c < 0) { hi = mid - 1; } else { lo = mid + 1; }
     }
     return 0;
@@ -627,30 +673,46 @@ fn _md_ref_find(p, label): i64 {
 # read goes to out (start, length), excluding the angle brackets, quotes or parentheses.
 
 # A link label `[...]` at s[i]: at most 999 characters inside, no unescaped bracket, not blank.
+# Characters, not bytes (1.11.3): counted in bytes, a label of 334 CJK characters matched nothing.
 fn _md_scan_label(s, n, i, out): i64 {
     if (i >= n || load8(s + i) != 91) { return 0 - 1; }
     var j = i + 1;
+    var chars = 0;                      # in s[i + 1 .. j)
     var nonblank = 0;
     while (j < n) {
-        if (j - i - 1 > 999) { return 0 - 1; }
+        if (chars > _MD_MAX_LABEL) { return 0 - 1; }
         var c = load8(s + j);
         if (c == 92 && j + 1 < n) {
             nonblank = 1;
-            j = j + 2;
+            chars = chars + 2;
+            j = j + 1 + _md_cp_len(s, n, j + 1);
         } elif (c == 91) {
             return 0 - 1;
         } elif (c == 93) {
-            if (j - i - 1 > 999) { return 0 - 1; }
             store64(out, i + 1);
             store64(out + 8, j - i - 1);
             if (nonblank == 0) { return 0 - 1; }
             return j + 1;
         } else {
             if (_md_is_ws(c) == 0) { nonblank = 1; }
-            j = j + 1;
+            chars = chars + 1;
+            j = j + _md_cp_len(s, n, j);
         }
     }
     return 0 - 1;
+}
+
+# 1 when s[0..n) is short enough for a link label: at most 999 characters.
+fn _md_label_fits(s, n): i64 {
+    if (n <= _MD_MAX_LABEL) { return 1; }
+    var i = 0;
+    var chars = 0;
+    while (i < n) {
+        chars = chars + 1;
+        if (chars > _MD_MAX_LABEL) { return 0; }
+        i = i + _md_cp_len(s, n, i);
+    }
+    return 1;
 }
 
 # A link destination at s[i]: `<...>` with no line ending or unescaped `<`/`>`, or a run with no
@@ -971,16 +1033,31 @@ fn _mp_close_unmatched(p): i64 {
     return 0;
 }
 
-# 1 when the block's content is only whitespace.
+# 1 when the block's content is only spaces, tabs and line endings.
 fn _md_buf_blank(b): i64 {
     var s = _mb_ptr(b);
     var n = _mb_len(b);
     var i = 0;
     while (i < n) {
-        if (_md_is_ws(load8(s + i)) == 0) { return 0; }
+        if (_md_is_spnl(load8(s + i)) == 0) { return 0; }
         i = i + 1;
     }
     return 1;
+}
+
+# Take the link reference definitions off the front of paragraph n's content, into the parser's map.
+# -1 on a refusal.
+fn _mp_take_refs(p, n): i64 {
+    var a = _mp_a(p);
+    var b = load64(n + _MN_BUF);
+    if (_mb_len(b) == 0 || load8(_mb_ptr(b)) != 91) { return 0; }
+    var used = _md_parse_refs(p, _mb_ptr(b), _mb_len(b));
+    if (used <= 0) { return used; }
+    var rest = _mb_new(a, _mb_len(b) - used + 8);
+    if (rest == 0) { _md_oom(p); return 0 - 1; }
+    if (_mb_add(a, rest, _mb_ptr(b) + used, _mb_len(b) - used) < 0) { _md_oom(p); return 0 - 1; }
+    store64(n + _MN_BUF, rest);
+    return 0;
 }
 
 # Close a block: it stops accepting lines, and its content is settled. -1 on a refusal.
@@ -991,17 +1068,7 @@ fn _mp_finalize(p, n, lineno): i64 {
     var kind = load64(n + _MN_KIND);
     var a = _mp_a(p);
     if (kind == MD_K_PARAGRAPH) {
-        var b = load64(n + _MN_BUF);
-        if (_mb_len(b) > 0 && load8(_mb_ptr(b)) == 91) {
-            var used = _md_parse_refs(p, _mb_ptr(b), _mb_len(b));
-            if (used < 0) { return 0 - 1; }
-            if (used > 0) {
-                var rest = _mb_new(a, _mb_len(b) - used + 8);
-                if (rest == 0) { _md_oom(p); return 0 - 1; }
-                if (_mb_add(a, rest, _mb_ptr(b) + used, _mb_len(b) - used) < 0) { _md_oom(p); return 0 - 1; }
-                store64(n + _MN_BUF, rest);
-            }
-        }
+        if (_mp_take_refs(p, n) < 0) { return 0 - 1; }
         # Nothing left but reference definitions (here, or when a setext underline took them out
         # first): no paragraph. It stays in the tree, marked (flag bit 2), until block parsing is
         # done: a definition is a block, and a list with one after a blank line inside an item
@@ -1258,19 +1325,8 @@ fn _mp_start_setext(p, container): i64 {
     if (k < len) { return 0; }
     if (_mp_close_unmatched(p) < 0) { return 0 - 1; }
     # Reference definitions at the paragraph's start are not heading text.
-    var a = _mp_a(p);
+    if (_mp_take_refs(p, container) < 0) { return 0 - 1; }
     var b = load64(container + _MN_BUF);
-    if (_mb_len(b) > 0 && load8(_mb_ptr(b)) == 91) {
-        var used = _md_parse_refs(p, _mb_ptr(b), _mb_len(b));
-        if (used < 0) { return 0 - 1; }
-        if (used > 0) {
-            var rest = _mb_new(a, _mb_len(b) - used + 8);
-            if (rest == 0) { _md_oom(p); return 0 - 1; }
-            if (_mb_add(a, rest, _mb_ptr(b) + used, _mb_len(b) - used) < 0) { _md_oom(p); return 0 - 1; }
-            store64(container + _MN_BUF, rest);
-            b = rest;
-        }
-    }
     if (_mb_len(b) == 0 || _md_buf_blank(b) == 1) { return 0; }
     var h = _md_new_node(p, MD_K_HEADING);
     if (h == 0) { return 0 - 1; }
@@ -1487,17 +1543,18 @@ fn _md_delim_align(s, sp): i64 {
 }
 
 # A table row node from line s[0..n) with `cols` columns, under `table`. Cells past cols are
-# dropped and missing ones are empty, as GFM says. 0 on a refusal; -1 when the table has already
-# had _MD_MAX_FILLED_CELLS cells filled in, and the line is not a row.
+# dropped and missing ones are empty, as GFM says; an empty cell gets no content buffer (_MN_BUF
+# 0). 0 on a refusal; -1 when the line is not a row: it has no cells, or the document's tables have
+# already had _MD_MAX_FILLED_CELLS cells filled in.
 fn _md_table_row(p, table, s, n, cols, header): i64 {
     var a = _mp_a(p);
-    if (load64(table + _MN_N2) > _MD_MAX_FILLED_CELLS) { return 0 - 1; }
+    if (load64(p + _MP_FILLED) > _MD_MAX_FILLED_CELLS) { return 0 - 1; }
     var cells = vec_new_a(a);
     if (cells == 0) { return _md_oom(p); }
     var got = _md_row_scan(a, s, n, cells);
     if (got < 0) { return _md_oom(p); }
     if (got == 0) { return 0 - 1; }
-    if (vec_len(cells) < cols) { store64(table + _MN_N2, load64(table + _MN_N2) + cols - vec_len(cells)); }
+    if (vec_len(cells) < cols) { store64(p + _MP_FILLED, load64(p + _MP_FILLED) + cols - vec_len(cells)); }
     var row = _md_new_node(p, MD_K_TABLE_ROW);
     if (row == 0) { return 0; }
     store64(row + _MN_N1, header);
@@ -1507,13 +1564,14 @@ fn _md_table_row(p, table, s, n, cols, header): i64 {
         var cell = _md_new_node(p, MD_K_TABLE_CELL);
         if (cell == 0) { return 0; }
         store64(cell + _MN_N1, load8(aligns + k));
-        var b = _mb_new(a, 16);
-        if (b == 0) { return _md_oom(p); }
-        if (k < vec_len(cells)) {
-            var sp = vec_get(cells, k);
+        var sp = 0;
+        if (k < vec_len(cells)) { sp = vec_get(cells, k); }
+        if ((sp >> 32) > 0) {
+            var b = _mb_new(a, 16);
+            if (b == 0) { return _md_oom(p); }
             if (_mb_add(a, b, s + (sp & 0xFFFFFFFF), sp >> 32) < 0) { return _md_oom(p); }
+            store64(cell + _MN_BUF, b);
         }
-        store64(cell + _MN_BUF, b);
         _mn_append(row, cell);
         k = k + 1;
     }
@@ -1529,6 +1587,9 @@ fn _mp_start_table(p, container): i64 {
     if (load64(container + _MN_KIND) != MD_K_PARAGRAPH) { return 0; }
     if (load64(p + _MP_INDENTED) == 1) { return 0; }
     if ((load64(container + _MN_FLAGS) & 2) != 0) { return 0; }
+    # The document's filled cells are spent: _md_table_row would make no row of the header either,
+    # and the table is not begun.
+    if (load64(p + _MP_FILLED) > _MD_MAX_FILLED_CELLS) { return 0; }
     var line = load64(p + _MP_LINE);
     var len = load64(p + _MP_LLEN);
     var s = load64(p + _MP_NNS);
@@ -1598,6 +1659,27 @@ fn _mp_line(p, line, len): i64 {
     store64(p + _MP_BLANK, 0);
     store64(p + _MP_PCTAB, 0);
     store64(p + _MP_LINENO, load64(p + _MP_LINENO) + 1);
+    # A blank line after a blank line: the first closed all that a blank line closes, so every block
+    # still open takes this one too, and only a code block keeps it. It is counted (a list's
+    # looseness is judged by line numbers) and done. Matched against the open blocks as any other
+    # line is, one byte met up to 127 of them, and 60 nested items before a run of empty lines cost
+    # 40 times what text costs (1.11.3).
+    var bl = 0;
+    while (bl < len && _md_is_sp(load8(line + bl)) == 1) { bl = bl + 1; }
+    if (bl < len) {
+        store64(p + _MP_PREVBL, 0);
+    } elif (load64(p + _MP_PREVBL) == 0) {
+        store64(p + _MP_PREVBL, 1);
+    } else {
+        var opentip = load64(p + _MP_TIP);
+        if (load64(opentip + _MN_KIND) != MD_K_CODE_BLOCK) { return 0; }
+        if (load64(load64(opentip + _MN_PARENT) + _MN_KIND) == MD_K_ITEM) {
+            # An item takes all of a blank line's white space: what is left is the line ending.
+            store64(p + _MP_OFFSET, len);
+            if (_mp_add_line(p) == 0) { return 0 - 1; }
+            return 0;
+        }
+    }
     var container = load64(p + _MP_DOC);
     store64(p + _MP_OLDTIP, load64(p + _MP_TIP));
     # 1. The open blocks this line continues.
@@ -1703,14 +1785,8 @@ fn _mi_add_text(p, block, s, n): i64 {
     return 0;
 }
 
-fn _mi_add_lit(p, block, lit): i64 {
-    var t = _mi_text(p, lit, strlen(lit));
-    if (t == 0) { return 0 - 1; }
-    _mn_append(block, t);
-    return 0;
-}
-
 fn _mi_newline(p, block): i64 {
+    var nl = load64(p + _MP_SUBJ) + load64(p + _MP_POS);        # the line ending
     store64(p + _MP_POS, load64(p + _MP_POS) + 1);
     var last = load64(block + _MN_LAST);
     var hard = 0;
@@ -1718,7 +1794,9 @@ fn _mi_newline(p, block): i64 {
         var t = load64(last + _MN_TEXT);
         var d = str_data(t);
         var n = str_len(t);
-        if (n > 0 && load8(d + n - 1) == 32) {
+        # Only text that is the source up to the line ending: a space written `&#32;` is a decoded
+        # copy, and an entity stands for text, not for the space a line ending strips (1.11.3).
+        if (n > 0 && d + n == nl && load8(d + n - 1) == 32) {
             if (n > 1 && load8(d + n - 2) == 32) { hard = 1; }
             while (n > 0 && load8(d + n - 1) == 32) { n = n - 1; }
             store64(t + 8, n);
@@ -1755,10 +1833,14 @@ fn _mi_backslash(p, block): i64 {
 # Fill the backtick memo: for each run length up to _MD_MAX_TICKS, the start of the LAST run of
 # that length from `from` on. A later search for a run of length L at position q fails at once when the last
 # such run starts before q, so a line of unmatched backtick runs costs one scan, not one per run.
+# Only the slots up to the longest run the last scan met are cleared: the others still hold -1, and
+# 1,001 stores for every table cell with a code span was most of the cell's cost (1.11.3).
 fn _mi_scan_ticks(p, from): i64 {
     var memo = load64(p + _MP_TICKS);
+    var top = load64(p + _MP_TICKTOP);
     var k = 0;
-    while (k <= _MD_MAX_TICKS) { store64(memo + k * 8, 0 - 1); k = k + 1; }
+    while (k <= top) { store64(memo + k * 8, 0 - 1); k = k + 1; }
+    top = 0;
     var s = load64(p + _MP_SUBJ);
     var n = load64(p + _MP_SLEN);
     var i = from;
@@ -1767,12 +1849,16 @@ fn _mi_scan_ticks(p, from): i64 {
             var j = i;
             while (j < n && load8(s + j) == 96) { j = j + 1; }
             var L = j - i;
-            if (L <= _MD_MAX_TICKS) { store64(memo + L * 8, i); }
+            if (L <= _MD_MAX_TICKS) {
+                store64(memo + L * 8, i);
+                if (L > top) { top = L; }
+            }
             i = j;
         } else {
             i = i + 1;
         }
     }
+    store64(p + _MP_TICKTOP, top);
     store64(p + _MP_TICKSCAN, 1);
     return 0;
 }
@@ -2059,7 +2145,7 @@ fn _mi_close_bracket(p, block): i64 {
             rs = load64(opener + 24);
             rn = startpos - rs;
         }
-        if (rs >= 0 && rn <= 999) {
+        if (rs >= 0 && _md_label_fits(s + rs, rn) == 1) {
             var norm = _md_norm_label(p, s + rs, rn);
             if (norm == 0) { return 0 - 1; }
             var def = _md_ref_find(p, norm);
@@ -2204,12 +2290,19 @@ fn _mi_al_inline(p): i64 {
     return 1;
 }
 
-# 1 when byte c starts an inline construct.
-fn _mi_special(p, c): i64 {
-    if (c == 10 || c == 92 || c == 96 || c == 42 || c == 95 || c == 91 || c == 93 || c == 33) { return 1; }
-    if (c == 60 || c == 38) { return 1; }
-    if (c == 126 && (load64(p + _MP_FLAGS) & MD_EXT_STRIKETHROUGH) != 0) { return 1; }
-    if ((c == 58 || c == 119) && (load64(p + _MP_FLAGS) & MD_EXT_AUTOLINKS) != 0) { return 1; }
+# Mark the bytes that start an inline construct under the parse's flags. The text scan looks each
+# byte of text up here: as a chain of compares (until 1.11.3) the scan was about a sixth of the
+# parse of a page of documentation.
+fn _mi_mark_specials(p): i64 {
+    var t = p + _MP_SPECIAL;
+    var always = "\n\\`*_[]!<&";
+    var i = 0;
+    while (load8(always + i) != 0) { store8(t + load8(always + i), 1); i = i + 1; }
+    if ((load64(p + _MP_FLAGS) & MD_EXT_STRIKETHROUGH) != 0) { store8(t + 126, 1); }
+    if ((load64(p + _MP_FLAGS) & MD_EXT_AUTOLINKS) != 0) {
+        store8(t + 58, 1);              # `:`
+        store8(t + 119, 1);             # `w`
+    }
     return 0;
 }
 
@@ -2258,7 +2351,8 @@ fn _mi_parse(p, block, s, n): i64 {
             }
         } else {
             var e = pos + 1;
-            while (e < n && _mi_special(p, load8(s + e)) == 0) { e = e + 1; }
+            var special = p + _MP_SPECIAL;
+            while (e < n && load8(special + load8(s + e)) == 0) { e = e + 1; }
             # Trailing spaces before a line ending are the newline's to judge.
             store64(p + _MP_POS, e);
             r = _mi_add_text(p, block, pos, e - pos);
@@ -2761,13 +2855,13 @@ fn _md_inline_pass(p, n): i64 {
     var c = load64(n + _MN_FIRST);
     while (c != 0) {
         var kind = load64(c + _MN_KIND);
-        if (kind == MD_K_PARAGRAPH || kind == MD_K_HEADING || kind == MD_K_TABLE_CELL) {
-            var b = load64(c + _MN_BUF);
+        var b = load64(c + _MN_BUF);                    # 0 for an empty cell, which has no inlines
+        if ((kind == MD_K_PARAGRAPH || kind == MD_K_HEADING || kind == MD_K_TABLE_CELL) && b != 0) {
             var s = _mb_ptr(b);
             var len = _mb_len(b);
-            while (len > 0 && _md_is_ws(load8(s + len - 1)) == 1) { len = len - 1; }
+            while (len > 0 && _md_is_spnl(load8(s + len - 1)) == 1) { len = len - 1; }
             var st = 0;
-            while (st < len && _md_is_ws(load8(s + st)) == 1) { st = st + 1; }
+            while (st < len && _md_is_spnl(load8(s + st)) == 1) { st = st + 1; }
             if (kind == MD_K_TABLE_CELL) {
                 # `\|` inside a cell is a pipe.
                 var a = _mp_a(p);
@@ -2873,12 +2967,16 @@ fn bayan_markdown_parse_buf_a(a, data, len, flags): i64 {
     memset(p, 0, _MP_SIZE);
     store64(p + _MP_A, a);
     store64(p + _MP_FLAGS, flags);
+    store64(p + _MP_REFLEFT, _MD_REF_BYTES_MIN);
+    if (len > _MD_REF_BYTES_MIN) { store64(p + _MP_REFLEFT, len); }
+    _mi_mark_specials(p);
     var refs = vec_new_a(a);
     if (refs == 0) { _md_last_err = "out of memory"; return 0; }
     store64(p + _MP_REFS, refs);
     var memo = alloc_via(a, (_MD_MAX_TICKS + 1) * 8);
     if (memo == 0) { _md_last_err = "out of memory"; return 0; }
     store64(p + _MP_TICKS, memo);
+    store64(p + _MP_TICKTOP, _MD_MAX_TICKS);        # nothing in the memo is set yet
     var doc = _md_new_node(p, MD_K_DOCUMENT);
     if (doc == 0) { _md_last_err = "out of memory"; return 0; }
     var db = _mb_new(a, 8);
@@ -3284,6 +3382,10 @@ fn _mh_node(a, b, n, tight): i64 {
         }
         return _mb_cstr(a, b, "</table>\n");
     }
+    # A row or a cell is written by its table; here it is the root of the render (1.11.3: it wrote
+    # nothing, and the caller got an empty Str).
+    if (k == MD_K_TABLE_ROW) { return _mh_row(a, b, n, _mh_cell_tag(n)); }
+    if (k == MD_K_TABLE_CELL) { return _mh_cell(a, b, n, _mh_cell_tag(load64(n + _MN_PARENT))); }
     if (k == MD_K_TEXT) { return _mh_esc_str(a, b, load64(n + _MN_TEXT)); }
     if (k == MD_K_SOFTBREAK) { return _mb_put(a, b, 10); }
     if (k == MD_K_LINEBREAK) { return _mb_cstr(a, b, "<br />\n"); }
@@ -3315,26 +3417,37 @@ fn _mh_node(a, b, n, tight): i64 {
     return 0;
 }
 
+# The tag of the cells of `row`.
+fn _mh_cell_tag(row): i64 {
+    if (bayan_markdown_row_header(row) == 1) { return "th"; }
+    return "td";
+}
+
+fn _mh_cell(a, b, cell, tag): i64 {
+    if (_mb_put(a, b, 60) < 0 || _mb_cstr(a, b, tag) < 0) { return 0 - 1; }
+    var al = load64(cell + _MN_N1);
+    var astr = 0;
+    if (al == MD_ALIGN_LEFT) { astr = " align=\"left\""; }
+    if (al == MD_ALIGN_CENTER) { astr = " align=\"center\""; }
+    if (al == MD_ALIGN_RIGHT) { astr = " align=\"right\""; }
+    if (astr != 0) { if (_mb_cstr(a, b, astr) < 0) { return 0 - 1; } }
+    if (_mb_put(a, b, 62) < 0 || _mh_children(a, b, cell, 0) < 0) { return 0 - 1; }
+    if (_mh_tag(a, b, 0, tag) < 0) { return 0 - 1; }
+    return _mb_put(a, b, 10);
+}
+
 fn _mh_row(a, b, row, tag): i64 {
     if (_mb_cstr(a, b, "<tr>\n") < 0) { return 0 - 1; }
     var cell = load64(row + _MN_FIRST);
     while (cell != 0) {
-        if (_mb_put(a, b, 60) < 0 || _mb_cstr(a, b, tag) < 0) { return 0 - 1; }
-        var al = load64(cell + _MN_N1);
-        var astr = 0;
-        if (al == MD_ALIGN_LEFT) { astr = " align=\"left\""; }
-        if (al == MD_ALIGN_CENTER) { astr = " align=\"center\""; }
-        if (al == MD_ALIGN_RIGHT) { astr = " align=\"right\""; }
-        if (astr != 0) { if (_mb_cstr(a, b, astr) < 0) { return 0 - 1; } }
-        if (_mb_put(a, b, 62) < 0 || _mh_children(a, b, cell, 0) < 0) { return 0 - 1; }
-        if (_mh_tag(a, b, 0, tag) < 0 || _mb_put(a, b, 10) < 0) { return 0 - 1; }
+        if (_mh_cell(a, b, cell, tag) < 0) { return 0 - 1; }
         cell = load64(cell + _MN_NEXT);
     }
     return _mb_cstr(a, b, "</tr>\n");
 }
 
 # Render a tree from bayan_markdown_parse as HTML, allocating through `a`. Returns a Str, or 0 on a
-# refusal.
+# refusal. `root` may be any node of the tree, a table's row or cell among them (1.11.3).
 fn bayan_markdown_to_html_a(a, root): i64 {
     if (root == 0) { return 0; }
     var b = _mb_new(a, 256);

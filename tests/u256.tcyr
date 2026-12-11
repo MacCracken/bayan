@@ -1,0 +1,151 @@
+# u256.tcyr — src/bigint.cyr against Python's integers, and its refused allocations (1.11.3).
+#
+# bayan_u256_mulmod reduced a product already cut to 256 bits from 1.0.0 to 1.11.2. Nothing saw it:
+# the suite's one value row was 7 * 9 mod 10, the alias row compared it with the function it
+# forwards to, and the oracle vectors had no u256 line at all. tests/fixtures/numeric/u256.vec is
+# scripts/gen-numeric-vectors.py's (its u256_vectors says what a line holds); CI regenerates it.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+
+include "src/bigint.cyr"
+
+alloc_init();
+
+# The next hex field at buf + pos into the 32 bytes at out, most significant digit first. Returns
+# the position after the field and its separator. Its own reader, not bayan_u256_from_hex.
+fn v_hex(buf, pos, len, out): i64 {
+    store64(out, 0); store64(out + 8, 0); store64(out + 16, 0); store64(out + 24, 0);
+    while (pos < len) {
+        var c = load8(buf + pos);
+        var d = 0 - 1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        if (c >= 97 && c <= 102) { d = c - 87; }
+        if (d < 0) { return pos + 1; }
+        store64(out + 24, (load64(out + 24) << 4) | (load64(out + 16) >> 60));
+        store64(out + 16, (load64(out + 16) << 4) | (load64(out + 8) >> 60));
+        store64(out + 8, (load64(out + 8) << 4) | (load64(out) >> 60));
+        store64(out, (load64(out) << 4) | d);
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+var V_ROWS = 0;
+var V_BAD = 0;
+
+fn v_same(got, want, what: cstring): i64 {
+    var i = 0;
+    while (i < 4) {
+        if (load64(got + i * 8) != load64(want + i * 8)) {
+            V_BAD = V_BAD + 1;
+            if (V_BAD <= 5) { print("  row ", 6); fmt_int(V_ROWS); print(": ", 2); print(what, strlen(what)); print("\n", 1); }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn v_run(): i64 {
+    var cap = 1 << 20;
+    var buf = alloc(cap);
+    var len = file_read_all("tests/fixtures/numeric/u256.vec", buf, cap);
+    if (len <= 0 || len >= cap) { return 1; }
+    var f[384];
+    var r[32];
+    var t[32];
+    var c[32];
+    var pos = 0;
+    while (pos < len) {
+        var i = 0;
+        while (i < 12) { pos = v_hex(buf, pos, len, &f + i * 32); i = i + 1; }
+        V_ROWS = V_ROWS + 1;
+        var a = &f; var b = &f + 32; var p = &f + 64;
+        store64(&c, bayan_u256_add(&r, a, b)); store64(&c + 8, 0); store64(&c + 16, 0); store64(&c + 24, 0);
+        v_same(&r, &f + 96, "add"); v_same(&c, &f + 128, "add's carry");
+        store64(&c, bayan_u256_sub(&r, a, b));
+        v_same(&r, &f + 160, "sub"); v_same(&c, &f + 192, "sub's borrow");
+        bayan_u256_mul(&r, a, b);
+        v_same(&r, &f + 224, "mul");
+        bayan_u256_mod(&r, a, p);
+        v_same(&r, &f + 256, "mod");
+        store64(&c, bayan_u256_mulmod(&t, a, b, p));
+        v_same(&t, &f + 288, "mulmod");
+        if (load64(&c) != 0) { V_BAD = V_BAD + 1; }
+        # r aliasing each operand in turn.
+        bayan_u256_copy(&t, a); bayan_u256_mulmod(&t, &t, b, p); v_same(&t, &f + 288, "mulmod, r = a");
+        bayan_u256_copy(&t, b); bayan_u256_mulmod(&t, a, &t, p); v_same(&t, &f + 288, "mulmod, r = b");
+        bayan_u256_copy(&t, p); bayan_u256_mulmod(&t, a, b, &t); v_same(&t, &f + 288, "mulmod, r = p");
+        # addmod and submod take operands below p: &r is a mod p, &t b mod p.
+        bayan_u256_mod(&t, b, p);
+        bayan_u256_addmod(&c, &r, &t, p);
+        v_same(&c, &f + 320, "addmod");
+        bayan_u256_submod(&c, &r, &t, p);
+        v_same(&c, &f + 352, "submod");
+        # and the text round trip, through the module's own two.
+        v_same(bayan_u256_from_hex(bayan_u256_to_hex(a)), a, "hex");
+    }
+    return 42;
+}
+
+test_group("u256: every operation against Python's integers (1.11.3)");
+assert_eq(v_run(), 42, "u256: the vector file loaded and every row ran");
+assert_gt(V_ROWS, 470, "u256: the expected number of rows ran");
+assert_eq(V_BAD, 0, "u256: zero disagreements with the oracle");
+
+test_group("u256: mulmod's own edges (1.11.3)");
+var mm_r[32];
+var mm_one = bayan_u256_from(1);
+var mm_max = bayan_u256_from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+bayan_u256_copy(&mm_r, mm_max);
+assert_eq(bayan_u256_mulmod(&mm_r, mm_max, mm_max, bayan_u256_zero()), 0 - 1, "mulmod: p == 0 is refused, as mod refuses it");
+assert_eq(bayan_u256_is_zero(&mm_r), true, "mulmod: and r is zero");
+assert_eq(bayan_u256_mulmod(&mm_r, mm_max, mm_max, mm_one), 0, "mulmod: mod 1 answers");
+assert_eq(bayan_u256_is_zero(&mm_r), true, "mulmod: 0");
+
+test_group("u256: arithmetic takes no heap (1.11.3)");
+var hp_c = 0;
+var hp_refuse = 0;
+fn _hp_alloc(state, size): i64 {
+    hp_c = hp_c + 1;
+    if (hp_refuse == 1) { return 0; }
+    return alloc(size);
+}
+fn _hp_realloc(state, old, os, ns): i64 { return 0; }
+fn _hp_free(state, p): i64 { return 0; }
+fn _hp_reset(state): i64 { return 0; }
+var hp_a = allocator_new(&_hp_alloc, &_hp_realloc, &_hp_free, &_hp_reset, alloc(24));
+var hp_saved = default_alloc();
+var hp_p = bayan_u256_from_hex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
+var hp_at = alloc_used();
+bayan_u256_mod(&mm_r, mm_max, hp_p);
+bayan_u256_mulmod(&mm_r, mm_max, mm_max, hp_p);
+assert_eq(bayan_u256_mod(&mm_r, mm_max, &mm_r), 0, "u256: r may alias p");
+assert_eq(bayan_u256_from_hex("not hex"), 0, "u256: from_hex refuses");
+assert_eq(alloc_used() - hp_at, 0, "u256: mod, mulmod and a refused from_hex take no heap (32 bytes a call)");
+
+test_group("u256: a refused allocation returns 0 (1.11.3)");
+hp_refuse = 1;
+_default_allocator = hp_a;
+var hp_r0 = bayan_u256_zero();
+var hp_r1 = bayan_u256_from(5);
+var hp_r2 = bayan_u256_clone(mm_max);
+var hp_r3 = bayan_u256_from_hex("ff");
+var hp_r4 = bayan_u256_to_hex(mm_max);
+_default_allocator = hp_saved;
+assert_eq(hp_c, 5, "u256: each of the five asked once");
+assert_eq(hp_r0, 0, "u256: zero");
+assert_eq(hp_r1, 0, "u256: from");
+assert_eq(hp_r2, 0, "u256: clone");
+assert_eq(hp_r3, 0, "u256: from_hex");
+assert_eq(hp_r4, 0, "u256: to_hex");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

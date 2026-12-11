@@ -212,9 +212,14 @@ because a batch yields a single sample.
 - **8 to 10 MB/s to parse, on x86_64.** A first release, written for the spec's algorithm as the
   reference implementations lay it out, not yet profiled. Rendering costs about a fifth of parsing.
 - **The cost grows with the input, on cmark's pathological inputs too.** `tests/markdown_scaling.cyr`
-  times six of them at two sizes; the time ratio over the input ratio is 0.5–1.1 on both targets
-  (a quadratic path measures about the input ratio, 8). The paths it guards, and what each cost
-  before its fix, are in the CHANGELOG [1.9.0] entry.
+  times seven of them (six until 1.11.3) at two sizes; the time ratio over the input ratio is
+  0.4–1.1 on both targets (a quadratic path measures about the input ratio, 8). The paths it guards,
+  and what each cost before its fix, are in the CHANGELOG [1.9.0] and [1.11.3] entries.
+- **1.11.3 is 1.2 to 1.3× faster on documentation and 2.2× on a table of code cells.** Best of nine
+  parses, MD_EXT_GFM, the two versions alternating on one x86_64 host: this repository's
+  CHANGELOG.md 16.9 → 13.1 ms, the GFM spec's text 10.9 → 9.3 ms, 4,000 rows of two code spans
+  22.9 → 10.6 ms. The backtick memo was cleared in full for every paragraph, heading or cell with a
+  backtick in it, and each byte of text went through a chain of compares.
 
 ## TOML into the tree — `bayan_toml_v_parse` (1.11.0)
 
@@ -266,6 +271,33 @@ because a batch yields a single sample.
 - **Grisu2 stays the faster printer and the json serializer's.** `bayan_json_v_build` still
   writes floats through `bayan_f64_to_json`; the serde form is for a caller that must write the
   same bytes as a Rust program, not for every float.
+
+## 1.11.3 against 1.11.2
+
+`cyrius bench tests/bayan.bcyr` built from each tree with 6.7.18, the two alternating, best of five, on
+one x86_64 host. 1.11.3 added the four JSON rows; 1.11.2 runs the same file.
+
+| Row | 1.11.2 | 1.11.3 | 1.11.3 / 1.11.2 |
+|---|---|---|---|
+| `json_v_parse (60 samples, 4.6KB)` | 145 µs | 148 µs | 1.02 |
+| `json_v_build (the same tree)` | 117 µs | 82 µs | 0.70 |
+| `json_v_parse (one string, 10KB of Cyrillic)` | 272 µs | 66 µs | 0.24 |
+| `json_v_parse (one string, 10KB of CJK)` | 205 µs | 64 µs | 0.31 |
+| `pdf_extract_text (1 page, 50 runs)` | 245 µs | 158 µs | 0.64 |
+| `pdf_text_width (120 chars, Helvetica)` | 2.52 µs | 2.09 µs | 0.83 |
+| `pdf_wrap (120 chars into a 200pt column)` | 2.88 µs | 2.53 µs | 0.88 |
+| `pdf_parse (1 page, ~6KB)` | 8.09 µs | 8.69 µs | 1.07 |
+| `pdf_to_bytes (1 page, 50 text runs)` | 88.2 µs | 90.2 µs | 1.02 |
+| `markdown_parse (12-section note, GFM, 5.4KB)` | 492 µs | 444 µs | 0.90 |
+| `toml_parse, flat (the same manifest)` | 30.4 µs | 31.3 µs | 1.03 |
+
+The rows not listed moved by 4% or less, but for `cyml_parse (one entry …)`, 0.92.
+
+- **The build is faster because a float is**: `bayan_f64_to_json` computed which cached power it needs by
+  trying them from the first. A document with few floats builds in 0.91 to 0.95 of the time.
+- **`pdf_parse` pays for the accounting** that bounds it: each value read is charged to the document.
+- **yaml on non-ASCII text costs 1.1 to 1.3 times what it did** (French 1.23, Cyrillic 1.10, CJK 1.21,
+  Arabic 1.30 on 2,000 lines; ASCII 0.98). It did not check those bytes before.
 
 ### Not yet measured
 

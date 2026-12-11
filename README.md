@@ -12,22 +12,14 @@ stdlib floor. Written in [Cyrius](https://github.com/MacCracken/cyrius).
 
 ## Status
 
-**1.5.4** — ten modules, 16,750 lines of `src/`, 348 public functions.
-Zero cross-module dependencies except `yaml`, which parses into `json`'s
-value tree by design. Folded into `cyrius/lib/bayan.cyr`.
+The current version is [`VERSION`](VERSION); surface area, test counts, dependency gaps and in-flight
+work live in [`docs/development/state.md`](docs/development/state.md), and what each release changed,
+with a "what to re-check" box where an answer moved, in the [CHANGELOG](CHANGELOG.md). This file
+carries no numbers, so it cannot go stale on them. bayan is folded into `cyrius/lib/bayan.cyr`.
 
-> ⚠ **1.5.3 and 1.5.4 both change TOML behaviour.** 1.5.3 decodes string
-> values per the spec (they used to be the raw bytes between the quotes, and a
-> literal string came back wearing its quotes) — **if your code compensated for
-> that, remove the compensation or you will double-decode**. 1.5.4 changes the
-> shape of `bayan_toml_parse`'s result: the root table is always `sections[0]`,
-> empty tables are emitted, a dotted key names a table, a duplicate key
-> resolves to the LAST value, and the pair struct is 24 bytes rather than 16.
-> Both banners are in the [CHANGELOG](CHANGELOG.md).
-
-Current version, surface area, dependency gaps and in-flight work live in
-[`docs/development/state.md`](docs/development/state.md); this file stays
-short on purpose.
+Re-pinning across several releases? Read the box of each one between: they name every answer to valid
+input that changed (TOML strings decoded and sections reshaped at 1.5.3 and 1.5.4, csv and cyml at
+1.7.0, JSON numbers and strings at 1.11.2, and others).
 
 ## Modules
 
@@ -88,19 +80,14 @@ stdlib's `f64_parse_n`, so a bundle needs cyrius ≥ 6.7.9 to compile:
 include "lib/bayan.cyr"
 ```
 
-⚠ **From 1.5.14 bayan needs stdlib `math`.** A consumer with a hand-written
-include list must include **`lib/math.cyr`** before `lib/bayan.cyr` (the full
-bundle and the json / yaml sublibs; the others do not), and must have it
-vendored — the `.deps` sidecars of those three name `math`, so `cyrius deps`
-does that.
+⚠ **A hand-written include list needs three leaves that came later**, each before `lib/bayan.cyr`,
+and vendored (the `.deps` sidecars name them, so `cyrius deps` does that):
 
-⚠ **From 1.11.1 bayan needs stdlib `slice` too.** json's parsers read the
-document through bounds-checked slices, so the same hand-written list must
-include **`lib/slice.cyr`** before `lib/bayan.cyr` (the full bundle and the
-json / yaml / toml-tree sublibs, which carry json); their `.deps` sidecars and
-`# Requires` blocks name it. So, for those four and the flat toml sublib, does
-**`lib/hashseed.cyr`**: json's duplicate-key set and both toml parsers' key
-indexes hash a peer's keys with the stdlib's per-process seed.
+| Leaf | Since | Needed by | Why |
+|---|---|---|---|
+| `lib/math.cyr` | 1.5.14 | the full bundle; json, yaml, toml-tree | `bayan_f64_parse` delegates to the stdlib's `f64_parse_n` |
+| `lib/slice.cyr` | 1.11.1 | the full bundle; json, yaml, toml-tree | json's parsers read the document through bounds-checked slices |
+| `lib/hashseed.cyr` | 1.11.1 | the full bundle; json, yaml, toml-tree, toml | the key sets hash a peer's keys with the stdlib's per-process seed |
 
 From 1.11.2 bayan needs **no** stdlib `unicode` module: markdown reads its own generated tables
 (1.9.0 to 1.11.1 required all seven `lib/unicode` files, about 300 KB of literals in every program

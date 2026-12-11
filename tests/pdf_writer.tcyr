@@ -11,6 +11,11 @@
 #   4. a caller-chosen replacement for a codepoint nothing can show;
 #   5. the flow and table layer is tests/pdf_flow.tcyr.
 #
+# The 1.11.3 rows are at the end: the nine wrong font widths, the wrap's cost and
+# its runs of spaces, /Info text, the font a Q restores, graphics inside BT..ET,
+# what a refused write says, an arena reset between two writes, and what a
+# refused allocation leaves behind.
+#
 # The fonts are tests/fixtures/fonts/*.ttf, written by scripts/gen-test-fonts.py
 # (bayan owns them; CI regenerates them and requires no change). The structural
 # rows read the written file back with bayan's own reader; scripts/pdfcheck.py
@@ -27,6 +32,7 @@ include "lib/tagged.cyr"
 include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/assert.cyr"
+include "lib/chrono.cyr"
 
 include "src/pdf.cyr"
 
@@ -444,15 +450,16 @@ assert_eq(sp_ng, vec_len(load64(_pdft_emb_of(e3, SANS) + 16)), "subset: as many 
 assert_eq(bayan_pdf_obj_dict_get(bayan_pdf_obj_stream_dict(e3ff), "Filter"), 0, "embed: uncompressed by default");
 
 # One glyph, two codepoints: the fixture maps U+2010 to the hyphen-minus glyph.
-# Each codepoint gets its own subset number (the same outline twice), so each
-# extracts as itself rather than both as whichever was shown first.
+# Each codepoint gets its own subset number (one outline, through /CIDToGIDMap
+# from 1.11.3), so each extracts as itself rather than both as whichever was
+# shown first. tests/pdf_text.tcyr reads the program back.
 var h3 = bayan_pdf_new();
 var h3p = pw_page(h3);
 assert_eq(_pdft_gid(SANS, 45), _pdft_gid(SANS, 8208), "alias: the fixture maps U+002D and U+2010 to one glyph");
 assert_eq(bayan_pdf_text_at(h3p, SANS, 11000, 72000, 700000, str_from("a‐b-c‐")), 0, "alias: both shown");
 var h3e = _pdft_emb_of(h3, SANS);
 assert_eq(vec_len(load64(h3e + 16)), 6, "alias: .notdef, a, U+2010, b, U+002D, c: two numbers for the shared glyph");
-assert_eq(vec_len(load64(h3e + 40)), 3, "alias: one alias recorded");
+assert_eq(load64(h3e + 40), 1, "alias: one number shares an earlier one's glyph");
 assert_eq(str_eq_cstr(bayan_pdf_extract_text(bayan_pdf_parse(bayan_pdf_to_bytes(h3))), "a‐b-c‐"), 1,
   "alias: and each extracts as itself");
 
@@ -594,6 +601,635 @@ assert_eq(vec_len(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, 0)), 0, "wrap_fit: a n
 assert_eq(vec_len(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, str_from("a\tb"))), 1, "wrap_fit: a tab separates words");
 assert_eq(str_eq_cstr(vec_get(bayan_pdf_wrap_fit(SANS, 11000, COLUMN, str_from("a\tb")), 0), "a\tb"), 1,
   "wrap_fit: (kept inside its line, as a space is)");
+
+# ============================================================================
+# The 1.11.3 rows. An allocator that frees, lists what is live, and refuses its
+# pa_fail'th request (counted from pa_mark), so a row can ask what a function
+# still holds after it has failed, and whether the failure was recorded.
+var pa_live: i64[2048];
+var pa_nlive = 0;
+var pa_reqs = 0;
+var pa_fail = 0;
+fn pa_alloc(state, size): i64 {
+    pa_reqs = pa_reqs + 1;
+    if (pa_reqs == pa_fail) { return 0; }
+    var p = alloc(size);
+    if (p != 0 && pa_nlive < 2048) {
+        store64(&pa_live + pa_nlive * 8, p);
+        pa_nlive = pa_nlive + 1;
+    }
+    return p;
+}
+fn pa_free(state, ptr): i64 {
+    var i = pa_nlive - 1;
+    while (i >= 0) {
+        if (load64(&pa_live + i * 8) == ptr) {
+            pa_nlive = pa_nlive - 1;
+            store64(&pa_live + i * 8, load64(&pa_live + pa_nlive * 8));
+            return 0;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+fn pa_realloc(state, old, osz, nsz): i64 { return 0; }        # nothing here asks for one
+fn pa_reset(state): i64 { return 0; }
+var PA = allocator_new(&pa_alloc, &pa_realloc, &pa_free, &pa_reset, 0);
+# Count requests and live blocks from here; refuse the `fail`th (0 for none).
+fn pa_mark(fail): i64 { pa_reqs = 0; pa_nlive = 0; pa_fail = fail; return 0; }
+
+# An arena's memory, handed out again to somebody else.
+var AR = arena_allocator(1048576);
+fn ar_reuse(): i64 {
+    reset_via(AR);
+    var p = alloc_via(AR, 524288);
+    memset(p, 90, 524288);
+    return p;
+}
+
+# Text of `n` bytes `ch`.
+fn pw_rep(ch, n): Str {
+    var b = alloc(n + 1);
+    memset(b, ch, n);
+    store8(b + n, 0);
+    return str_new(b, n);
+}
+
+# ============================================================================
+test_group("metrics: the nine widths that differed from the Core-14 AFM files (1.11.3)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_SYMBOL, 85), 690, "metrics: Symbol Upsilon (was 0)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_ZAPFDINGBATS, 129), 390, "metrics: ZapfDingbats 0x81 (was 0)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_ZAPFDINGBATS, 141), 334, "metrics: ZapfDingbats 0x8D (was 0)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_HELVETICA, 181), 556, "metrics: the micro sign in Helvetica (was 578)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_HELVETICA_OBLIQUE, 181), 556, "metrics: Helvetica-Oblique (was 578)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_TIMES_ROMAN, 181), 500, "metrics: Times-Roman (was 510)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_TIMES_BOLD, 181), 556, "metrics: Times-Bold (was 601)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_TIMES_ITALIC, 181), 500, "metrics: Times-Italic (was 514)");
+assert_eq(bayan_pdf_char_width(PDF_FONT_TIMES_BOLDITALIC, 181), 576, "metrics: Times-BoldItalic (was 532)");
+# The five codes CP1252 leaves empty still have no width in a text face.
+var w5 = 0;
+var w5f = 0;
+while (w5f < PDF_FONT_SYMBOL) {
+    w5 = w5 + bayan_pdf_char_width(w5f, 129) + bayan_pdf_char_width(w5f, 141) + bayan_pdf_char_width(w5f, 143);
+    w5 = w5 + bayan_pdf_char_width(w5f, 144) + bayan_pdf_char_width(w5f, 157);
+    w5f = w5f + 1;
+}
+assert_eq(w5, 0, "metrics: the five undefined codes are 0 in all twelve text faces");
+assert_eq(bayan_pdf_char_width(PDF_FONT_ZAPFDINGBATS, 143), 0,
+  "metrics: (and 0x8F in ZapfDingbats, which does not define it)");
+
+# bayan_pdf_measure's ASCII path reads the same table, in every face.
+var asc = alloc(96);
+var asc_i = 0;
+while (asc_i < 95) { store8(asc + asc_i, 32 + asc_i); asc_i = asc_i + 1; }
+var asc_f = 0;
+var asc_bad = 0;
+while (asc_f < PDF_FONT_COUNT) {
+    var asc_sum = 0;
+    asc_i = 0;
+    while (asc_i < 95) { asc_sum = asc_sum + bayan_pdf_char_width(asc_f, 32 + asc_i); asc_i = asc_i + 1; }
+    if (bayan_pdf_measure(asc_f, 1000, str_new(asc, 95)) != asc_sum) { asc_bad = asc_bad + 1; }
+    asc_f = asc_f + 1;
+}
+assert_eq(asc_bad, 0, "measure: printable ASCII is the sum of its table widths in all 14 faces");
+assert_eq(bayan_pdf_measure(PDF_FONT_HELVETICA, 1000, str_from("aéa")), 1668,
+  "measure: around a codepoint that is not ASCII");
+assert_eq(bayan_pdf_measure(PDF_FONT_HELVETICA, 1000, str_from("a\x7f")), 556, "measure: and DEL still has no width");
+
+# ============================================================================
+test_group("cost: a word cut at the column is measured once (1.11.3)");
+# Each cut measured the whole remaining word again, so a word of n bytes cost n
+# a line: 20 KB in an 8 pt column took 18 s. The figure is the time ratio over
+# the input ratio between two sizes eight times apart, the fastest of three runs
+# at each: about 1 for a linear path, about 8 for a quadratic one. It fails
+# above 3, three attempts running (tests/parse_scaling.cyr's method).
+fn pw_wrap_ns(s: Str): i64 {
+    var b = 0;
+    var i = 0;
+    while (i < 3) {
+        var t0 = clock_now_ns();
+        bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, 8000, s);
+        var dt = clock_now_ns() - t0;
+        if (i == 0 || dt < b) { b = dt; }
+        i = i + 1;
+    }
+    if (b < 1) { b = 1; }
+    return b;
+}
+fn pw_wrap_ratio10(): i64 {
+    var small = pw_rep(97, 1000);
+    var large = pw_rep(97, 8000);
+    return pw_wrap_ns(large) * 10 / (pw_wrap_ns(small) * 8);
+}
+var wr10 = pw_wrap_ratio10();
+if (wr10 > 30) { wr10 = pw_wrap_ratio10(); }
+if (wr10 > 30) { wr10 = pw_wrap_ratio10(); }
+assert_lte(wr10, 30, "wrap_fit: eight times the word costs about eight times the time (x10)");
+assert_eq(vec_len(bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, 8000, pw_rep(97, 1000))), 1000,
+  "wrap_fit: (one glyph a line in that column)");
+var wc = bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, COLUMN, pw_rep(87, 1000));
+assert_eq(vec_len(wc), 24, "wrap_fit: 1,000 'W' in a 451 pt column are 24 lines");
+assert_eq(str_len(vec_get(wc, 23)), 11, "wrap_fit: (43 a line, the last of 11)");
+
+# Measuring ASCII in a standard-14 face reads the face's table, where it went
+# through the decoder, the font's kind three times and the WinAnsi map for each
+# byte: 5.3 times a plain loop over the table, and about 1.1 now.
+var mtext = pw_rep(101, 40000);
+var msink = 0;
+fn pw_table_sum(t, p, n): i64 {
+    var sum = 0;
+    var i = 0;
+    while (i < n) {
+        var k = t + (load8(p + i) - 32) * 2;
+        sum = sum + _pdff_a2i(load8(k)) * 64 + _pdff_a2i(load8(k + 1));
+        i = i + 1;
+    }
+    return sum;
+}
+fn pw_measure_ratio10(): i64 {
+    var bm = 0;
+    var bt = 0;
+    var i = 0;
+    while (i < 3) {
+        var t0 = clock_now_ns();
+        msink = msink + bayan_pdf_measure(PDF_FONT_HELVETICA, 1000, mtext);
+        var t1 = clock_now_ns();
+        msink = msink - pw_table_sum(_pdff_table(PDF_FONT_HELVETICA), str_data(mtext), str_len(mtext));
+        var t2 = clock_now_ns();
+        if (i == 0 || t1 - t0 < bm) { bm = t1 - t0; }
+        if (i == 0 || t2 - t1 < bt) { bt = t2 - t1; }
+        i = i + 1;
+    }
+    if (bt < 1) { bt = 1; }
+    return bm * 10 / bt;
+}
+var mr10 = pw_measure_ratio10();
+if (mr10 > 30) { mr10 = pw_measure_ratio10(); }
+if (mr10 > 30) { mr10 = pw_measure_ratio10(); }
+assert_lte(mr10, 30, "measure: ASCII costs no more than three times a plain loop over the table (x10)");
+assert_eq(msink, 0, "measure: (and is the same sum)");
+
+# ============================================================================
+test_group("wrap: a run of spaces is measured as it is drawn (1.11.3)");
+# A line is a view of the text, so every space of a run is in it. The run
+# counted as one, and this line measured 544.9 pt in a 451 pt column.
+var sp_sb = str_builder_new();
+str_builder_add_cstr(sp_sb, "wide");
+str_builder_add(sp_sb, pw_rep(32, 98));
+str_builder_add_cstr(sp_sb, "run of spaces inside one line");
+var SPACED = str_builder_build(sp_sb);
+var gp = bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 11000, COLUMN, SPACED);
+assert_lte(pw_widest(PDF_FONT_HELVETICA, 11000, gp), COLUMN, "wrap_fit: a line holding a run of spaces fits");
+assert_eq(vec_len(gp), 2, "wrap_fit: (two lines, where it was one)");
+var gw = bayan_pdf_wrap(PDF_FONT_HELVETICA, 11000, COLUMN, SPACED);
+assert_lte(pw_widest(PDF_FONT_HELVETICA, 11000, gw), COLUMN, "wrap: and bayan_pdf_wrap's does");
+assert_eq(vec_len(gw), 2, "wrap: (two lines)");
+var gk = bayan_pdf_wrap(PDF_FONT_HELVETICA, 11000, COLUMN, str_from("two  spaces  stay"));
+assert_eq(str_eq_cstr(vec_get(gk, 0), "two  spaces  stay"), 1, "wrap: a run that fits stays in its line");
+# 'a' is 556 and a space 278: "a  a" is 1668, which 16 pt at 10 pt does not hold.
+assert_eq(vec_len(bayan_pdf_wrap(PDF_FONT_HELVETICA, 10000, 16000, str_from("a  a"))), 2,
+  "wrap: the second space counts");
+assert_eq(vec_len(bayan_pdf_wrap(PDF_FONT_HELVETICA, 10000, 16680, str_from("a  a"))), 1,
+  "wrap: and not more than it is wide");
+assert_eq(vec_len(bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 10000, 16000, str_from("a \ta"))), 2,
+  "wrap_fit: a tab counts as a space");
+assert_eq(vec_len(bayan_pdf_wrap_fit(PDF_FONT_HELVETICA, 10000, 16680, str_from("a \ta"))), 1,
+  "wrap_fit: (one space wide)");
+
+# ============================================================================
+test_group("info: a text string is PDFDocEncoding or UTF-16BE, never WinAnsi (1.11.3)");
+# The raw bytes of /Info /Title after setting `v`, and whether it is <hex>.
+var inf_hex = 0;
+fn pw_title(v: Str): Str {
+    var d = bayan_pdf_new();
+    pw_page(d);
+    if (bayan_pdf_set_info(d, "Title", v) != 0) { return str_from("refused"); }
+    var r = bayan_pdf_parse(bayan_pdf_to_bytes(d));
+    var o = bayan_pdf_dict_lookup(r, bayan_pdf_dict_lookup(r, bayan_pdf_trailer(r), "Info"), "Title");
+    inf_hex = 0;
+    if (bayan_pdf_obj_is_hex(o)) { inf_hex = 1; }
+    return bayan_pdf_obj_bytes(o);
+}
+fn pw_is(s: Str, bytes, n): i64 {
+    if (str_len(s) != n) { return 0; }
+    return memeq(str_data(s), bytes, n);
+}
+# U+2019 is WinAnsi 0x92, which PDFDocEncoding reads as the trade mark sign.
+assert_eq(pw_is(pw_title(str_from("It’s")), "\xfe\xff\x00I\x00t\x20\x19\x00s", 10), 1,
+  "info: a curly quote is written as UTF-16BE (was WinAnsi's 0x92)");
+assert_eq(inf_hex, 1, "info: (in a hex string)");
+assert_eq(pw_is(pw_title(str_from("— “Q” …")), "\xfe\xff\x20\x14\x00 \x20\x1c\x00Q\x20\x1d\x00 \x20\x26", 16), 1,
+  "info: so are dashes, double quotes and the ellipsis");
+assert_eq(pw_is(pw_title(str_from("a\xc2\xa0b")), "\xfe\xff\x00a\x00\xa0\x00b", 8), 1,
+  "info: and a no-break space, whose byte is the euro sign there");
+assert_eq(pw_is(pw_title(str_from("a\xc2\xad")), "\xfe\xff\x00a\x00\xad", 6), 1,
+  "info: and a soft hyphen, undefined there");
+assert_eq(pw_is(pw_title(str_from("a\x1b")), "\xfe\xff\x00a\x00\x1b", 6), 1,
+  "info: and a control character, an accent there");
+assert_eq(pw_is(pw_title(str_from("þÿ rune")), "\xfe\xff\x00\xfe\x00\xff\x00 \x00r\x00u\x00n\x00e", 16), 1,
+  "info: and Latin-1 text that begins like a UTF-16 byte-order mark");
+assert_eq(pw_is(pw_title(str_from("ÿþ")), "\xfe\xff\x00\xff\x00\xfe", 6), 1, "info: (of either order)");
+assert_eq(pw_is(pw_title(str_from("ï»¿")), "\xfe\xff\x00\xef\x00\xbb\x00\xbf", 8), 1, "info: (or like UTF-8's)");
+assert_eq(pw_is(pw_title(str_from("Résumé þ £5\n\tend")), "R\xe9sum\xe9 \xfe \xa35\n\tend", 16), 1,
+  "info: Latin-1 the two encodings share is still a literal string");
+assert_eq(inf_hex, 0, "info: (not hex)");
+assert_eq(str_eq_cstr(pw_title(str_from("plain")), "plain"), 1, "info: as ASCII is");
+assert_eq(pw_is(pw_title(str_from("日")), "\xfe\xff\x65\xe5", 4), 1,
+  "info: and what WinAnsi lacks is UTF-16BE, as before");
+var inf = bayan_pdf_new();
+bayan_pdf_winansi(str_from("✓"), PDF_WINANSI_SUBSTITUTE, 0);
+_pdf_err_msg = 0;
+assert_eq(bayan_pdf_set_info(inf, "Author", str_from("日")), 0, "info: a value WinAnsi lacks is set");
+assert_eq(str_len(str_from(bayan_pdf_last_error())), 0, "info: leaving no last error behind a success");
+assert_eq(bayan_pdf_set_info(inf, "Author", str_from("\xff")), 0 - 1, "info: malformed UTF-8 is refused");
+assert_eq(str_eq_cstr(str_from(bayan_pdf_doc_error(inf)), "/Info value is not valid UTF-8"), 1, "info: by name");
+
+# ============================================================================
+test_group("text state: the font in force is the viewer's (1.11.3)");
+# No font was ever selected: no viewer draws the text, and the show answered 0.
+var nf = bayan_pdf_new();
+var nfp = pw_page(nf);
+bayan_pdf_text_begin(nfp);
+assert_eq(bayan_pdf_text_show(nfp, str_from("invisible")), 0 - 1, "font: a show before any text_font is refused");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(nf)), "no font selected"), 1, "font: by name");
+assert_eq(bayan_pdf_text_show_line(nfp, str_from("invisible")), 0 - 1, "font: show_line too");
+assert_eq(bayan_pdf_raw_op(nfp, str_from("/F1 12 Tf")), 0, "font: a Tf of the caller's own, through raw_op,");
+assert_eq(bayan_pdf_text_show(nfp, str_from("visible")), 0, "font: counts as one");
+# A font set cannot know what that Tf named, so it selects its face again.
+bayan_pdf_text_font(nfp, SET, 12000);
+bayan_pdf_text_show(nfp, str_from("a"));
+bayan_pdf_text_show(nfp, str_from("b"));
+bayan_pdf_raw_op(nfp, str_from("/F9 7 Tf"));
+bayan_pdf_text_show(nfp, str_from("c"));
+var nfc = str_builder_build(load64(nfp + 24));
+fn pw_count(hay: Str, needle): i64 {
+    var n = 0;
+    var k = strlen(needle);
+    var i = 0;
+    while (i + k <= str_len(hay)) { if (memeq(str_data(hay) + i, needle, k) == 1) { n = n + 1; } i = i + 1; }
+    return n;
+}
+assert_eq(pw_count(nfc, "/F1 12 Tf\n"), 3, "font: the caller's, the set's, and the set's again after a raw Tf");
+
+# Q restores the font of before the q, so a show after it is in that one.
+var rf = bayan_pdf_new();
+var rfp = pw_page(rf);
+bayan_pdf_text_at(rfp, SANS, 12000, 72000, 700000, str_from("AB"));
+bayan_pdf_gsave(rfp);
+bayan_pdf_text_at(rfp, PDF_FONT_HELVETICA, 12000, 72000, 680000, str_from("BA"));
+bayan_pdf_gsave(rfp);
+bayan_pdf_text_at(rfp, PDF_FONT_COURIER, 9000, 72000, 660000, str_from("deep"));
+bayan_pdf_grestore(rfp);
+assert_eq(load64(rfp + 64), PDF_FONT_HELVETICA, "font: the inner Q restores Helvetica");
+assert_eq(load64(rfp + 72), 12000, "font: and its size");
+bayan_pdf_grestore(rfp);
+bayan_pdf_text_begin(rfp);
+bayan_pdf_text_pos(rfp, 72000, 640000);
+assert_eq(bayan_pdf_text_show(rfp, str_from("A")), 0, "font: after the outer Q a show needs no text_font");
+bayan_pdf_text_end(rfp);
+var rfc = str_builder_build(load64(rfp + 24));
+assert_eq(str_contains_cstr(rfc, "(A) Tj"), 0, "font: and writes no WinAnsi bytes in the two-byte font the Q restored");
+var rfb = bayan_pdf_to_bytes(rf);
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(bayan_pdf_parse(rfb)), "AB\n\nBA\n\ndeep\n\nA"), 1,
+  "font: the page reads back");
+# A font selected only inside q..Q is gone after it.
+var gf = bayan_pdf_new();
+var gfp = pw_page(gf);
+bayan_pdf_gsave(gfp);
+bayan_pdf_text_at(gfp, PDF_FONT_HELVETICA, 12000, 72000, 700000, str_from("in"));
+bayan_pdf_grestore(gfp);
+bayan_pdf_text_begin(gfp);
+assert_eq(bayan_pdf_text_show(gfp, str_from("out")), 0 - 1,
+  "font: one selected only inside q..Q is not in force after it");
+# A refused text_font leaves the font that was.
+var kf = bayan_pdf_new();
+var kfp = pw_page(kf);
+bayan_pdf_text_begin(kfp);
+bayan_pdf_text_font(kfp, PDF_FONT_COURIER, 9000);
+bayan_pdf_text_font(kfp, 4242, 9000);
+assert_eq(load64(kfp + 64), PDF_FONT_COURIER, "font: a refused text_font changes nothing");
+
+# ============================================================================
+test_group("operators: text_at closes its BT, and graphics stay out of it (1.11.3)");
+var ta = bayan_pdf_new();
+var tap = pw_page(ta);
+assert_eq(bayan_pdf_text_at(tap, PDF_FONT_HELVETICA, 0, 72000, 700000, str_from("x")), 0 - 1,
+  "text_at: a zero size is refused");
+assert_eq(bayan_pdf_text_at(tap, PDF_FONT_HELVETICA, 12000, 72000, 700000, str_from("good")), 0,
+  "text_at: and the next line is drawn (the first left its BT open)");
+assert_eq(bayan_pdf_text_at(tap, 4242, 12000, 72000, 680000, str_from("x")), 0 - 1, "text_at: a bad font is refused");
+assert_eq(bayan_pdf_text_at(tap, PDF_FONT_HELVETICA, 12000, 72000, 680000, str_from("fine")), 0,
+  "text_at: the same way");
+assert_eq(bayan_pdf_text_at(tap, PDF_FONT_HELVETICA, 12000, 72000, 660000, 0), 0 - 1,
+  "text_at: a null string is refused");
+assert_eq(bayan_pdf_doc_error_count(ta), 3, "text_at: and recorded, as the other two are");
+bayan_pdf_set_allow_errors(ta, 1);
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(bayan_pdf_parse(bayan_pdf_to_bytes(ta))), "good\n\nfine"), 1,
+  "text_at: the document can still be written");
+
+var bo = bayan_pdf_new();
+var bop = pw_page(bo);
+bayan_pdf_gsave(bop);
+bayan_pdf_text_begin(bop);
+var bo_n = _pdfw_pos(load64(bop + 24));
+assert_eq(bayan_pdf_gsave(bop), 0 - 1, "in BT..ET: q is refused");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(bo)), "bayan_pdf_gsave inside BT..ET"), 1,
+  "in BT..ET: by name");
+assert_eq(bayan_pdf_grestore(bop), 0 - 1, "in BT..ET: Q is");
+assert_eq(bayan_pdf_rect(bop, 0, 0, 1000, 1000), 0 - 1, "in BT..ET: re is");
+assert_eq(bayan_pdf_move_to(bop, 0, 0), 0 - 1, "in BT..ET: m is");
+assert_eq(bayan_pdf_line_to(bop, 0, 0), 0 - 1, "in BT..ET: l is");
+assert_eq(bayan_pdf_stroke(bop), 0 - 1, "in BT..ET: S is");
+assert_eq(bayan_pdf_fill(bop), 0 - 1, "in BT..ET: f is");
+assert_eq(bayan_pdf_doc_error_count(bo), 7, "in BT..ET: each recorded");
+assert_eq(_pdfw_pos(load64(bop + 24)), bo_n, "in BT..ET: and none written");
+assert_eq(bayan_pdf_set_gray(bop, 500), 0, "in BT..ET: a colour is allowed");
+assert_eq(bayan_pdf_set_rgb(bop, 1, 2, 3), 0, "in BT..ET: (either kind)");
+assert_eq(bayan_pdf_set_line_width(bop, 500), 0, "in BT..ET: and the line width");
+assert_eq(bayan_pdf_text_end(bop), 0, "in BT..ET: the text object closes");
+assert_eq(bayan_pdf_grestore(bop), 0, "in BT..ET: and then Q is accepted, matching the q before it");
+
+# ============================================================================
+test_group("output: a refusal names itself, and a cut-off write is not a failed open (1.11.3)");
+var or1 = bayan_pdf_new();
+_pdf_err_msg = 0;
+assert_eq(str_len(bayan_pdf_to_bytes(or1)), 0, "output: no pages is refused");
+assert_eq(pw_err_has("with no pages"), 1, "output: and the last error says so");
+var or1p = pw_page(or1);
+bayan_pdf_text_begin(or1p);
+assert_eq(str_len(bayan_pdf_to_bytes(or1)), 0, "output: an open BT is refused");
+assert_eq(pw_err_has("unbalanced BT/ET"), 1, "output: and the last error says that");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(or1)), "unbalanced BT/ET"), 1,
+  "output: as the document does, where it went on saying there were no pages");
+bayan_pdf_text_end(or1p);
+assert_gt(str_len(bayan_pdf_to_bytes(or1)), 300, "output: both put right, it is written");
+assert_eq(str_len(str_from(bayan_pdf_doc_error(or1))), 0, "output: and the document names neither");
+assert_eq(bayan_pdf_write_file(or1, 0), 0 - 1, "output: a null path");
+assert_eq(pw_err_has("null output path"), 1, "output: (named)");
+bayan_pdf_text_at(or1p, PDF_FONT_HELVETICA, 11000, 72000, 700000, str_from("✓"));
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(or1)), "U+2713"), 1,
+  "output: a content error is what the document names, not an output call's before it");
+# A content error stays the document's when an output call fails after it.
+bayan_pdf_set_allow_errors(or1, 1);
+assert_eq(bayan_pdf_write_file(or1, "build/no-such-dir/x.pdf"), 0 - 1, "output: a path that cannot be opened");
+assert_eq(pw_err_has("could not open"), 1, "output: (named in the last error)");
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(or1)), "U+2713"), 1,
+  "output: (the document keeps the content's)");
+assert_eq(bayan_pdf_write_file(or1, "/dev/full"), 0 - 1, "output: a disk that fills");
+assert_eq(pw_err_has("the output file is incomplete"), 1, "output: is a short write, not a failed open");
+
+# ============================================================================
+test_group("output: an allocator that is reset leaves nothing in the document (1.11.3)");
+# Twelve pages, a TrueType font and an /Info, written through an arena that is
+# then given to somebody else. The object table and the page dictionaries used
+# to point into it, so the second write read and wrote there.
+fn pw_dozen(): i64 {
+    var d = bayan_pdf_new();
+    bayan_pdf_set_info(d, "Title", str_from("twelve"));
+    var i = 0;
+    while (i < 12) {
+        var p = pw_page(d);
+        bayan_pdf_text_at(p, SANS, 12000, 72000, 700000, str_from("✓ page"));
+        bayan_pdf_text_at(p, PDF_FONT_HELVETICA, 12000, 72000, 680000, str_from("text"));
+        i = i + 1;
+    }
+    return d;
+}
+var ref12 = bayan_pdf_to_bytes(pw_dozen());
+var lent = pw_dozen();
+assert_eq(str_eq(bayan_pdf_to_bytes_a(AR, lent), ref12), 1, "arena: to_bytes_a writes what to_bytes does");
+var ar_p = ar_reuse();
+fn ar_has(p): i64 { if (p >= ar_p && p < ar_p + 524288) { return 1; } return 0; }
+assert_eq(ar_has(load64(lent + 24)), 0, "arena: the object table is the document's own");
+assert_eq(ar_has(load64(lent + 64)), 0, "arena: and the page tree is not the arena's");
+assert_eq(bayan_pdf_obj_count(lent), 1, "arena: (and holds what it did before)");
+assert_eq(bayan_pdf_catalog(lent), 0, "arena: with no catalog of the arena's");
+assert_eq(bayan_pdf_obj_dict_len(bayan_pdf_page_dict(bayan_pdf_page(lent, 0))), 3,
+  "arena: nor a /Parent or /Contents in a page");
+assert_eq(str_eq(bayan_pdf_to_bytes_a(AR, lent), ref12), 1, "arena: a second write through it is the same file");
+ar_p = ar_reuse();
+assert_eq(str_eq(bayan_pdf_to_bytes(lent), ref12), 1, "arena: and a third, through the document's allocator");
+var ar_bad = 0;
+var ar_i = 0;
+while (ar_i < 524288) { if (load8(ar_p + ar_i) != 90) { ar_bad = ar_bad + 1; } ar_i = ar_i + 1; }
+assert_eq(ar_bad, 0, "arena: writing nothing into its new owner's memory");
+# Through the document's own allocator the object table still answers, and a
+# write through the arena after it leaves it as it was.
+assert_eq(bayan_pdf_obj_count(lent) > 12, true, "arena: after that one obj_count is the file's");
+var own_cat = bayan_pdf_catalog(lent);
+var own_pd = bayan_pdf_page_dict(bayan_pdf_page(lent, 0));
+var own_par = bayan_pdf_obj_dict_get(own_pd, "Parent");
+assert_eq(str_eq(bayan_pdf_to_bytes_a(AR, lent), ref12), 1, "arena: a fourth through the arena is the same file again");
+ar_reuse();
+assert_eq(bayan_pdf_catalog(lent), own_cat, "arena: with the catalog the third built still there");
+assert_eq(bayan_pdf_obj_dict_get(own_pd, "Parent"), own_par, "arena: and the /Parent it gave the page");
+assert_eq(str_eq(bayan_pdf_to_bytes(lent), ref12), 1, "arena: and a fifth the same");
+
+# ============================================================================
+test_group("serialiser: a real with no fraction digits stays a real (1.11.3)");
+var r5 = bayan_pdf_obj_parse_buf("5.", 2);
+assert_eq(bayan_pdf_obj_tag(r5), PTAG_REAL, "real: 5. parses as a real");
+var r5b = bayan_pdf_obj_to_bytes(r5);
+assert_eq(str_eq_cstr(r5b, "5."), 1, "real: and is written as one (was the integer 5)");
+assert_eq(bayan_pdf_obj_eq(bayan_pdf_obj_parse_buf(str_data(r5b), str_len(r5b)), r5), true,
+  "real: so it reads back equal");
+assert_eq(str_eq_cstr(bayan_pdf_obj_to_bytes(bayan_pdf_obj_real_new(0 - 7, 0)), "-7."), 1, "real: real_new(-7, 0) too");
+assert_eq(str_eq_cstr(bayan_pdf_obj_to_bytes(bayan_pdf_obj_int_new(5)), "5"), 1,
+  "real: an integer is still an integer");
+assert_eq(str_contains_cstr(ref12, "/MediaBox [0 0 595 842]"), 1, "real: and so is a whole page size");
+
+# ============================================================================
+test_group("memory: what a refusal took goes back (1.11.3)");
+# One operation per k, through PA. Each refused allocation in turn must leave
+# nothing live but, at most, the 24-byte header lib/vec.cyr's vec_new_a keeps
+# when its buffer is refused, which nobody can reach to free.
+var pa_obj = bayan_pdf_obj_array_new();
+var pa_oi = 0;
+while (pa_oi < 60) { bayan_pdf_obj_array_push(pa_obj, bayan_pdf_obj_int_new(1000 + pa_oi)); pa_oi = pa_oi + 1; }
+var pa_keys = vec_new();
+pa_oi = 0;
+while (pa_oi < 16) { vec_push(pa_keys, str_data(pw_rep(65 + pa_oi, 1))); pa_oi = pa_oi + 1; }
+fn pw_op(k): i64 {
+    if (k == 0) { return bayan_pdf_winansi_a(PA, str_from("abc \xff"), PDF_WINANSI_SUBSTITUTE, 0); }
+    if (k == 1) { return bayan_pdf_winansi_a(PA, str_from("abc"), PDF_WINANSI_STRICT, 0); }
+    if (k == 2) { return bayan_pdf_from_winansi_a(PA, str_from("abc")); }
+    if (k == 3) { return _pdfe_utf16be_a(PA, str_from("日 x")); }
+    if (k == 4) { return bayan_pdf_obj_name_new_a(PA, "abc"); }
+    if (k == 5) { return bayan_pdf_obj_array_new_a(PA); }
+    if (k == 6) { return bayan_pdf_obj_dict_new_a(PA); }
+    # Past sixteen lines, so the vec grows too.
+    if (k == 7) { return bayan_pdf_wrap_a(PA, 0, 11000, 1000, str_from("a b c d e f g h i j k l m n o p q r s t")); }
+    if (k == 8) { return bayan_pdf_wrap_fit_a(PA, 0, 11000, 1000, str_from("a\nbcdefghijklmn o p q r s t")); }
+    if (k == 9) { return bayan_pdf_new_a(PA); }
+    if (k == 11) {                          # a seventeenth key, so the vec grows
+        var d = bayan_pdf_obj_dict_new();
+        var i = 0;
+        while (i < 16) { bayan_pdf_obj_dict_set(d, vec_get(pa_keys, i), pa_obj); i = i + 1; }
+        return 1 + bayan_pdf_obj_dict_set_a(PA, d, "Q", pa_obj);
+    }
+    var b = bayan_pdf_obj_to_bytes_a(PA, pa_obj);
+    if (str_len(b) == 0) { return 0; }
+    return b;
+}
+# The most blocks operation k held after a refusal, over every refusal point;
+# 0 - 1 when one of them did not answer 0.
+var pa_sum = 0;                          # and their sum over the points
+fn pw_held(k): i64 {
+    pa_mark(0);
+    pw_op(k);
+    var total = pa_reqs;
+    var worst = 0;
+    pa_sum = 0;
+    var f = 1;
+    while (f <= total) {
+        pa_mark(f);
+        if (pw_op(k) != 0) { return 0 - 1; }
+        if (pa_nlive > worst) { worst = pa_nlive; }
+        pa_sum = pa_sum + pa_nlive;
+        f = f + 1;
+    }
+    return worst;
+}
+assert_eq(pw_held(1), 0, "held: winansi_a");
+assert_eq(pw_held(2), 0, "held: from_winansi_a");
+assert_eq(pw_held(3), 0, "held: the UTF-16BE form");
+assert_eq(pw_held(4), 0, "held: obj_name_new_a");
+assert_eq(pw_held(10), 0, "held: obj_to_bytes_a");
+assert_eq(pw_held(11), 0, "held: obj_dict_set_a");
+assert_lte(pw_held(5), 1, "held: obj_array_new_a (the vec header)");
+assert_gte(pw_held(5), 0, "held: (answering 0 each time)");
+assert_lte(pw_held(6), 1, "held: obj_dict_new_a");
+assert_lte(pw_held(7), 1, "held: wrap_a (that, or the smaller buffer a grown vec leaves in vec_push_a)");
+assert_gte(pw_held(7), 0, "held: (answering 0 each time)");
+assert_eq(pa_sum, 4, "held: (at vec_new_a's second request, and at the three after the vec of 20 lines has grown)");
+assert_lte(pw_held(8), 1, "held: wrap_fit_a");
+assert_gte(pw_held(8), 0, "held: (answering 0 each time)");
+assert_lte(pw_held(9), 1, "held: new_a");
+pa_mark(0);
+assert_eq(pw_op(0), 0, "held: malformed UTF-8 is a refusal with nothing refused");
+assert_eq(pa_nlive, 0, "held: and it keeps nothing either");
+pa_mark(0);
+assert_eq(bayan_pdf_winansi_a(PA, str_from("abc ✓"), PDF_WINANSI_STRICT, 0), 0, "held: a codepoint WinAnsi lacks");
+assert_eq(pa_nlive, 1, "held: keeps the message that names it, and no buffer");
+pa_mark(0);
+pw_op(10);
+assert_eq(pa_nlive, 2, "held: obj_to_bytes_a's success is a Str and its bytes, the builder given back");
+pa_mark(0);
+
+# A refused allocation says so, where it left an earlier text's error in place.
+bayan_pdf_winansi(str_from("✗"), PDF_WINANSI_STRICT, 0);
+var om = bayan_pdf_new_a(PA);
+var omp = pw_page(om);
+bayan_pdf_text_begin(omp);
+bayan_pdf_text_font(omp, PDF_FONT_HELVETICA, 11000);
+pa_mark(1);
+assert_eq(bayan_pdf_text_show(omp, str_from("plain ascii")), 0 - 1, "oom: a show whose transcode is refused fails");
+pa_mark(0);
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(om)), "out of memory"), 1, "oom: as out of memory");
+bayan_pdf_winansi(str_from("✗"), PDF_WINANSI_STRICT, 0);
+pa_mark(2);
+assert_eq(bayan_pdf_winansi_a(PA, str_from("plain"), PDF_WINANSI_STRICT, 0), 0,
+  "oom: a transcode whose Str is refused fails");
+assert_eq(pw_err_has("out of memory"), 1, "oom: (named)");
+bayan_pdf_winansi(str_from("✗"), PDF_WINANSI_STRICT, 0);
+pa_mark(1);
+assert_eq(_pdfe_utf16be_a(PA, str_from("日")), 0, "oom: so does the UTF-16BE form");
+assert_eq(pw_err_has("out of memory"), 1, "oom: (named)");
+# A text_font refused half way leaves the font the stream still names.
+pa_mark(1);
+assert_eq(bayan_pdf_text_font(omp, PDF_FONT_COURIER, 9000), 0 - 1, "oom: text_font, registering a face");
+pa_mark(0);
+assert_eq(load64(omp + 64), PDF_FONT_HELVETICA, "oom: leaves the font that was");
+assert_eq(load64(omp + 72), 11000, "oom: and its size");
+bayan_pdf_text_show_line(omp, str_from("one line"));
+var om_n = pa_nlive;
+bayan_pdf_text_show_line(omp, str_from("another line, as long as it needs to be to outgrow the page's buffer again"));
+assert_eq(pa_nlive, om_n + 1,
+  "held: show_line keeps none of its text (the 1 is the page outgrowing its builder's own 64 bytes)");
+var oi = bayan_pdf_new_a(PA);
+bayan_pdf_set_info(oi, "Title", str_from("first"));
+pa_mark(1);
+assert_eq(bayan_pdf_set_info(oi, "Author", str_from("日")), 0 - 1, "oom: so does set_info");
+pa_mark(0);
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(oi)), "out of memory"), 1, "oom: (named, not as bad UTF-8)");
+var od = bayan_pdf_new_a(PA);
+pa_mark(1);
+assert_eq(bayan_pdf_set_id(od, pw_rep(1, 16), pw_rep(2, 16)), 0 - 1, "oom: and set_id");
+pa_mark(0);
+assert_eq(str_contains_cstr(str_from(bayan_pdf_doc_error(od)), "out of memory"), 1, "oom: (named)");
+# Whichever of set_info's allocations is refused, the entry is refused by name
+# and what it took goes back.
+var os_bad = 0;
+var os_held = 0;
+var os_k = 1;
+while (os_k <= 12) {
+    var os = bayan_pdf_new_a(PA);
+    bayan_pdf_set_info(os, "Title", str_from("first"));
+    pa_mark(os_k);
+    var os_rc = bayan_pdf_set_info(os, "Author", str_from("it’s"));
+    var os_hit = 0;
+    if (pa_reqs >= os_k) { os_hit = 1; }
+    pa_fail = 0;
+    if (os_hit == 1) {
+        if (os_rc != 0 - 1 || bayan_pdf_doc_error_count(os) != 1) { os_bad = os_bad + 1; }
+        if (pa_nlive != 0) { os_held = os_held + 1; }
+    } elif (os_rc != 0) { os_bad = os_bad + 1; }
+    os_k = os_k + 1;
+}
+pa_mark(0);
+assert_eq(os_bad, 0, "oom: set_info refuses, and records, each refused allocation");
+assert_eq(os_held, 0, "oom: keeping none of what it took");
+
+# ============================================================================
+test_group("oom: a run refused part way is taken back out of the page (1.11.3)");
+# With errors allowed the document is written: an open `(` swallowed every operator after it, so five
+# accepted lines were missing in a viewer. Refuse each request of one show in turn, then show another.
+var up_bad = 0;
+var up_hits = 0;
+var up_k = 1;
+while (up_k <= 8) {
+    var up = bayan_pdf_new_a(PA);
+    bayan_pdf_set_allow_errors(up, 1);
+    var upg = pw_page(up);
+    bayan_pdf_text_at(upg, PDF_FONT_HELVETICA, 10000, 72000, 700000, str_from("before"));
+    bayan_pdf_text_begin(upg);
+    bayan_pdf_text_font(upg, PDF_FONT_HELVETICA, 10000);
+    bayan_pdf_text_pos(upg, 72000, 600000);
+    pa_mark(up_k);
+    var up_rc = bayan_pdf_text_show(upg, pw_rep(120, 300));
+    if (up_rc == 0) { up_rc = bayan_pdf_text_show_line(upg, pw_rep(121, 900)); }
+    pa_fail = 0;
+    if (up_rc != 0) { up_hits = up_hits + 1; }
+    bayan_pdf_text_show(upg, str_from("after"));
+    bayan_pdf_text_end(upg);
+    var upb = bayan_pdf_to_bytes_a(default_alloc(), up);
+    # Every string opened is closed: the show's text has no parenthesis of its own.
+    if (pw_count(upb, "(") != pw_count(upb, ") Tj") + pw_count(upb, ") '")) { up_bad = up_bad + 1; }
+    if (pw_count(upb, "(after) Tj") != 1) { up_bad = up_bad + 1; }
+    up_k = up_k + 1;
+}
+assert_gt(up_hits, 2, "undo: the sweep refuses the show itself");
+assert_eq(up_bad, 0, "undo: and the page holds whole strings, and the run after it, every time");
+
+# ============================================================================
+test_group("to_bytes_a: the numbers are the table's the document holds (1.11.3)");
+var pn_d = bayan_pdf_new();
+var pn_g = pw_page(pn_d);
+bayan_pdf_text_at(pn_g, PDF_FONT_HELVETICA, 10000, 72000, 700000, str_from("x"));
+var pn_ar = arena_allocator_growable(65536);
+bayan_pdf_to_bytes_a(pn_ar, pn_d);
+assert_eq(bayan_pdf_page_number(pn_g), 0, "number: none after a first write through an arena, whose table went with it");
+bayan_pdf_to_bytes(pn_d);
+var pn_1 = bayan_pdf_page_number(pn_g);
+assert_gt(pn_1, 0, "number: one after a write of the document's own");
+bayan_pdf_text_at(pn_g, PDF_FONT_TIMES_ROMAN, 10000, 72000, 600000, str_from("y"));
+var pn_b = bayan_pdf_to_bytes_a(pn_ar, pn_d);
+assert_gt(str_len(pn_b), 0, "number: (a write through an arena, with a font more)");
+assert_eq(bayan_pdf_page_number(pn_g), pn_1, "number: which leaves it");
+assert_eq(bayan_pdf_obj_name_eq(bayan_pdf_obj_dict_get(bayan_pdf_obj(pn_d, pn_1), "Type"), "Page"), 1,
+  "number: and it names the page (it named the catalog)");
+reset_via(pn_ar);
+assert_eq(str_eq(bayan_pdf_to_bytes_a(pn_ar, pn_d), bayan_pdf_to_bytes(pn_d)), 1, "number: the bytes are one file either way");
 
 var r = assert_summary();
 syscall(SYS_EXIT, r);

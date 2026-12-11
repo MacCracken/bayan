@@ -30,8 +30,9 @@ reuses the JSON parser's machinery to build them.**
   release, as the filing asked.
 - What the tree cannot hold is refused, loudly: anchors and aliases, tags, block scalars, flow
   mappings, multi-document streams. The subset is listed in `src/yaml.cyr`'s header.
-- `yaml.cyr` references json internals (`_jp_state_init`, `_jp_set_err`, `_jp_parse_number`, the
-  constructors), so it comes after `json.cyr` in every module list.
+- `yaml.cyr` references json internals (`_jp_state_init`, `_jp_set_err`, the number reader, the key
+  set, the constructors; from 1.11.3 the UTF-8 check too), so it comes after `json.cyr` in every
+  module list.
 
 ## Consequences
 
@@ -44,7 +45,11 @@ reuses the JSON parser's machinery to build them.**
   duplicate key became two pairs that were read two ways: bayan's lookup took the first, and any
   JSON reader of the serialised output the last. YAML has refused duplicate keys since. The scanner
   is shared too, and that cut both ways: an integer past i64 (`uid: 18446744073709551616`) became
-  0 in both formats, and json's number fix at 1.5.1 fixed yaml with it.
+  0 in both formats, and json's number fix at 1.5.1 fixed yaml with it. What json's *parser* refuses
+  is not shared, and has to be applied here: 1.11.2 made json refuse raw control bytes and invalid
+  UTF-8 ([ADR 0015](0015-json-numbers-and-strings-read-as-serde-json-reads-them.md)), and until
+  1.11.3 yaml still filled the same tree with them, so a tree it had accepted could serialise to
+  JSON that `bayan_json_v_parse` refused. yaml refuses them now, by YAML 1.2's own rule (section 5.1).
 - **Negative** — the tree records values, not how they were written. A string cell does not say
   which quote produced it, so anything that depends on the quote style has to happen in the parser.
   That is [ADR 0009](0009-toml-strings-are-decoded-in-the-parser.md)'s argument, and why yaml's

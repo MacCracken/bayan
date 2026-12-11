@@ -17,7 +17,9 @@ So a module that declares a `const` can be in a program once. Measured at bayan 
 | `toml` | `TOML_K_*` (1.10.0) | **refused since 1.10.0** |
 | `toml_tree` | `TOML_DT_*` and its private `_TC_*` / `_TF_*` (1.11.0) | refused since it shipped (1.11.0) |
 | `bigint` | `U256_SIZE` (1.10.0) | **refused since 1.10.0** |
-| `base64`, `csv`, `u128`, `cyml`, `dtoa` | none | builds, with one "duplicate fn" warning per function |
+| `dtoa` | `_DSF_*` (1.11.2) | refused since 1.11.2 |
+| `tz` | `_BTZ_*` (1.11.2) | refused since it shipped (1.11.2) |
+| `base64`, `csv`, `u128`, `cyml` | none | builds, with one "duplicate fn" warning per function |
 
 A program gets a second copy in three ways:
 

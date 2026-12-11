@@ -520,7 +520,7 @@ assert_eq(vec_len(bayan_toml_section_pairs(vec_get(vc6, 1))), 1, "toml: and its 
 #    which is the one distinction this Result variant exists to draw.
 var vc7_tag, vc7 = bayan_toml_parse_file_r("tests/fixtures/toml/empty.toml");
 assert_eq(is_err_result(vc7_tag), 0, "toml: parse_file_r reads an empty file as a legal empty document");
-assert_eq(vec_len(vc7), 0, "toml: with zero sections");
+assert_eq(vec_len(vc7), 1, "toml: with its root section, empty (1.11.3: it had none)");
 assert_eq(is_err_result(bayan_toml_parse_file_r("tests/fixtures/toml/does-not-exist.toml")), 1,
   "toml: while a MISSING file is still an error — the two are distinguishable again");
 
@@ -1656,9 +1656,9 @@ assert_eq(bayan_pdf_font_id("Times-Bold"), PDF_FONT_TIMES_BOLD, "pdf: font looku
 assert_eq(bayan_pdf_font_id("Comic Sans"), 0 - 1, "pdf: an unknown face is rejected, not guessed");
 assert_eq(str_eq_cstr(bayan_pdf_font_name(PDF_FONT_SYMBOL), "Symbol"), 1, "pdf: face id back to its name");
 
-# The five CP1252 holes have no glyph in ANY face. _pdff_width must test them
-# before the Courier shortcut, or the four Courier faces answer 600 there and
-# silently disagree with the other ten.
+# The five CP1252 holes have no glyph in any text face. _pdff_width must test
+# them in the Courier shortcut, or the four Courier faces answer 600 there and
+# silently disagree with the other eight.
 assert_eq(bayan_pdf_char_width(PDF_FONT_HELVETICA, 129), 0, "pdf: 0x81 is undefined in WinAnsi");
 assert_eq(bayan_pdf_char_width(PDF_FONT_COURIER, 129), 0, "pdf: 0x81 is undefined in Courier too");
 assert_eq(bayan_pdf_char_width(PDF_FONT_COURIER, 157), 0, "pdf: 0x9D likewise");
@@ -5458,6 +5458,8 @@ test_group("typed names: every public constant is a const, with its 1.9.0 value 
 #assert JTAG_OBJ == 6, "typed names: JTAG_OBJ is 6, its 1.9.0 value, and a const";
 #assert JTAG_UINT == 7, "typed names: JTAG_UINT is 7 (1.11.2), and a const";
 #assert JSON_OPT_KEEP_DUPLICATES == 1, "typed names: JSON_OPT_KEEP_DUPLICATES is 1 (1.11.2), and a const";
+#assert JSON_OPT_KEEP_OUT_OF_RANGE == 2, "typed names: JSON_OPT_KEEP_OUT_OF_RANGE is 2 (1.11.3), and a const";
+#assert (JSON_OPT_KEEP_DUPLICATES | JSON_OPT_KEEP_OUT_OF_RANGE) == _JSON_OPT_ALL, "typed names: _JSON_OPT_ALL is every public option";
 #assert JSON_MAX_DEPTH_CEILING == 4096, "typed names: JSON_MAX_DEPTH_CEILING is 4096 (1.11.2), and a const";
 #assert JV_SIZE == 24, "typed names: JV_SIZE is 24, its 1.9.0 value, and a const";
 #assert JS_EV_OBJECT_START == 0, "typed names: JS_EV_OBJECT_START is 0, its 1.9.0 value, and a const";
@@ -6159,7 +6161,9 @@ test_group("pdf: a filter chain gives back each stage's output once the next has
 # stage reading the one before. A stage's output was never given back: not when the next stage
 # had copied it out, not when the next stage or a /DecodeParms value refused. Under TFA a decoded
 # stream holds its answer (a buffer and a header) and nothing else; a refused one, nothing.
-var tf_pdoc = bayan_pdf_new();
+# The answer is kept on the stream's cell, so from 1.11.3 the chain runs on the DOCUMENT's
+# allocator whatever `a` is: TFA is the document's here, and was the `a` of the call.
+var tf_pdoc = bayan_pdf_new_a(TFA);
 # The blocks still live after `data` is decoded through /Filter `f` (and /DecodeParms `parms`).
 var tf_got = 0;
 fn _tf_chain_held(f, parms, data): i64 {
@@ -6172,7 +6176,7 @@ fn _tf_chain_held(f, parms, data): i64 {
     store64(st + 16, str_from(data));
     store64(st + 24, 0);
     var m = tf_n;
-    tf_got = bayan_pdf_stream_data_a(TFA, tf_pdoc, st);
+    tf_got = bayan_pdf_stream_data_a(default_alloc(), tf_pdoc, st);
     return _tf_live(m);
 }
 fn _tf_names(n1, n2): i64 {

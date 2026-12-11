@@ -16,9 +16,12 @@ Checks performed:
   1. Structure — ten tables, each exactly 448 characters drawn only from the
      base64 alphabet, plus a 96-character WinAnsi block.
   2. Documented Adobe widths — spot values from the Core-14 AFM set.
+     Through 1.11.2 no spot value fell on the nine that were wrong: Symbol's
+     Upsilon (0), and the micro sign of six faces (1.11.3).
   3. The five CP1252 holes (0x81 0x8D 0x8F 0x90 0x9D) carry no glyph in any
      WinAnsi-encoded face. Symbol and ZapfDingbats are exempt: they use their
      own built-in encodings, where those codes are real glyphs.
+     Every code those two encodings define carries a width (1.11.3).
   4. No table has collapsed to mostly zeros — a floor the spot checks alone
      would not catch if they happened to miss the damaged codes.
   5. The WinAnsi 0x80..0x9F block decodes to exactly what Python's own cp1252
@@ -62,6 +65,12 @@ SPOT = [
     ("Times-Roman", "#", 500), ("Times-Roman", "m", 778),
     ("Times-Bold", "A", 722), ("Times-Italic", "A", 611),
     ("Times-BoldItalic", "A", 667),
+    ("Symbol", "U", 690), ("Symbol", "a", 631),
+    ("ZapfDingbats", "\x81", 390), ("ZapfDingbats", "\x8d", 334),
+    ("Helvetica", "\xb5", 556), ("Helvetica-Bold", "\xb5", 611),
+    ("Helvetica-Oblique", "\xb5", 556), ("Helvetica-BoldOblique", "\xb5", 611),
+    ("Times-Roman", "\xb5", 500), ("Times-Bold", "\xb5", 556),
+    ("Times-Italic", "\xb5", 500), ("Times-BoldItalic", "\xb5", 576),
 ]
 
 # CP1252 has no glyph at these five codes, so every WinAnsi-encoded face must
@@ -76,6 +85,13 @@ HOLES = [0x81, 0x8D, 0x8F, 0x90, 0x9D]
 # widths at 0x81 and 0x8D). Excluding them is a fact about the encoding, not a
 # waiver — applying the rule to them was this checker's own bug on first run.
 SYMBOLIC = {"Symbol", "ZapfDingbats"}
+
+# The codes those two encodings define (PDF 32000-1 Annex D.5 and D.6).
+BUILTIN_CODES = {
+    "Symbol": [*range(0x20, 0x7F), *range(0xA0, 0xF0), *range(0xF1, 0xFF)],
+    "ZapfDingbats": [*range(0x20, 0x7F), *range(0x80, 0x8E),
+                     *range(0xA1, 0xF0), *range(0xF1, 0xFF)],
+}
 
 
 def decode(s):
@@ -128,6 +144,12 @@ def main():
                 errors.append(
                     f"{face}: code {hex(h)} is undefined in CP1252 but has "
                     f"width {w[h - 32]}")
+
+    for face, codes in BUILTIN_CODES.items():
+        for c in codes:
+            if face in widths and widths[face][c - 32] == 0:
+                errors.append(f"{face}: code {hex(c)} is in the built-in "
+                              f"encoding but has width 0")
 
     # A sanity floor: a table that decoded to mostly zeros would pass the spot
     # checks if they happened to miss it.

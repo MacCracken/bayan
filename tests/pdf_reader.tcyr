@@ -1,0 +1,1260 @@
+# pdf_reader.tcyr — the PDF reader on files that are broken, hostile or merely unusual (1.11.3).
+#
+# tests/bayan.tcyr and tests/pdf_flate.tcyr read fixtures and the writer's own output. The
+# defects of 1.11.3's audit needed files neither holds: object streams that name each other,
+# dictionaries whose values are null, entries that overlap, sections that contradict. Each file
+# here is built byte by byte with the small builder below, so every offset is the real one and
+# only what a row is about is wrong.
+#
+# Costs are asserted as bytes of heap, diagnostics or budget spent, never as time. The limits
+# are lowered where a row reaches one, since a file that reaches the real one takes seconds.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+include "lib/sankoch.cyr"
+
+include "src/pdf.cyr"
+
+alloc_init();
+bayan_pdf_set_inflate(&zlib_decompress);
+
+# --- the builder --------------------------------------------------------------
+#
+# rb_start, then objects in any order, then rb_classic or rb_xstream. RB holds the bytes,
+# rb_kind / rb_a / rb_b one cross-reference entry an object: 0 free, 1 at offset a, 2 in object
+# stream a at index b.
+const RB_MAX = 4096;
+var RB = 0;
+var rb_kind = alloc(RB_MAX * 8);
+var rb_a = alloc(RB_MAX * 8);
+var rb_b = alloc(RB_MAX * 8);
+var rb_top = 0;                 # the highest object number so far
+var rb_last = 0;                # the offset of the last cross-reference section
+
+# What a builder holds, as a C string.
+fn rb_c(sb): cstring { return str_cstr(str_builder_build(sb)); }
+fn rb_start(): i64 {
+    RB = str_builder_new();
+    var i = 0;
+    while (i < RB_MAX) { store64(rb_kind + i * 8, 0); store64(rb_a + i * 8, 0); store64(rb_b + i * 8, 0); i = i + 1; }
+    rb_top = 0;
+    str_builder_add_cstr(RB, "%PDF-1.5\n");
+    return 0;
+}
+fn rb_at(): i64 { return load64(RB + 8); }
+fn rb(s: cstring): i64 { str_builder_add_cstr(RB, s); return 0; }
+fn rb_int(n): i64 { str_builder_add_int(RB, n); return 0; }
+fn rb_entry(n, k, a, b): i64 {
+    store64(rb_kind + n * 8, k);
+    store64(rb_a + n * 8, a);
+    store64(rb_b + n * 8, b);
+    if (n > rb_top) { rb_top = n; }
+    return 0;
+}
+# `n 0 obj`, its offset recorded.
+fn rb_head(n): i64 {
+    rb_entry(n, 1, rb_at(), 0);
+    rb_int(n);
+    rb(" 0 obj\n");
+    return 0;
+}
+fn rb_obj(n, body: cstring): i64 {
+    rb_head(n);
+    rb(body);
+    rb("\nendobj\n");
+    return 0;
+}
+# Object `n`, a stream of `len` bytes with `extra` in its dictionary.
+fn rb_stream(n, extra: cstring, data, len): i64 {
+    rb_head(n);
+    rb("<<");
+    rb(extra);
+    rb("/Length ");
+    rb_int(len);
+    rb(">>stream\n");
+    str_builder_add(RB, str_new(data, len));
+    rb("\nendstream\nendobj\n");
+    return 0;
+}
+fn rb_text(n, extra: cstring, data: cstring): i64 { return rb_stream(n, extra, data, strlen(data)); }
+fn rb_pad(n, width): i64 {
+    var d = 1;
+    var i = 1;
+    while (i < width) { d = d * 10; i = i + 1; }
+    while (d > 0) { str_builder_putc(RB, 48 + (n / d) % 10); d = d / 10; }
+    return 0;
+}
+# A classic table of objects `first` .. `last`, and its trailer.
+fn rb_table(first, last, size, extra: cstring): i64 {
+    rb_last = rb_at();
+    rb("xref\n");
+    rb_int(first);
+    rb(" ");
+    rb_int(last - first + 1);
+    rb("\n");
+    var i = first;
+    while (i <= last) {
+        if (i > 0 && load64(rb_kind + i * 8) == 1) {
+            rb_pad(load64(rb_a + i * 8), 10);
+            rb(" 00000 n \n");
+        } else { rb("0000000000 65535 f \n"); }
+        i = i + 1;
+    }
+    rb("trailer\n<</Size ");
+    rb_int(size);
+    rb("/Root 1 0 R");
+    rb(extra);
+    rb(">>\n");
+    return rb_end();
+}
+fn rb_end(): i64 {
+    rb("startxref\n");
+    rb_int(rb_last);
+    rb("\n%%EOF\n");
+    return 0;
+}
+fn rb_classic(extra: cstring): Str {
+    rb_table(0, rb_top, rb_top + 1, extra);
+    return str_builder_build(RB);
+}
+fn rb_be(p, v, n): i64 {
+    var i = n - 1;
+    while (i >= 0) { store8(p + i, v & 255); v = v >> 8; i = i - 1; }
+    return 0;
+}
+# The /W [1 4 2] rows of objects `first` .. `last` at `p`; answers the bytes written.
+fn rb_rows(p, first, last): i64 {
+    var i = first;
+    var w = 0;
+    while (i <= last) {
+        store8(p + w, load64(rb_kind + i * 8));
+        rb_be(p + w + 1, load64(rb_a + i * 8), 4);
+        rb_be(p + w + 5, load64(rb_b + i * 8), 2);
+        w = w + 7;
+        i = i + 1;
+    }
+    return w;
+}
+# The whole table as a cross-reference stream, object rb_top + 1, after the body. `index` is its
+# /Index when it has one, and `rows` / `len` its data when not the plain rows.
+fn rb_xstream(extra: cstring): Str {
+    var n = rb_top + 1;
+    rb_entry(n, 1, rb_at(), 0);
+    var p = alloc((n + 1) * 7);
+    var len = rb_rows(p, 0, n);
+    rb_last = rb_at();
+    var d = str_builder_new();
+    str_builder_add_cstr(d, "/Type/XRef/W[1 4 2]/Root 1 0 R/Size ");
+    str_builder_add_int(d, n + 1);
+    str_builder_add_cstr(d, extra);
+    rb_stream(n, rb_c(d), p, len);
+    rb_end();
+    return str_builder_build(RB);
+}
+# An object stream, object `n`: its header and its bodies, both as text.
+fn rb_objstm(n, count, header: cstring, bodies: cstring): i64 {
+    var d = str_builder_new();
+    str_builder_add_cstr(d, "/Type/ObjStm/N ");
+    str_builder_add_int(d, count);
+    str_builder_add_cstr(d, "/First ");
+    str_builder_add_int(d, strlen(header));
+    var b = str_builder_new();
+    str_builder_add_cstr(b, header);
+    str_builder_add_cstr(b, bodies);
+    var s = str_builder_build(b);
+    rb_stream(n, rb_c(d), str_data(s), str_len(s));
+    return 0;
+}
+# The catalog and a tree of one page, object 3, with the page's own entries given.
+fn rb_page(entries: cstring): i64 {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_obj(2, "<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 300 400]>>");
+    rb_head(3);
+    rb("<</Type/Page/Parent 2 0 R");
+    rb(entries);
+    rb(">>\nendobj\n");
+    return 0;
+}
+
+# --- the questions ------------------------------------------------------------
+var rd = 0;                     # the document the last rq_open gave
+fn rq_open(s: Str): i64 { rd = bayan_pdf_parse(s); return rd; }
+fn rq_is(got: Str, want: cstring): i64 { return str_eq_cstr(got, want); }
+fn rq_err(want: cstring): i64 { return str_eq_cstr(str_from(bayan_pdf_doc_error(rd)), want); }
+fn rq_last(want: cstring): i64 { return str_eq_cstr(str_from(bayan_pdf_last_error()), want); }
+fn rq_content(i): Str { return bayan_pdf_page_content(rd, bayan_pdf_page(rd, i)); }
+fn rq_data(n): Str { return bayan_pdf_stream_data(rd, bayan_pdf_obj(rd, n)); }
+fn rq_ury(i): i64 {
+    var mb: i64[4];
+    if (bayan_pdf_page_media_box(bayan_pdf_page(rd, i), &mb) != 0) { return 0 - 1; }
+    return load64(&mb + 24);
+}
+
+test_group("pdf reader: an object that fails is parsed once (1.11.3, B1)");
+# The cache slot of a failed object was cleared, so every reference to it parsed it again into
+# memory nothing gives back.
+rb_page("/Contents 4 0 R");
+rb_head(4);
+rb("[");
+var r1_i = 0;
+while (r1_i < 200) { rb("1 2 3 (abc) /Name "); r1_i = r1_i + 1; }
+rb(")]\nendobj\n");
+rq_open(rb_classic(""));
+assert_neq(rd, 0, "failed object: the file opens");
+assert_eq(bayan_pdf_obj(rd, 4), 0, "failed object: object 4 does not parse");
+var r1_used = alloc_used();
+r1_i = 0;
+while (r1_i < 1000) { bayan_pdf_obj(rd, 4); r1_i = r1_i + 1; }
+assert_lt(alloc_used() - r1_used, 4096, "failed object: a thousand more lookups parse it no more");
+assert_eq(bayan_pdf_doc_error_count(rd), 1, "failed object: and its reason is recorded once");
+assert_eq(rq_err("unexpected pdf delimiter"), 1, "failed object: by name");
+
+# Containers 3 .. 3 + depth, each taking its /N and its /First from the next, which is broken in
+# turn: two loads of one made four of the next.
+fn r1_chain(depth, keys): Str {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_entry(2, 2, 3, 0);
+    var i = 0;
+    while (i < depth) {
+        var a = 4 + depth + 2 * i;
+        var d = str_builder_new();
+        str_builder_add_cstr(d, "/Type/ObjStm");
+        if (keys == 2) {
+            str_builder_add_cstr(d, "/N ");
+            str_builder_add_int(d, a);
+            str_builder_add_cstr(d, " 0 R/First ");
+            str_builder_add_int(d, a + 1);
+            str_builder_add_cstr(d, " 0 R");
+        } else {
+            str_builder_add_cstr(d, "/Filter ");
+            str_builder_add_int(d, a);
+            str_builder_add_cstr(d, " 0 R");
+        }
+        rb_text(3 + i, rb_c(d), "x");
+        rb_entry(a, 2, 4 + i, 0);
+        rb_entry(a + 1, 2, 4 + i, 1);
+        i = i + 1;
+    }
+    rb_text(3 + depth, "/Type/ObjStm", "x");
+    return rb_xstream("");
+}
+rq_open(r1_chain(12, 2));
+assert_neq(rd, 0, "failed container: the file opens");
+bayan_pdf_obj(rd, 2);
+assert_lt(bayan_pdf_doc_error_count(rd), 100,
+  "failed container: twelve that name each other twice fail once each, not 2^12 times");
+
+# Objects 10 .. 79 are each a reference to the next; 80 is a number. The cap is 64 links. What a
+# chain comes to is kept on its first object, so it is walked once, and the answer does not
+# depend on which end was asked for first.
+rb_page("");
+var r1_n = 10;
+while (r1_n < 80) {
+    rb_head(r1_n);
+    rb_int(r1_n + 1);
+    rb(" 0 R\nendobj\n");
+    r1_n = r1_n + 1;
+}
+rb_obj(80, "7");
+rb_obj(81, "82 0 R");
+rb_obj(82, "81 0 R");
+rq_open(rb_classic(""));
+fn r1_follow(n): i64 { return bayan_pdf_resolve(rd, bayan_pdf_obj_ref_new(n, 0)); }
+assert_eq(bayan_pdf_obj_int_value(r1_follow(17)), 7, "reference chain: 64 links are followed");
+assert_eq(r1_follow(16), 0, "reference chain: 65 are refused");
+assert_eq(rq_err("indirect reference chain too deep"), 1, "reference chain: by name");
+assert_eq(bayan_pdf_obj_int_value(r1_follow(17)), 7, "reference chain: and the 64 are followed still");
+assert_eq(r1_follow(81), 0, "reference chain: two that name each other end nowhere");
+assert_eq(rq_err("indirect reference chain too deep"), 1, "reference chain: (the first reason is the one kept)");
+r1_n = 0;
+while (r1_n < 100) { r1_follow(16); r1_follow(81); r1_n = r1_n + 1; }
+assert_eq(bayan_pdf_doc_error_count(rd), 2, "reference chain: each is walked, and reported, once");
+rq_open(rb_classic(""));
+r1_follow(81);
+assert_eq(rq_err("reference cycle through this object"), 1, "reference chain: a cycle is called one");
+
+# A container whose header is a pair short of its /N: each of its objects read the header again.
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+var r1_h = str_builder_new();
+r1_n = 0;
+while (r1_n < 50) {
+    str_builder_add_int(r1_h, 4 + r1_n);
+    str_builder_add_cstr(r1_h, " 0 ");
+    rb_entry(4 + r1_n, 2, 3, r1_n);
+    r1_n = r1_n + 1;
+}
+rb_objstm(3, 51, rb_c(r1_h), "0 ");
+rq_open(rb_xstream(""));
+r1_n = 0;
+while (r1_n < 50) { bayan_pdf_obj(rd, 4 + r1_n); r1_n = r1_n + 1; }
+assert_eq(rq_err("object stream header is shorter than /N declares"), 1, "failed container: a short header is refused");
+assert_eq(bayan_pdf_doc_error_count(rd), 1, "failed container: and read once for its fifty objects");
+# One whose /Filter is an object inside it.
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_entry(2, 2, 3, 0);
+rb_entry(4, 2, 3, 1);
+rb_text(3, "/Type/ObjStm/N 2/First 8/Filter 4 0 R", "2 0 4 5 null null ");
+rq_open(rb_xstream(""));
+assert_eq(rq_err("reference cycle through this object stream"), 1,
+  "failed container: one that needs itself is refused as a cycle");
+
+test_group("pdf reader: object resolution is bounded in depth (1.11.3, B2)");
+# Each container's /Filter is an object in the next. Only an indirect /Length was counted, and
+# 6,000 of these ran the stack out; 200 are enough to see the bound.
+rq_open(r1_chain(200, 1));
+assert_neq(rd, 0, "nested containers: the file opens");
+assert_eq(bayan_pdf_obj(rd, 2), 0, "nested containers: the first object's 200 levels are refused");
+assert_eq(rq_err("object resolution is nested too deeply"), 1, "nested containers: by name");
+rq_open(r1_chain(20, 1));
+bayan_pdf_obj(rd, 2);
+assert_eq(rq_err("object resolution is nested too deeply"), 0, "nested containers: twenty are followed to the end");
+# The same bound on a chain of indirect /Length values, which is where it was counted before.
+rb_page("/Contents 4 0 R");
+var r2_i = 4;
+while (r2_i < 104) {
+    rb_head(r2_i);
+    rb("<</Length ");
+    rb_int(r2_i + 1);
+    rb(" 0 R>>stream\nx\nendstream\nendobj\n");
+    r2_i = r2_i + 1;
+}
+rb_obj(104, "1");
+rq_open(rb_classic(""));
+assert_eq(str_len(rq_content(0)), 0, "nested /Length: a hundred levels answer no content");
+assert_eq(rq_err("object resolution is nested too deeply"), 1, "nested /Length: by the same name");
+
+test_group("pdf reader: parsed objects are charged to a budget (1.11.3, B3)");
+assert_eq(_PDF_MAX_CELLS, 8388608, "cells: 8 << 20 a document");
+var r3_saved = _PDF_MAX_CELLS;
+_PDF_MAX_CELLS = 20000;
+# Fifty entries of one object stream all naming one array of 4,000 numbers.
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+var r3_h = str_builder_new();
+var r3_b = str_builder_new();
+var r3_i = 0;
+while (r3_i < 50) {
+    str_builder_add_int(r3_h, 4 + r3_i);
+    str_builder_add_cstr(r3_h, " 0 ");
+    rb_entry(4 + r3_i, 2, 3, r3_i);
+    r3_i = r3_i + 1;
+}
+str_builder_add_cstr(r3_b, "[");
+r3_i = 0;
+while (r3_i < 4000) { str_builder_add_cstr(r3_b, "0 "); r3_i = r3_i + 1; }
+str_builder_add_cstr(r3_b, "]");
+rb_objstm(3, 50, rb_c(r3_h), rb_c(r3_b));
+rq_open(rb_xstream(""));
+var r3_ok = 0;
+r3_i = 0;
+while (r3_i < 50) {
+    if (bayan_pdf_obj(rd, 4 + r3_i) != 0) { r3_ok = r3_ok + 1; }
+    r3_i = r3_i + 1;
+}
+assert_eq(r3_ok, 4, "cells: four of fifty shared arrays fit 20,000 cells");
+assert_eq(rq_err("parsed objects exceed the per-document limit"), 1, "cells: and the rest are refused by name");
+# A string is charged for its bytes: object k of a plain file may be a string holding all the
+# objects after it, terminated or not.
+fn r3_nest(n, tail: cstring): i64 {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+    var i = 0;
+    while (i < n) { rb_entry(3 + i, 1, rb_at(), 0); rb_int(3 + i); rb(" 0 obj("); i = i + 1; }
+    i = 0;
+    while (i < 1000) { rb("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); i = i + 1; }
+    i = 0;
+    while (i < n) { rb(tail); i = i + 1; }
+    rb("\n");
+    rq_open(rb_classic(""));
+    var ok = 0;
+    i = 0;
+    while (i < n) { if (bayan_pdf_obj(rd, 3 + i) != 0) { ok = ok + 1; } i = i + 1; }
+    return ok;
+}
+assert_eq(r3_nest(60, ")endobj "), 20, "cells: nor do sixty strings of 32,000 shared bytes, a thousand cells each");
+assert_eq(rq_err("parsed objects exceed the per-document limit"), 1, "cells: (by name)");
+_PDF_MAX_CELLS = 100000;
+r3_nest(30, " ");
+assert_gt(load64(rd + 240), 30 * 1000, "cells: a string that never ends is charged for what was scanned");
+# And so is white space, which is in front of an object as often as inside one.
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+rb_head(3);
+r3_i = 0;
+while (r3_i < 1000) { rb("                                "); r3_i = r3_i + 1; }
+rb("7 endobj\n");
+rq_open(rb_classic(""));
+var r3_used = load64(rd + 240);
+assert_eq(bayan_pdf_obj_int_value(bayan_pdf_obj(rd, 3)), 7, "cells: an object behind 32,000 spaces reads");
+assert_gt(load64(rd + 240) - r3_used, 999, "cells: and they are charged");
+# The cells object 3 costs, its value being `head`, a run of 3,200 of `fill`, and `tail`.
+fn r3_cost(head: cstring, fill, tail: cstring): i64 {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+    rb_head(3);
+    rb(head);
+    var i = 0;
+    while (i < 3200) { str_builder_putc(RB, fill); i = i + 1; }
+    rb(tail);
+    rb(" endobj\n");
+    rq_open(rb_classic(""));
+    var before = load64(rd + 240);
+    bayan_pdf_obj(rd, 3);
+    return load64(rd + 240) - before;
+}
+assert_eq(r3_cost("/", 97, ""), 101, "cells: 3,200 bytes of name are a hundred cells and the name's own");
+assert_eq(r3_cost("/", 97, "#4"), 101, "cells: the same when the name is refused at its end");
+assert_eq(r3_cost("<", 52, ">"), 101, "cells: so are 3,200 of hex string");
+assert_eq(r3_cost("<", 52, "G>"), 101, "cells: refused or not");
+assert_eq(r3_cost("", 48, "7"), 101, "cells: of number");
+assert_eq(r3_cost("", 120, ""), 101, "cells: of a word that is no keyword");
+assert_eq(r3_cost("1 ", 48, " R"), 101, "cells: and of the generation in a reference");
+assert_eq(r3_cost("[[][]<<>><<>>", 32, "1 2]"), 100 + 5 * 4 + 2,
+  "cells: an array or a dictionary is four, empty or not");
+# So are an object stream's index and a section's trailer.
+_PDF_MAX_CELLS = 100000;
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+rb_objstm(3, 50, rb_c(r1_h), "0 ");
+rb_entry(4, 2, 3, 0);
+rq_open(rb_xstream(""));
+r3_used = load64(rd + 240);
+bayan_pdf_obj(rd, 4);
+assert_gt(load64(rd + 240) - r3_used, 50, "cells: an object stream's fifty index pairs are charged");
+r3_h = str_builder_new();
+str_builder_add_cstr(r3_h, "/Big[");
+r3_i = 0;
+while (r3_i < 500) { str_builder_add_cstr(r3_h, "0 "); r3_i = r3_i + 1; }
+str_builder_add_cstr(r3_h, "]");
+rb_page("");
+rq_open(rb_classic(rb_c(r3_h)));
+assert_gt(load64(rd + 240), 500, "cells: and a trailer's values");
+_PDF_MAX_CELLS = r3_saved;
+# The budget is a document's: a span the caller parses has none.
+assert_eq(bayan_pdf_obj_array_len(bayan_pdf_obj_parse_buf("[1 2 3]", 7)), 3,
+  "cells: a span of the caller's is charged to nothing");
+
+test_group("pdf reader: a page-tree visit is charged what it costs (1.11.3, B4)");
+# /Kids is 64 pages whose dictionaries have `keys` more keys: one page 64 times, or 64 pages.
+# Visits were counted, and the copy of the dictionary each makes was not.
+fn r4_pdf(own, keys): Str {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_head(2);
+    rb("<</Type/Pages/Count 64/MediaBox[0 0 300 400]/Kids[");
+    var i = 0;
+    while (i < 64) { rb_int(3 + i * own); rb(" 0 R "); i = i + 1; }
+    rb("]>>\nendobj\n");
+    i = 0;
+    while (i < 1 + 63 * own) {
+        rb_head(3 + i);
+        rb("<</Type/Page/Parent 2 0 R");
+        var k = 0;
+        while (k < keys) { rb("/K"); rb_int(k); rb(" 1"); k = k + 1; }
+        rb(">>\nendobj\n");
+        i = i + 1;
+    }
+    return rb_classic("");
+}
+rq_open(r4_pdf(0, 100));
+assert_eq(bayan_pdf_page_count(rd), 64, "walk: one page named 64 times is 64 pages");
+assert_eq(bayan_pdf_doc_error_count(rd), 0, "walk: with no error");
+var r4_saved = _PDF_MAX_WALK;
+_PDF_MAX_WALK = 1200;
+rq_open(r4_pdf(0, 100));
+assert_eq(bayan_pdf_page_count(rd), 13,
+  "walk: 1,200 units, and the 200 the file cost to parse, are 13 of them at 106 each");
+assert_eq(rq_err("the page tree visits too many nodes"), 1, "walk: the rest are refused by name");
+_PDF_MAX_WALK = 100;
+rq_open(r4_pdf(0, 0));
+assert_eq(bayan_pdf_page_count(rd), 32, "walk: and a page of two keys is six, its own record being most of it");
+_PDF_MAX_WALK = 0;
+rq_open(r4_pdf(1, 100));
+assert_eq(bayan_pdf_page_count(rd), 64, "walk: 64 pages of their own need none of it");
+assert_eq(bayan_pdf_doc_error_count(rd), 0, "walk: so no tree is too large to walk once");
+_PDF_MAX_WALK = r4_saved;
+
+test_group("pdf reader: the merged trailer has a limit (1.11.3, B5)");
+fn r5_open(keys, stream): i64 {
+    rb_page("");
+    var t = str_builder_new();
+    var i = 0;
+    while (i < keys) {
+        str_builder_add_cstr(t, "/K");
+        str_builder_add_int(t, i);
+        str_builder_add_cstr(t, " 0");
+        i = i + 1;
+    }
+    if (stream == 1) { return rq_open(rb_xstream(rb_c(t))); }
+    return rq_open(rb_classic(rb_c(t)));
+}
+assert_neq(r5_open(254, 0), 0, "trailer: 256 keys, /Size and /Root among them, open");
+assert_eq(r5_open(255, 0), 0, "trailer: one more does not");
+assert_eq(rq_last("the trailer has too many keys"), 1, "trailer: by name");
+assert_neq(r5_open(251, 1), 0, "trailer: an xref stream's dictionary is one, with five keys of its own");
+assert_eq(r5_open(252, 1), 0, "trailer: and is held to the same");
+
+test_group("pdf reader: each object stream is indexed once, for its own document (1.11.3, B6, B8, H2)");
+# Two containers of 100 integers. The index was kept for one container in the whole program, so
+# objects taken from the two in turn indexed both again each time: 1.6 KB a lookup and more.
+fn r6_pdf(base): Str {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+    var c = 0;
+    while (c < 2) {
+        var h = str_builder_new();
+        var b = str_builder_new();
+        var i = 0;
+        while (i < 100) {
+            str_builder_add_int(h, 10 + c * 100 + i);
+            str_builder_add_cstr(h, " ");
+            str_builder_add_int(h, i * 5);
+            str_builder_add_cstr(h, " ");
+            str_builder_add_int(b, base + c * 100 + i);
+            str_builder_add_cstr(b, " ");
+            rb_entry(10 + c * 100 + i, 2, 3 + c, i);
+            i = i + 1;
+        }
+        rb_objstm(3 + c, 100, rb_c(h), rb_c(b));
+        c = c + 1;
+    }
+    return rb_xstream("");
+}
+fn r6_int(d, n): i64 { return bayan_pdf_obj_int_value(bayan_pdf_obj(d, n)); }
+var r6_one = bayan_pdf_parse(r6_pdf(1000));
+var r6_two = bayan_pdf_parse(r6_pdf(5000));
+var r6_bad = 0;
+r6_bad = r6_bad + (r6_int(r6_one, 10) != 1000) + (r6_int(r6_one, 110) != 1100);
+r6_bad = r6_bad + (r6_int(r6_two, 10) != 5000) + (r6_int(r6_two, 110) != 5100);
+var r6_used = alloc_used();
+var r6_i = 1;
+while (r6_i < 50) {
+    r6_bad = r6_bad + (r6_int(r6_one, 10 + r6_i) != 1000 + r6_i) + (r6_int(r6_one, 110 + r6_i) != 1100 + r6_i);
+    r6_i = r6_i + 1;
+}
+assert_lt(alloc_used() - r6_used, 98 * 128, "object streams: two read in turn cost a cell an object");
+r6_used = alloc_used();
+while (r6_i < 100) {
+    r6_bad = r6_bad + (r6_int(r6_one, 10 + r6_i) != 1000 + r6_i) + (r6_int(r6_two, 10 + r6_i) != 5000 + r6_i);
+    r6_i = r6_i + 1;
+}
+assert_lt(alloc_used() - r6_used, 100 * 128, "object streams: so do two documents read in turn, which share no record");
+assert_eq(r6_bad, 0, "object streams: and every object is its own document's");
+
+# The decompression total was one table of 16 documents, and a 17th took another's place.
+rb_page("/Contents 4 0 R");
+rb_text(4, "/Filter/RunLengthDecode", "\x03four");
+var r8_pdf = rb_classic("");
+var r8_first = bayan_pdf_parse(r8_pdf);
+assert_eq(str_len(bayan_pdf_stream_data(r8_first, bayan_pdf_obj(r8_first, 4))), 4,
+  "filter total: (the stream decodes)");
+var r8_total = _pdfz_budget_total(r8_first);
+assert_gt(r8_total, 3, "filter total: and is charged to its document");
+var r8_i = 0;
+while (r8_i < 20) { rq_open(r8_pdf); rq_data(4); r8_i = r8_i + 1; }
+assert_eq(_pdfz_budget_total(r8_first), r8_total,
+  "filter total: which keeps it whatever twenty other documents decode");
+
+test_group("pdf reader: every filter stage is charged, and their number bounded (1.11.3, B7)");
+# The total after object 4, `data` through `filter`, is asked for.
+fn r7_cost(filter: cstring, data: cstring): i64 {
+    rb_page("/Contents 4 0 R");
+    rb_text(4, filter, data);
+    rq_open(rb_classic(""));
+    rq_data(4);
+    return _pdfz_budget_total(rd);
+}
+assert_gt(r7_cost("/Filter/ASCIIHexDecode", "41424344454647484950>"), 21 + 10,
+  "filter charge: ASCIIHex, what it reads and its buffer");
+assert_gt(r7_cost("/Filter/ASCII85Decode", "!!!!!!!!!!~>"), 12 + 48,
+  "filter charge: ASCII85, whose buffer is four times the input");
+assert_gt(r7_cost("/Filter/RunLengthDecode", "\x03four\x03four"), 8 + 9,
+  "filter charge: RunLength, its measuring pass as well");
+assert_gt(r7_cost("/Filter/ASCIIHexDecode", "4142434445464748495G>"), 21,
+  "filter charge: a stage that fails is charged too");
+var r7_saved = _PDF_MAX_INFTOT;
+_PDF_MAX_INFTOT = 40;
+r7_cost("/Filter/ASCII85Decode", "!!!!!!!!!!~>");
+assert_eq(rq_err("decoded stream bytes exceed the per-document limit"), 1,
+  "filter charge: past the budget it is refused by name");
+r7_cost("/Filter/ASCIIHexDecode", "4142434445464748495051525354>");
+assert_eq(rq_err("decoded stream bytes exceed the per-document limit"), 1, "filter charge: (ASCIIHex)");
+_PDF_MAX_INFTOT = r7_saved;
+# Empty data through n ASCIIHex stages: nothing to read, and each stage still costs a pass.
+fn r7_many(n): i64 {
+    var f = str_builder_new();
+    str_builder_add_cstr(f, "/Filter[");
+    var i = 0;
+    while (i < n) { str_builder_add_cstr(f, "/AHx"); i = i + 1; }
+    str_builder_add_cstr(f, "]");
+    r7_cost(rb_c(f), "");
+    return bayan_pdf_doc_error_count(rd);
+}
+assert_eq(r7_many(32), 0, "filter count: 32 run");
+assert_eq(r7_many(33), 1, "filter count: 33 are refused");
+assert_eq(rq_err("stream /Filter names too many filters"), 1, "filter count: by name");
+
+# A page's /Contents array is charged an entry at a time, whatever the entry is: a million nulls,
+# shared by every page, were read for nothing.
+var r7_content = _PDF_MAX_CONTENT;
+_PDF_MAX_CONTENT = 10;
+rb_page("/Contents[null null null null null null null null null null null null null null null null]");
+rq_open(rb_classic(""));
+rq_content(0);
+_PDF_MAX_CONTENT = r7_content;
+assert_eq(bayan_pdf_doc_error_count(rd), 12,
+  "content charge: ten entries fit a budget of ten and the eleventh is refused (each is reported, and the refusal)");
+
+test_group("pdf reader: decoded bytes outlive the caller's arena (1.11.3, B9, C1)");
+# Both pages name stream 5. Its bytes are kept on its cell and were allocated from the arena the
+# caller passed, so after a reset the second page read whatever the caller put there next.
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(2, "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 300 400]/Resources<</Font<</F1 6 0 R>>>>>>");
+rb_obj(3, "<</Type/Page/Parent 2 0 R/Contents 5 0 R>>");
+rb_obj(4, "<</Type/Page/Parent 2 0 R/Contents 5 0 R>>");
+rb_text(5, "/Filter/ASCIIHexDecode", "4254202F46312031322054662028536861726564292054 6A204554>");
+rb_obj(6, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>");
+var r9_pdf = rb_classic("");
+var r9_al = arena_allocator(65536);
+rq_open(r9_pdf);
+assert_eq(rq_is(bayan_pdf_page_content_a(r9_al, rd, bayan_pdf_page(rd, 0)), "BT /F1 12 Tf (Shared) Tj ET"), 1,
+  "arena: page 1 reads stream 5");
+reset_via(r9_al);
+memset(alloc_via(r9_al, 256), 88, 256);
+assert_eq(rq_is(bayan_pdf_page_content_a(r9_al, rd, bayan_pdf_page(rd, 1)), "BT /F1 12 Tf (Shared) Tj ET"), 1,
+  "arena: and so does page 2, after the arena was reset and reused");
+rq_open(r9_pdf);
+assert_eq(rq_is(bayan_pdf_page_extract_text_a(r9_al, rd, bayan_pdf_page(rd, 0)), "Shared"), 1, "arena: page 1's text");
+reset_via(r9_al);
+memset(alloc_via(r9_al, 256), 88, 256);
+assert_eq(rq_is(bayan_pdf_page_extract_text_a(r9_al, rd, bayan_pdf_page(rd, 1)), "Shared"), 1, "arena: and page 2's");
+assert_eq(bayan_pdf_doc_error_count(rd), 0, "arena: with no error");
+
+test_group("pdf reader: a refused allocation is the answer or a reason, never less (1.11.3, B10)");
+# An allocator that refuses request g_fail (and, sticky, every one after it). One document that
+# takes every path of the reader, read once for each request it makes.
+var ro_n = 0;
+var ro_fail = 0 - 1;
+var ro_sticky = 0;
+fn ro_alloc(state, size): i64 {
+    ro_n = ro_n + 1;
+    if (ro_n == ro_fail) { return 0; }
+    if (ro_sticky == 1 && ro_fail > 0) { if (ro_n > ro_fail) { return 0; } }
+    return alloc(size);
+}
+fn ro_realloc(state, old, osz, nsz): i64 {
+    var p = ro_alloc(state, nsz);
+    if (p != 0) { memcpy(p, old, osz); }
+    return p;
+}
+fn ro_free(state, p): i64 { return 0; }
+fn ro_reset(state): i64 { return 0; }
+var RO = allocator_new(&ro_alloc, &ro_realloc, &ro_free, &ro_reset, 0);
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R/Version/1.7>>");
+rb_entry(2, 2, 10, 0);
+rb_entry(3, 2, 10, 1);
+rb_entry(4, 2, 10, 2);
+# The three bodies of object stream 10.
+var RO_B2 = "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 300 400]/Rotate 90/Resources<</Font<<>>>>>> ";
+var RO_B3 = "<</Type/Page/Parent 2 0 R/Contents[5 0 R 6 0 R]/A 1/B 2/C 3/D 4/E 5/F 6/G 7/H 8/I 9/J 1/K 2>> ";
+var RO_B4 = "<</Type/Page/Parent 2 0 R/Contents 7 0 R/Tag(literal)/Hex<414243>/Gone 12 0 R>> ";
+var ro_h = str_builder_new();
+str_builder_add_cstr(ro_h, "2 0 3 ");
+str_builder_add_int(ro_h, strlen(RO_B2));
+str_builder_add_cstr(ro_h, " 4 ");
+str_builder_add_int(ro_h, strlen(RO_B2) + strlen(RO_B3));
+str_builder_add_cstr(ro_h, " ");
+var ro_b = str_builder_new();
+str_builder_add_cstr(ro_b, RO_B2);
+str_builder_add_cstr(ro_b, RO_B3);
+str_builder_add_cstr(ro_b, RO_B4);
+rb_text(5, "/Filter/AHx", "6669727374>");
+rb_text(6, "", "second second second second second");
+rb_text(7, "/Filter[/A85/RL]/DecodeParms[null null]", "\"CG,Rs1SBD~>");
+rb_obj(8, "<</Title(doc title)>>");
+rb_entry(12, 0, 0, 0);
+rb_objstm(10, 3, rb_c(ro_h), rb_c(ro_b));
+var ro_pdf = rb_xstream("/Info 8 0 R");
+var ro_want0: Str = 0;
+var ro_want1: Str = 0;
+var ro_silent = 0;              # a wrong answer and no diagnostic
+var ro_mute = 0;                # a refusal with no reason
+var ro_vague = 0;               # one request refused, and the reason is something else
+fn ro_reason(why): i64 {
+    if (ro_sticky == 1 || ro_fail < 0) { return 0; }
+    if (str_contains_cstr(str_from(why), "out of memory") == 0) { ro_vague = ro_vague + 1; }
+    return 0;
+}
+fn ro_once(k): i64 {
+    ro_n = 0;
+    ro_fail = k;
+    var ps[64];
+    var d = bayan_pdf_parse_ctx_a(RO, &ps, str_data(ro_pdf), str_len(ro_pdf));
+    if (d == 0) {
+        if (strlen(bayan_pdf_state_error(&ps)) == 0) { ro_mute = ro_mute + 1; }
+        ro_reason(bayan_pdf_state_error(&ps));
+        return 0;
+    }
+    var wrong = 0;
+    if (bayan_pdf_page_count(d) != 2) { wrong = 1; }
+    else {
+        if (bayan_pdf_obj_dict_get(bayan_pdf_trailer(d), "Info") == 0) { wrong = 1; }
+        var pg = bayan_pdf_page(d, 0);
+        var s0: Str = bayan_pdf_page_content_a(RO, d, pg);
+        var s1: Str = bayan_pdf_page_content_a(RO, d, bayan_pdf_page(d, 1));
+        if (s0 == 0 || s1 == 0) { ro_silent = ro_silent + 1; return 0; }        # documented never 0
+        if (k < 0) { ro_want0 = s0; ro_want1 = s1; }
+        if (str_eq(s0, ro_want0) == 0 || str_eq(s1, ro_want1) == 0) { wrong = 1; }
+        var mb: i64[4];
+        if (bayan_pdf_page_media_box(pg, &mb) != 0) { wrong = 1; }
+        elif (load64(&mb + 24) != 400000) { wrong = 1; }
+        if (bayan_pdf_obj_dict_len(bayan_pdf_page_dict(pg)) != 17) { wrong = 1; }
+        if (bayan_pdf_obj(d, 12) == 0) { wrong = 1; }
+    }
+    if (wrong == 1) {
+        if (bayan_pdf_doc_error_count(d) == 0) { ro_silent = ro_silent + 1; }
+        ro_reason(bayan_pdf_doc_error(d));
+    }
+    return wrong;
+}
+assert_eq(ro_once(0 - 1), 0, "refusals: (with none, the document reads whole)");
+var ro_total = ro_n;
+assert_eq(rq_is(ro_want0, "first\nsecond second second second second"), 1, "refusals: (page 1)");
+assert_gt(ro_total, 250, "refusals: (it takes some hundreds of allocations)");
+var ro_k = 1;
+while (ro_k <= ro_total) {
+    ro_sticky = 0;
+    ro_once(ro_k);
+    ro_sticky = 1;
+    ro_once(ro_k);
+    ro_k = ro_k + 1;
+}
+# The walk, the section chain and an object stream's index keep a list of 16 and grow it: a page
+# 18 nodes down, in a file of `sections` revisions whose first is a hybrid.
+fn ro_deep(sections): Str {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    var i = 2;
+    while (i < 20) {
+        rb_head(i);
+        rb("<</Type/Pages/Count 1/Kids[");
+        rb_int(i + 1);
+        rb(" 0 R]>>\nendobj\n");
+        i = i + 1;
+    }
+    rb_obj(20, "<</Type/Page>>");
+    rb_objstm(22, 9, "21 0 31 0 32 0 33 0 34 0 35 0 36 0 37 0 38 0 ", "7 ");
+    var row = alloc(8);
+    store8(row, 2);
+    rb_be(row + 1, 22, 4);
+    rb_be(row + 5, 0, 2);
+    var t = str_builder_new();
+    str_builder_add_cstr(t, "/XRefStm ");
+    str_builder_add_int(t, rb_at());
+    rb_stream(23, "/Type/XRef/Size 24/W[1 4 2]/Index[21 1]", row, 7);
+    rb_classic(rb_c(t));
+    i = 1;
+    while (i < sections) {
+        t = str_builder_new();
+        str_builder_add_cstr(t, "/Prev ");
+        str_builder_add_int(t, rb_last);
+        rb_table(0, 0, 24, rb_c(t));
+        i = i + 1;
+    }
+    return str_builder_build(RB);
+}
+fn ro_deep_once(k): i64 {
+    ro_n = 0;
+    ro_fail = k;
+    var ps[64];
+    var d = bayan_pdf_parse_ctx_a(RO, &ps, str_data(ro_pdf), str_len(ro_pdf));
+    if (d == 0) {
+        if (strlen(bayan_pdf_state_error(&ps)) == 0) { ro_mute = ro_mute + 1; }
+        return ro_reason(bayan_pdf_state_error(&ps));
+    }
+    var got = bayan_pdf_page_count(d) * 10 + bayan_pdf_obj_int_value(bayan_pdf_obj(d, 21));
+    if (got == 17) { return 1; }
+    if (bayan_pdf_doc_error_count(d) == 0) { ro_silent = ro_silent + 1; }
+    return ro_reason(bayan_pdf_doc_error(d));
+}
+var ro_s = 16;
+while (ro_s <= 17) {
+    ro_pdf = ro_deep(ro_s);
+    assert_eq(ro_deep_once(0 - 1), 1, "refusals: (the deep file reads whole)");
+    ro_total = ro_n;
+    ro_k = 1;
+    while (ro_k <= ro_total) {
+        ro_sticky = 0;
+        ro_deep_once(ro_k);
+        ro_sticky = 1;
+        ro_deep_once(ro_k);
+        ro_k = ro_k + 1;
+    }
+    ro_s = ro_s + 1;
+}
+assert_eq(ro_silent, 0, "refusals: each refused alone and with all after it, no wrong answer goes unreported");
+assert_eq(ro_mute, 0, "refusals: and no refused parse is without a reason");
+assert_eq(ro_vague, 0, "refusals: which is that memory ran out");
+
+test_group("pdf reader: a null entry is no entry (1.11.3, B11)");
+# PDF 32000-1 7.3.7. Object 9 is free, object 8 is the word null.
+fn r11_open(page: cstring, stream: cstring): i64 {
+    rb_page(page);
+    rb_text(4, stream, "BT (Hello) Tj ET");
+    rb_obj(8, "null");
+    rb_entry(9, 0, 0, 0);
+    return rq_open(rb_classic(""));
+}
+fn r11_reads(page: cstring, stream: cstring): i64 {
+    r11_open(page, stream);
+    if (rq_is(rq_content(0), "BT (Hello) Tj ET") == 0) { return 0; }
+    if (bayan_pdf_doc_error_count(rd) != 0) { return 0; }
+    return 1;
+}
+assert_eq(r11_reads("/Contents 4 0 R", ""), 1, "null: (the page reads)");
+assert_eq(r11_reads("/Contents 4 0 R", "/Filter null"), 1, "null: /Filter null is no filter");
+assert_eq(r11_reads("/Contents 4 0 R", "/Filter 9 0 R"), 1, "null: so is a /Filter naming a free object");
+assert_eq(r11_reads("/Contents 4 0 R", "/Filter 8 0 R/DecodeParms 8 0 R"), 1, "null: or an object that is null");
+r11_open("/Contents null", "");
+assert_eq(str_len(rq_content(0)), 0, "null: /Contents null is an empty page");
+assert_eq(bayan_pdf_doc_error_count(rd), 0, "null: and not an error");
+r11_open("/Contents 4 0 R/MediaBox null", "");
+assert_eq(rq_ury(0), 400000, "null: /MediaBox null inherits the parent's");
+r11_open("/Contents 4 0 R/MediaBox 8 0 R", "");
+assert_eq(rq_ury(0), 400000, "null: so does one naming an object that is null");
+r11_open("/Contents 4 0 R/MediaBox[0 0 30 40]", "");
+assert_eq(rq_ury(0), 40000, "null: (its own otherwise)");
+rb_page("/Contents 4 0 R");
+rb_text(4, "/Filter/ASCIIHexDecode/DecodeParms<</Predictor null/Columns 3>>", "4142>");
+rq_open(rb_classic(""));
+assert_eq(rq_is(rq_content(0), "AB"), 1, "null: /Predictor null is no predictor");
+rb_page("/Contents 4 0 R");
+rb_text(4, "/Filter/ASCIIHexDecode/DecodeParms null/DP<</Predictor -2>>", "4142>");
+rq_open(rb_classic(""));
+assert_eq(rq_is(rq_content(0), "AB"), 1, "null: /DecodeParms null leaves /DP to answer");
+rb_page("");
+assert_neq(rq_open(rb_classic("/Encrypt null")), 0, "null: /Encrypt null is a file in the clear");
+# An object that cannot be there is undefined, which is null too (7.3.10): number 0, and one past the
+# table. The second is worth a diagnostic, and neither is worth the page.
+fn r11_undef(stream: cstring, errs): i64 {
+    r11_open("/Contents 4 0 R", stream);
+    if (rq_is(rq_content(0), "BT (Hello) Tj ET") == 0) { return 0; }
+    return bayan_pdf_doc_error_count(rd) == errs;
+}
+assert_eq(r11_undef("/Filter 0 0 R", 0), 1, "undefined: /Filter 0 0 R is no filter (the page read as empty, in silence)");
+fn r11_parms(stream: cstring, errs): i64 {
+    rb_page("/Contents 4 0 R");
+    rb_text(4, stream, "4142>");
+    rq_open(rb_classic(""));
+    if (rq_is(rq_content(0), "AB") == 0) { return 0; }
+    return bayan_pdf_doc_error_count(rd) == errs;
+}
+assert_eq(r11_parms("/Filter/AHx/DecodeParms 0 0 R", 0), 1, "undefined: nor /DecodeParms 0 0 R parameters");
+assert_eq(r11_parms("/Filter[/AHx]/DecodeParms[0 0 R]", 0), 1, "undefined: nor an element of one");
+assert_eq(r11_undef("/Filter 999 0 R", 1), 1, "undefined: nor is one past /Size, which is reported");
+assert_eq(r11_parms("/Filter/AHx/DecodeParms 999 0 R", 1), 1, "undefined: for either");
+assert_eq(r11_parms("/Filter[/AHx]/DecodeParms[999 0 R]", 1), 1, "undefined: or an element");
+assert_eq(bayan_pdf_is_encrypted(0), 0, "null: and is_encrypted says so");
+rb_page("");
+assert_eq(rq_open(rb_classic("/Encrypt 2 0 R")), 0, "null: (an /Encrypt that is an object still refuses)");
+assert_eq(bayan_pdf_is_encrypted(0), 1, "null: (as encrypted)");
+rb_page("");
+rb_obj(4, "<</Filter/Standard");
+assert_eq(rq_open(rb_classic("/Encrypt 4 0 R")), 0, "null: and so does one that does not parse");
+assert_eq(bayan_pdf_is_encrypted(0), 1, "null: which is not taken for none");
+
+test_group("pdf reader: an xref stream describes at most /Size objects (1.11.3, B12)");
+# /Index names objects 0 .. 4 over and over; the rows are there for all of them.
+rb_page("");
+rb_entry(4, 1, rb_at(), 0);
+rb_last = rb_at();
+var r12_row = alloc(70);
+rb_rows(r12_row, 0, 4);
+rb_rows(r12_row + 35, 0, 4);
+var r12_mark = rb_at();
+rb_stream(4, "/Type/XRef/W[1 4 2]/Root 1 0 R/Size 5/Index[0 5 0 5]", r12_row, 70);
+rb_end();
+assert_eq(rq_open(str_builder_build(RB)), 0, "xref /Index: ten entries for five objects are refused");
+assert_eq(rq_last("cross-reference stream /Index describes more objects than /Size"), 1, "xref /Index: by name");
+store64(RB + 8, r12_mark);
+rb_stream(4, "/Type/XRef/W[1 4 2]/Root 1 0 R/Size 5/Index[0 3 3 2]", r12_row, 35);
+rb_end();
+assert_neq(rq_open(str_builder_build(RB)), 0, "xref /Index: five in two parts open");
+assert_eq(bayan_pdf_page_count(rd), 1, "xref /Index: and the page is there");
+
+test_group("pdf reader: a filter that cannot be read is not no filter (1.11.3, B13)");
+# Object 8 does not parse. The stored bytes came back as the decoded ones.
+fn r13_open(extra: cstring): i64 {
+    rb_page("/Contents 4 0 R");
+    rb_text(4, extra, "4142>");
+    rb_obj(8, "[/ASCIIHexDecode");
+    return rq_open(rb_classic(""));
+}
+r13_open("/Filter 8 0 R");
+assert_eq(str_len(rq_data(4)), 0, "broken /Filter: no bytes, where the stored five were handed out");
+assert_gt(bayan_pdf_doc_error_count(rd), 0, "broken /Filter: and a reason");
+r13_open("/Filter/ASCIIHexDecode/DecodeParms 8 0 R");
+assert_eq(str_len(rq_data(4)), 0, "broken /DecodeParms: no bytes, where the predictor was skipped");
+assert_gt(bayan_pdf_doc_error_count(rd), 0, "broken /DecodeParms: and a reason");
+r13_open("/Filter[/ASCIIHexDecode]/DecodeParms[8 0 R]");
+assert_eq(str_len(rq_data(4)), 0, "broken /DecodeParms element: the same");
+assert_gt(bayan_pdf_doc_error_count(rd), 0, "broken /DecodeParms element: and a reason");
+r13_open("/DecodeParms 8 0 R");
+assert_eq(rq_is(rq_data(4), "4142>"), 1, "broken /DecodeParms: which decides nothing for a stream with no filter");
+
+test_group("pdf reader: a line end in a literal string is a line feed (1.11.3, B14)");
+var r14 = bayan_pdf_obj_bytes(bayan_pdf_obj_parse_buf("(a\r\nb\rc\nd\\\r\ne\\rf\r)", 19));
+assert_eq(rq_is(r14, "a\nb\nc\nde\rf\n"), 1,
+  "line ends: CR LF, CR and LF are one LF each, an escaped EOL is none, \\r stays CR");
+
+test_group("pdf reader: what numbers a file may use (1.11.3, B15)");
+# Six objects numbered from 5001, in under 700 bytes.
+fn r15_sparse(base, size): i64 {
+    rb_start();
+    rb_head(1);                                  # moved to base + 1 below
+    store64(RB + 8, 9);
+    rb_top = 0;
+    var p = alloc(64);
+    store64(p, 0);
+    rb_be(p + 5, 65535, 2);
+    var i = 1;
+    while (i <= 4) {
+        store8(p + i * 7, 1);
+        rb_be(p + i * 7 + 1, rb_at(), 4);
+        rb_be(p + i * 7 + 5, 0, 2);
+        if (i == 4) { rb_last = rb_at(); }
+        rb_int(base + i);
+        rb(" 0 obj");
+        if (i == 1) { rb("<</Type/Catalog/Pages "); rb_int(base + 2); rb(" 0 R>>endobj\n"); }
+        if (i == 2) { rb("<</Type/Pages/Count 1/Kids["); rb_int(base + 3); rb(" 0 R]>>endobj\n"); }
+        if (i == 3) { rb("<</Type/Page/MediaBox[0 0 9 9]>>endobj\n"); }
+        i = i + 1;
+    }
+    rb("<</Type/XRef/W[1 4 2]/Root ");
+    rb_int(base + 1);
+    rb(" 0 R/Size ");
+    rb_int(size);
+    rb("/Index[0 1 ");
+    rb_int(base + 1);
+    rb(" 4]/Length 35>>stream\n");
+    str_builder_add(RB, str_new(p, 35));
+    rb("\nendstream endobj\n");
+    rb_end();
+    return rq_open(str_builder_build(RB));
+}
+assert_neq(r15_sparse(5000, 5005), 0, "numbering: a small file numbered from 5001 opens");
+assert_eq(bayan_pdf_page_count(rd), 1, "numbering: and reads");
+assert_eq(bayan_pdf_obj_count(rd), 5005, "numbering: its object count is /Size");
+assert_eq(bayan_pdf_obj_tag(bayan_pdf_obj(rd, 4000)), PTAG_NULL, "numbering: an object it never describes is null");
+var r15_used = alloc_used();
+assert_eq(r15_sparse(1900000, 1900005), 0, "numbering: one numbered from 1,900,001 does not");
+assert_eq(rq_last("cross-reference /Size is impossible for a file this small"), 1, "numbering: by name");
+assert_lt(alloc_used() - r15_used, 65536, "numbering: and takes no table for it");
+# A /Size that no section describes up to takes no table either, and its objects are null.
+r15_used = alloc_used();
+assert_neq(r15_sparse(1, 60000), 0, "numbering: five objects under a /Size of 60,000 open");
+assert_eq(bayan_pdf_obj_tag(bayan_pdf_obj(rd, 59999)), PTAG_NULL, "numbering: the rest are null");
+assert_lt(alloc_used() - r15_used, 65536, "numbering: in the table of the five");
+assert_eq(_pdfx_get(rd, 59999), 0, "numbering: which is not read past its end");
+bayan_pdf_obj(rd, 59998);
+r15_used = alloc_used();
+bayan_pdf_obj(rd, 40000);
+assert_eq(alloc_used() - r15_used, 0, "numbering: and null is one cell, however many are asked for");
+# 3,000 small structure elements in a Flate object stream: under eight bytes of file each.
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(2, "<</Type/Pages/Kids[]/Count 0>>");
+var r15_h = str_builder_new();
+var r15_b = str_builder_new();
+var r15_i = 0;
+while (r15_i < 3000) {
+    str_builder_add_int(r15_h, 4 + r15_i);
+    str_builder_add_cstr(r15_h, " ");
+    str_builder_add_int(r15_h, r15_i * 28);
+    str_builder_add_cstr(r15_h, " ");
+    str_builder_add_cstr(r15_b, "<</Type/StructElem/P 1 0 R>>");
+    rb_entry(4 + r15_i, 2, 3, r15_i);
+    r15_i = r15_i + 1;
+}
+var r15_first = load64(r15_h + 8);
+str_builder_add(r15_h, str_builder_build(r15_b));
+var r15_src = str_builder_build(r15_h);
+var r15_z = alloc(str_len(r15_src) + 1024);
+var r15_zn = zlib_compress(str_data(r15_src), str_len(r15_src), r15_z, str_len(r15_src) + 1024);
+var r15_d = str_builder_new();
+str_builder_add_cstr(r15_d, "/Type/ObjStm/N 3000/Filter/FlateDecode/First ");
+str_builder_add_int(r15_d, r15_first);
+rb_stream(3, rb_c(r15_d), r15_z, r15_zn);
+rb_entry(rb_top + 1, 1, rb_at(), 0);
+rb_last = rb_at();
+var r15_rows = alloc(3010 * 7);
+var r15_rn = rb_rows(r15_rows, 0, rb_top);
+r15_zn = zlib_compress(r15_rows, r15_rn, r15_z, str_len(r15_src) + 1024);
+r15_d = str_builder_new();
+str_builder_add_cstr(r15_d, "/Type/XRef/W[1 4 2]/Root 1 0 R/Filter/FlateDecode/Size ");
+str_builder_add_int(r15_d, rb_top + 1);
+rb_stream(rb_top, rb_c(r15_d), r15_z, r15_zn);
+rb_end();
+var r15_pdf = str_builder_build(RB);
+assert_lt(str_len(r15_pdf), 3000 * 8, "numbering: (3,000 objects, under eight bytes each)");
+assert_neq(rq_open(r15_pdf), 0, "numbering: the file opens");
+assert_eq(rq_is(bayan_pdf_obj_name(bayan_pdf_dict_lookup(rd, bayan_pdf_obj(rd, 3003), "Type")), "StructElem"), 1,
+  "numbering: and its last element reads");
+
+test_group("pdf reader: an older /XRefStm does not undo a deletion (1.11.3, B16)");
+# Revision 1 is a hybrid file: its table marks object 4 free and its /XRefStm says where it is.
+rb_page("/Secret 4 0 R");
+rb_objstm(5, 1, "4 0 ", "(kept)");
+var r16_row = alloc(8);
+store8(r16_row, 2);
+rb_be(r16_row + 1, 5, 4);
+rb_be(r16_row + 5, 0, 2);
+var r16_xs = rb_at();
+rb_stream(6, "/Type/XRef/Size 7/W[1 4 2]/Index[4 1]", r16_row, 7);
+var r16_t = str_builder_new();
+str_builder_add_cstr(r16_t, "/XRefStm ");
+str_builder_add_int(r16_t, r16_xs);
+rq_open(rb_classic(rb_c(r16_t)));
+assert_eq(rq_is(bayan_pdf_obj_bytes(bayan_pdf_obj(rd, 4)), "kept"), 1,
+  "hybrid: object 4 is the /XRefStm's, over its own table's free entry");
+# Revision 2 frees object 4.
+r16_t = str_builder_new();
+str_builder_add_cstr(r16_t, "/Prev ");
+str_builder_add_int(r16_t, rb_last);
+rb_table(4, 4, 7, rb_c(r16_t));
+rq_open(str_builder_build(RB));
+assert_neq(rd, 0, "hybrid: revision 2 opens");
+assert_eq(bayan_pdf_obj_tag(bayan_pdf_obj(rd, 4)), PTAG_NULL, "hybrid: and object 4 is deleted");
+
+test_group("pdf reader: what is looked up before the table is whole is looked up again (1.11.3, B17)");
+# Revision 2's xref stream has an indirect /DL, object 2, which only revision 1 describes.
+rb_page("");
+rb_classic("");
+var r17_prev = rb_last;
+var r17_row = alloc(8);
+store8(r17_row, 1);
+rb_last = rb_at();
+rb_be(r17_row + 1, rb_last, 4);
+rb_be(r17_row + 5, 0, 2);
+var r17_d = str_builder_new();
+str_builder_add_cstr(r17_d, "/Type/XRef/Size 5/Root 1 0 R/W[1 4 2]/Index[4 1]/Filter/ASCIIHexDecode/DL 2 0 R/Prev ");
+str_builder_add_int(r17_d, r17_prev);
+var r17_hex = str_builder_new();
+var r17_i = 0;
+while (r17_i < 7) {
+    str_builder_putc(r17_hex, load8("0123456789abcdef" + load8(r17_row + r17_i) / 16));
+    str_builder_putc(r17_hex, load8("0123456789abcdef" + load8(r17_row + r17_i) % 16));
+    r17_i = r17_i + 1;
+}
+rb_stream(4, rb_c(r17_d), rb_c(r17_hex), 14);
+rb_end();
+rq_open(str_builder_build(RB));
+assert_neq(rd, 0, "half a table: the file opens");
+assert_eq(bayan_pdf_page_count(rd), 1,
+  "half a table: object 2 is the page tree, not the null it was before revision 1 was read");
+
+# The same for a lookup that failed. Revision 3 says object 2 is in object stream 5, revision 2's
+# own stream asks for object 2 (/DL), and only revision 1, read last, says where 5 is.
+fn r17_section(n, rows, len, index: cstring, prev): i64 {
+    var d = str_builder_new();
+    str_builder_add_cstr(d, "/Type/XRef/Size 8/Root 1 0 R/W[1 4 2]/Filter/RL/DL 2 0 R/Index[");
+    str_builder_add_cstr(d, index);
+    str_builder_add_cstr(d, "]/Prev ");
+    str_builder_add_int(d, prev);
+    var data = alloc(len + 1);
+    store8(data, len - 1);                       # one literal run
+    memcpy(data + 1, rows, len);
+    rb_last = rb_at();
+    return rb_stream(n, rb_c(d), data, len + 1);
+}
+rb_start();
+rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+rb_obj(3, "<</Type/Page/Parent 2 0 R>>");
+rb_objstm(5, 1, "2 0 ", "<</Type/Pages/Kids[3 0 R]/Count 1>>");
+rb_obj(7, "null");
+rb_entry(7, 0, 0, 0);
+rb_classic("");
+r17_row = alloc(16);
+store8(r17_row, 1);
+rb_be(r17_row + 1, rb_at(), 4);
+rb_be(r17_row + 5, 0, 2);
+r17_section(6, r17_row, 7, "6 1", rb_last);
+store8(r17_row, 2);
+rb_be(r17_row + 1, 5, 4);
+rb_be(r17_row + 5, 0, 2);
+store8(r17_row + 7, 1);
+rb_be(r17_row + 8, rb_at(), 4);
+rb_be(r17_row + 12, 0, 2);
+r17_section(7, r17_row, 14, "2 1 7 1", rb_last);
+rb_end();
+rq_open(str_builder_build(RB));
+assert_neq(rd, 0, "half a table: a file whose page tree is in an object stream of revision 1 opens");
+assert_eq(bayan_pdf_page_count(rd), 1,
+  "half a table: and neither object 2 nor its container is still taken for broken");
+# The object-stream records reach as far as the table and no further, so growing it drops them.
+assert_neq(load64(rd + 232), 0, "half a table: (object stream 5 has a record)");
+_pdfx_reserve(rd, load64(rd + 184) + 1);
+assert_eq(load64(rd + 232), 0, "half a table: which goes when the table grows");
+
+test_group("pdf reader: bayan_pdf_is_encrypted(0) is about the last parse (1.11.3, B18)");
+rb_page("");
+var r18_enc = rb_classic("/Encrypt 2 0 R");
+assert_eq(rq_open(r18_enc), 0, "is_encrypted: (an encrypted file)");
+assert_eq(bayan_pdf_is_encrypted(0), 1, "is_encrypted: yes");
+bayan_pdf_parse_buf(str_data(r18_enc), 0);
+assert_eq(bayan_pdf_is_encrypted(0), 0, "is_encrypted: not after an empty buffer");
+rq_open(r18_enc);
+bayan_pdf_parse_file("build/no-such.pdf");
+assert_eq(bayan_pdf_is_encrypted(0), 0, "is_encrypted: nor after a file that does not open");
+rq_open(r18_enc);
+assert_eq(bayan_pdf_parse_a(default_alloc(), 0), 0, "is_encrypted: (a null Str is an empty source)");
+assert_eq(bayan_pdf_is_encrypted(0), 0, "is_encrypted: nor after that");
+assert_eq(rq_last("empty pdf source"), 1, "is_encrypted: whose reason is recorded");
+
+test_group("pdf reader: counting pages reads no page's resources (1.11.3)");
+# Each page's /Resources is an object of its own. Nothing is inherited, so the walk has no reason to
+# read one; pdfTeX keeps them in object streams, and reading them took 7 to 16 times the walk.
+fn rw_res(root: cstring, res: cstring): i64 {
+    rb_start();
+    rb_obj(1, "<</Type/Catalog/Pages 2 0 R>>");
+    rb_obj(2, str_cstr(str_cat(str_cat(str_from("<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 400 400]"), str_from(root)), str_from(">>"))));
+    rb_obj(3, "<</Type/Page/Parent 2 0 R/Resources 4 0 R>>");
+    rb_obj(4, res);
+    return rq_open(rb_classic(""));
+}
+rw_res("", "<</A(never closed>>");
+assert_eq(bayan_pdf_page_count(rd), 1, "walk: one page, whose /Resources object is damaged");
+assert_eq(bayan_pdf_doc_error_count(rd), 0, "walk: which counting it does not find out");
+rw_res("/Resources<</Up 1>>", "null");
+assert_eq(bayan_pdf_obj_int_value(bayan_pdf_obj_dict_get(bayan_pdf_dict_lookup(rd, bayan_pdf_page_dict(bayan_pdf_page(rd, 0)), "Resources"), "Up")), 1,
+  "walk: with something to inherit, a page whose /Resources is null still inherits it");
+rw_res("/Resources<</Up 1>>", "<</Own 2>>");
+assert_eq(bayan_pdf_obj_int_value(bayan_pdf_obj_dict_get(bayan_pdf_dict_lookup(rd, bayan_pdf_page_dict(bayan_pdf_page(rd, 0)), "Resources"), "Own")), 2,
+  "walk: and one with its own keeps it");
+
+test_group("pdf reader: a file is read once, and a failed read is an I/O error (1.11.3, B19, H12)");
+fn r19_code(path: cstring): i64 {
+    var t, v = bayan_pdf_parse_file_r(path);
+    if (is_err_result(t) == 0) { return 0 - 1; }
+    return v;
+}
+assert_eq(r19_code("build/no-such.pdf"), PdfIoErr, "file: one that is not there is PdfIoErr");
+assert_eq(r19_code("tests"), PdfIoErr, "file: a directory, which opens and does not read, is too");
+assert_eq(rq_last("cannot read the pdf file"), 1, "file: (by name)");
+assert_eq(r19_code("cyrius.cyml"), PdfParseErr, "file: one that is no PDF is PdfParseErr");
+assert_eq(r19_code("tests/fixtures/pdf/ref-good.pdf"), 0 - 1, "file: (and a PDF is Ok)");
+# A PDF of 1.5 MiB through a pipe. The size was found by opening the path again for twice the
+# bytes, and a pipe's second reader starts where the first stopped.
+rb_page("/Contents 4 0 R");
+var r19_fill = alloc(1572864);
+memset(r19_fill, 97, 1572864);
+rb_stream(4, "", r19_fill, 1572864);
+var r19_pdf = rb_classic("");
+var r19_fds[8];
+sys_pipe(&r19_fds);
+var r19_pid = sys_fork();
+if (r19_pid == 0) {
+    sys_close(load32(&r19_fds));
+    var w = 0;
+    while (w < str_len(r19_pdf)) {
+        var k = sys_write(load32(&r19_fds + 4), str_data(r19_pdf) + w, str_len(r19_pdf) - w);
+        if (k <= 0) { break; }
+        w = w + k;
+    }
+    sys_exit(0);
+}
+sys_close(load32(&r19_fds + 4));
+var r19_path = str_builder_new();
+str_builder_add_cstr(r19_path, "/proc/self/fd/");
+str_builder_add_int(r19_path, load32(&r19_fds));
+rd = bayan_pdf_parse_file(rb_c(r19_path));
+sys_close(load32(&r19_fds));
+var r19_st[8];
+sys_waitpid(r19_pid, &r19_st, 0);
+assert_neq(rd, 0, "file: a pipe past 1 MiB reads");
+assert_eq(str_len(rq_content(0)), 1572864, "file: whole");
+
+test_group("pdf reader: a parameter that spells the refusal's own number is refused aloud (1.11.3, B20)");
+rb_page("/Contents 4 0 R");
+rb_text(4, "/Filter/ASCIIHexDecode/DecodeParms<</Predictor -2147483648>>", "4142>");
+rq_open(rb_classic(""));
+assert_eq(str_len(rq_content(0)), 0, "sentinel: /Predictor -2147483648 answers no bytes");
+assert_eq(rq_err("a stream decode parameter is out of range"), 1, "sentinel: and says why");
+
+test_group("pdf reader: dictionaries with a repeated key compare (1.11.3, B21)");
+fn r21_eq(x: cstring, y: cstring): i64 {
+    var a = bayan_pdf_obj_parse_buf(x, strlen(x));
+    var b = bayan_pdf_obj_parse_buf(y, strlen(y));
+    if (bayan_pdf_obj_eq(a, b) != bayan_pdf_obj_eq(b, a)) { return 0 - 1; }     # not symmetric
+    return bayan_pdf_obj_eq(a, b);
+}
+assert_eq(r21_eq("<</A 1/A 1>>", "<</A 1/B 2>>"), 0, "dict eq: a key the other lacks, either way round");
+assert_eq(r21_eq("<</A 1/A 2>>", "<</A 1/A 2>>"), 1, "dict eq: a repeated key equals its copy");
+assert_eq(r21_eq("<</A 1/A 2>>", "<</A 2/A 1>>"), 0, "dict eq: but not the other order, whose first is another value");
+assert_eq(r21_eq("<</A 1/B 2/A 3>>", "<</B 2/A 1/A 3>>"), 1, "dict eq: where the other keys are does not matter");
+assert_eq(r21_eq("<</A 1/B 2>>", "<</B 2/A 1>>"), 1, "dict eq: (as ever)");
+
+test_group("pdf reader: the table gives back what it outgrew (1.11.3, B22)");
+# Forty one-entry subsections grow the table from 1 entry; each old one goes back to an
+# allocator that frees. rg_live is what is held.
+var rg_live = 0;
+var rg_freed = 0;
+fn rg_alloc(state, size): i64 {
+    var p = alloc(size + 8);
+    store64(p, size);
+    rg_live = rg_live + size;
+    return p + 8;
+}
+fn rg_free(state, p): i64 {
+    if (p != 0) { rg_live = rg_live - load64(p - 8); rg_freed = rg_freed + load64(p - 8); }
+    return 0;
+}
+fn rg_realloc(state, old, osz, nsz): i64 {
+    var p = rg_alloc(state, nsz);
+    memcpy(p, old, osz);
+    return rg_free(state, old) + p;
+}
+var RG = allocator_new(&rg_alloc, &rg_realloc, &rg_free, &ro_reset, 0);
+rb_page("");
+while (rb_top < 1000) { rb_obj(rb_top + 1, "0"); }
+rb_last = rb_at();
+rb("xref\n0 1\n0000000000 65535 f \n");
+var r22_i = 1;
+while (r22_i <= 1000) {
+    rb_int(r22_i);
+    rb(" 1\n");
+    rb_pad(load64(rb_a + r22_i * 8), 10);
+    rb(" 00000 n \n");
+    r22_i = r22_i + 1;
+}
+rb("trailer<</Size 1001/Root 1 0 R>>\n");
+rb_end();
+rd = bayan_pdf_parse_a(RG, str_builder_build(RB));
+assert_neq(rd, 0, "table: a thousand subsections open");
+assert_eq(bayan_pdf_obj_int_value(bayan_pdf_obj(rd, 1000)), 0, "table: (the last object reads)");
+assert_gt(rg_freed, 1000 * 24, "table: the ones it outgrew went back");
+assert_lt(rg_live, load64(rd + 184) * 32 + 8192, "table: and one is held");
+
+var r = assert_summary();

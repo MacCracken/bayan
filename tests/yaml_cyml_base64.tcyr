@@ -1,0 +1,609 @@
+# tests/yaml_cyml_base64.tcyr — the yaml, cyml, csv and base64 defects repaired at 1.11.3.
+#
+# Each group names what the module did before. The YAML answers are PyYAML's and YAML 1.2's, not
+# bayan's: a scratch differential against PyYAML 6.0.4 covered what the rows sample.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/base64.cyr"
+include "src/csv.cyr"
+include "src/u128.cyr"
+include "src/bigint.cyr"
+include "src/toml.cyr"
+include "src/cyml.cyr"
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/yaml.cyr"
+include "src/toml_tree.cyr"
+include "src/pdf.cyr"
+include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
+include "src/markdown.cyr"
+include "src/tz.cyr"
+include "src/_compat.cyr"
+
+alloc_init();
+
+# An allocator that counts its requests and the blocks it has out, and refuses the n-th request
+# alone. Alone, not from the n-th on: a later refusal would hide the check missing at this one.
+var RF_OUT = 0;
+var RF_N = 0;
+var RF_C = 0;
+fn _rf_alloc(state, size): i64 {
+    RF_C = RF_C + 1;
+    if (RF_C == RF_N) { return 0; }
+    var p = alloc(size);
+    if (p != 0) { RF_OUT = RF_OUT + 1; }
+    return p;
+}
+fn _rf_free(state, p): i64 {
+    if (p != 0) { RF_OUT = RF_OUT - 1; }
+    return 0;
+}
+fn _rf_arm(n): i64 { RF_N = n; RF_C = 0; RF_OUT = 0; return 0; }
+var RF = allocator_new(&_rf_alloc, &_test_realloc, &_rf_free, &_test_reset, alloc(24));
+
+# The same two functions in the default allocator's slots, for the names that take no allocator.
+var DA = default_alloc();
+var DA_ALLOC = load64(DA);
+var DA_FREE = load64(DA + 16);
+fn _da_arm(n): i64 {
+    _rf_arm(n);
+    store64(DA, &_rf_alloc);
+    store64(DA + 16, &_rf_free);
+    return 0;
+}
+fn _da_off(): i64 {
+    store64(DA, DA_ALLOC);
+    store64(DA + 16, DA_FREE);
+    return 0;
+}
+
+# The document as compact JSON, or "refused: " and the reason.
+fn _yj(doc: cstring): i64 {
+    var v = bayan_yaml_parse_buf(doc, strlen(doc));
+    if (v != 0) { return str_data(bayan_json_v_build(v)); }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "refused: ");
+    str_builder_add_cstr(sb, bayan_yaml_last_error());
+    return str_data(str_builder_build(sb));
+}
+var YNO_PLAIN = "refused: a plain scalar cannot start with this character";
+var YNO_COLON = "refused: a plain value cannot hold ': ' (quote it)";
+var YNO_FLOW = "refused: '[', '{' or '}' inside a flow-sequence element";
+var YNO_MAP = "refused: yaml flow mappings not supported";
+
+test_group("yaml: a quote inside a plain scalar is text (it opened a quoted region after a space)");
+assert_streq(_yj("genre: rock 'n roll # a comment"), "{\"genre\":\"rock 'n roll\"}", "the comment is cut");
+assert_streq(_yj("k: say \"x # y\" z"), "{\"k\":\"say \\\"x\"}", "and so is one that looks quoted");
+assert_streq(_yj("foo 'bar: baz"), "{\"foo 'bar\":\"baz\"}", "a key's colon is found (it was a string)");
+assert_streq(_yj("- it was 'good: really"), "[{\"it was 'good\":\"really\"}]", "in a sequence entry too");
+assert_streq(_yj("size 5 \"nail: 3"), "{\"size 5 \\\"nail\":3}", "a double quote");
+assert_streq(_yj("k: a,'b # c"), "{\"k\":\"a,'b\"}", "after a comma outside a flow sequence");
+assert_streq(_yj("k: a [b, 'c # d"), "{\"k\":\"a [b, 'c\"}", "after a [ that opens no flow sequence, and its comma");
+assert_streq(_yj("x ['a: b"), "{\"x ['a\":\"b\"}", "in a key too");
+assert_streq(_yj("a:'b: c # d'"), "{\"a:'b\":\"c\"}", "after a colon with no blank");
+assert_streq(_yj("[x 'a: b]"), YNO_MAP, "in a flow element the colon is still found");
+assert_streq(_yj("[a 'b, c d'] # x"), "[\"a 'b\",\"c d'\"]", "and the comma");
+# Where a quote does open one: the values the rule must keep.
+assert_streq(_yj("'a # b': \"c: d\" # x"), "{\"a # b\":\"c: d\"}", "a key and a value");
+assert_streq(_yj("- 'a: b' # x"), "[\"a: b\"]", "after a sequence indicator");
+assert_streq(_yj("- - \"a # b\""), "[[\"a # b\"]]", "after two");
+assert_streq(_yj("- k:   'a # b'"), "[{\"k\":\"a # b\"}]", "after a compact key's colon");
+assert_streq(_yj("k: ['a, b',\"c] # d\", [ 'e # f' ]] # x"), "{\"k\":[\"a, b\",\"c] # d\",[\"e # f\"]]}",
+  "in flow sequences");
+assert_streq(_yj("k: 'a'b # c'"), "refused: malformed quoted scalar", "and text after the close is refused");
+
+test_group("yaml: --- and ... are markers only at column 0 (an indented one dropped its value)");
+assert_streq(_yj("a:\n  ...\n"), "refused: expected ':' in mapping entry", "a: / ... was {a: null}");
+assert_streq(_yj("- a\n  ...\n"), "refused: unexpected indentation", "- a / ... was [a]");
+assert_streq(_yj("-\n  ---\n"), "refused: expected ':' in mapping entry", "- / --- was [null]");
+assert_streq(_yj("a: 1\n  ---\n"), "refused: unexpected indentation", "a: 1 / --- was refused as a second document");
+assert_streq(_yj("  ---\n"), "\"---\"", "a lone indented --- is the string (it was null)");
+assert_streq(_yj("  ... # x\n"), "\"...\"", "and so is ...");
+assert_streq(_yj("  --- a\n"), "\"--- a\"", "or one with text after it (it was refused as a marker line)");
+assert_streq(_yj("---\na: 1\n...\n"), "{\"a\":1}", "at column 0 they are still markers");
+assert_streq(_yj("\xEF\xBB\xBF---\na: 1\n"), "{\"a\":1}", "after a byte-order mark too");
+
+test_group("yaml: a plain scalar YAML does not allow is refused (each was a string)");
+assert_streq(_yj("title: Foo: bar"), YNO_COLON, "title: Foo: bar");
+assert_streq(_yj("- a: b: c"), YNO_COLON, "- a: b: c");
+assert_streq(_yj("k: a:"), YNO_COLON, "a value ending in a colon");
+assert_streq(_yj("k: :"), YNO_PLAIN, "k: :");
+assert_streq(_yj("k: : a"), YNO_PLAIN, "k: : a");
+assert_streq(_yj("k: -"), YNO_PLAIN, "k: -");
+assert_streq(_yj("k: ,x"), YNO_PLAIN, "k: ,x");
+assert_streq(_yj("k: ]"), YNO_PLAIN, "k: ]");
+assert_streq(_yj("k: }x"), YNO_PLAIN, "k: }x");
+assert_streq(_yj("k: %x"), YNO_PLAIN, "k: %x");
+assert_streq(_yj("k: @x"), YNO_PLAIN, "k: @x");
+assert_streq(_yj("k: `x"), YNO_PLAIN, "k: `x");
+assert_streq(_yj("@a: 1"), YNO_PLAIN, "a key");
+assert_streq(_yj("%TAG ! x"), YNO_PLAIN, "a directive");
+assert_streq(_yj("[a,# b]"), YNO_PLAIN, "a flow element led by #");
+assert_streq(_yj("[: a]"), YNO_PLAIN, "a flow element led by a colon and a space");
+assert_streq(_yj("[a[b]"), YNO_FLOW, "[a[b]");
+assert_streq(_yj("[a{b]"), YNO_FLOW, "[a{b]");
+assert_streq(_yj("[a}b]"), YNO_FLOW, "[a}b]");
+assert_streq(_yj("[?]"), "refused: yaml complex keys ('?') not supported", "[?]");
+assert_streq(_yj("[,]"), "refused: empty flow-sequence element", "[,] keeps its own message");
+bayan_yaml_parse_buf("t: 1\ntitle: Foo: bar", 20);
+assert_eq(bayan_yaml_last_error_pos(), 15, "the second colon is the one named");
+# What YAML does allow, kept.
+assert_streq(_yj("k: -x\nl: :x\nm: ?x"), "{\"k\":\"-x\",\"l\":\":x\",\"m\":\"?x\"}", "- : ? before a letter");
+assert_streq(_yj("n: a-b\no: http://h:1/#f\np: a#b\nq: 5, 6\nr: x[0]"),
+  "{\"n\":\"a-b\",\"o\":\"http://h:1/#f\",\"p\":\"a#b\",\"q\":\"5, 6\",\"r\":\"x[0]\"}",
+  "indicators inside a value");
+assert_streq(_yj("-: 1\n:: 2\n-a: 3\na b: 4"), "{\"-\":1,\":\":2,\"-a\":3,\"a b\":4}",
+  "a lone - or : before a colon is a key");
+assert_streq(_yj("[-, a-b, :x, a:b]"), "[\"-\",\"a-b\",\":x\",\"a:b\"]", "flow elements");
+
+test_group("yaml: bytes that are not text are refused (the tree held them)");
+assert_streq(_yj("k: \xFF\xFE"), "refused: invalid UTF-8", "FF FE");
+assert_streq(_yj("k: \xC0\xAF"), "refused: invalid UTF-8", "an overlong form");
+assert_streq(_yj("k: '\xED\xA0\x80'"), "refused: invalid UTF-8", "a surrogate, inside quotes too");
+assert_streq(_yj("a: 1 # \xC3("), "refused: invalid UTF-8", "a lone lead, in a comment too");
+assert_streq(_yj("k: \x1B["), "refused: control character", "ESC");
+assert_streq(_yj("k: \"a\x01\""), "refused: control character", "a control byte inside quotes");
+assert_eq(bayan_yaml_parse_buf("a: 1\nk: a\x00b", 11), 0, "a NUL");
+assert_streq(bayan_yaml_last_error(), "control character", "(named)");
+assert_eq(bayan_yaml_last_error_pos(), 9, "(at its offset)");
+assert_eq(bayan_yaml_parse_buf("\xFF\xFEa\x00:\x00", 6), 0, "a UTF-16 document (it was a string)");
+var YNO_RAW = "refused: character not allowed outside quotes";
+assert_streq(_yj("k: a\x7F"), YNO_RAW, "DEL in a plain scalar");
+assert_streq(_yj("k: 'x' # \x7F"), YNO_RAW, "and in a comment");
+assert_streq(_yj("k\xC2\x9F: 1"), YNO_RAW, "U+009F");
+assert_streq(_yj("k: \xEF\xBF\xBE"), YNO_RAW, "U+FFFE");
+bayan_yaml_parse_buf("k: 'ab' # cd\x7F", 13);
+assert_eq(bayan_yaml_last_error_pos(), 12, "(at its offset)");
+# YAML 1.2 section 5.1: quoted scalars keep every character from U+0020, as JSON's do.
+assert_streq(_yj("k: \"\x7F\xC2\x80\xEF\xBF\xBF\""), "{\"k\":\"\x7F\xC2\x80\xEF\xBF\xBF\"}",
+  "inside quotes all of them stay");
+assert_streq(_yj("k: \xC2\x85\xC2\xA0\xE2\x80\xA8\xEF\xBF\xBD\xF4\x8F\xBF\xBF\tz # \xC3\xA9"),
+  "{\"k\":\"\xC2\x85\xC2\xA0\xE2\x80\xA8\xEF\xBF\xBD\xF4\x8F\xBF\xBF\\tz\"}",
+  "and text is text: NEL, NBSP, LS, U+FFFD, U+10FFFF, TAB");
+assert_streq(_yj("aaaaaaaa: bbbbbbbbbbbbbbbb\x1F"), "refused: control character", "past a whole word of plain text");
+assert_streq(_yj("aaaaaaaa: bbbbbbbbbbbbbbb\x7Fbbbbbbbbbbbbbbbb"), YNO_RAW, "(and a DEL, with more text after it)");
+assert_streq(_yj("aaaaaaaa: bbbbbbbbbbbbbbb\x80bbbbbbbbbbbbbbbb"), "refused: invalid UTF-8",
+  "(and a stray continuation byte)");
+
+test_group("yaml: a lone CR ends a line, as LF and CR LF do (it was text in the value)");
+assert_streq(_yj("a: 1\rb: 2"), "{\"a\":1,\"b\":2}", "two entries (it was one)");
+assert_streq(_yj("a:\r  - x # c\r\r  - y\r\nb: 2\n"), "{\"a\":[\"x\",\"y\"],\"b\":2}", "the three breaks mixed");
+assert_streq(_yj("a: 1\r"), "{\"a\":1}", "a CR at the end");
+assert_streq(_yj("k: \"a\rb\""), "refused: unterminated quoted scalar",
+  "a break inside quotes is refused, as an LF is");
+
+test_group("yaml: a negative length is refused (it was the empty document, null)");
+assert_eq(bayan_yaml_parse_buf("role: x", 0 - 5), 0, "parse_buf of length -5");
+assert_streq(bayan_yaml_last_error(), "a negative length", "named");
+assert_eq(bayan_json_v_is_null(bayan_yaml_parse_buf("", 0)), 1, "length 0 is still null");
+
+test_group("yaml: a refused allocation is 0 with a reason, and gives back what it took");
+# Until 1.11.3 one refusal could drop a key or turn a number into a string in a tree returned as a
+# success, fault, end the process, or answer 0 with no message. The document reaches every kind of
+# request: each scalar, a decoded string and key, flow and block sequences, nested mappings, and what
+# makes each vec and the key set grow (past 16 lines, elements and keys, and past 32 keys).
+var rf_sb = str_builder_new();
+str_builder_add_cstr(rf_sb, "name: web\nport: 8080\nratio: 1.5\non: true\nnone: ~\n");
+str_builder_add_cstr(rf_sb, "role: \"a\\tb\"\n\"k\\x31\": 'it''s'\n");
+str_builder_add_cstr(rf_sb, "items:\n  - x\n  -\n  - [1, \"q\", [z, null], 'it''s']\n  - k: 'v'\n    m:\n");
+str_builder_add_cstr(rf_sb, "flow: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 'a''b', 18]\nblock:\n");
+var rf_i = 0;
+while (rf_i < 20) { str_builder_add_cstr(rf_sb, "- 'a''b'\n"); rf_i = rf_i + 1; }
+rf_i = 0;
+while (rf_i < 40) {
+    str_builder_add_cstr(rf_sb, "k");
+    str_builder_add_int(rf_sb, 100 + rf_i);
+    str_builder_add_cstr(rf_sb, ": v\n");
+    rf_i = rf_i + 1;
+}
+var RF_DOC = str_data(str_builder_build(rf_sb));
+var rf_want = bayan_json_v_build(bayan_yaml_parse_buf(RF_DOC, strlen(RF_DOC)));
+_da_arm(0);
+bayan_yaml_parse_buf(RF_DOC, strlen(RF_DOC));
+_da_off();
+var rf_n = RF_C;
+assert_gt(rf_n, 200, "(the document makes over 200 requests)");
+var rf_bad = 0;
+var rf_kept = 0;
+rf_i = 1;
+while (rf_i <= rf_n) {
+    _da_arm(rf_i);
+    var rf_r = bayan_yaml_parse_buf(RF_DOC, strlen(RF_DOC));
+    _da_off();
+    if (rf_r != 0) { rf_bad = rf_bad + 1; }
+    elif (strstr(bayan_yaml_last_error(), "out of memory") < 0) { rf_bad = rf_bad + 1; }
+    rf_kept = rf_kept + RF_OUT;
+    rf_i = rf_i + 1;
+}
+assert_eq(rf_bad, 0, "each request refused alone is 0, \"out of memory ...\"");
+assert_eq(rf_kept, 0, "and gives back all it took");
+
+# A document refused for what it says gives everything back.
+fn _yk(doc): i64 {
+    _da_arm(0);
+    var v = bayan_yaml_parse_buf(doc, strlen(doc));
+    _da_off();
+    if (v != 0) { return 0 - 1; }
+    return RF_OUT;
+}
+var YK_HEAD = "a: {";
+var yk_sb = str_builder_new();
+str_builder_add_cstr(yk_sb, RF_DOC);
+str_builder_add_cstr(yk_sb, YK_HEAD);
+assert_eq(_yk(str_data(str_builder_build(yk_sb))), 0,
+  "a bad last line gives back 50 entries, the lines and the key table");
+assert_eq(_yk("a: [x, \"\\t\", [1, 2], @]"), 0, "a bad flow element");
+assert_eq(_yk("a: [x, 'b'] c"), 0, "text after a flow sequence");
+assert_eq(_yk("a: [x, 'b'"), 0, "a flow sequence left open");
+assert_eq(_yk("\"a\\x41\": [x]\naA: 1"), 0, "a duplicate of a decoded key");
+assert_eq(_yk("\"a\\x41\": \"\\q\""), 0, "a bad escape after a decoded key");
+assert_eq(_yk("- a: 1\n- \"\\x41\"\n - c"), 0, "bad indentation in a sequence");
+assert_eq(_yk("- a\nb: 1"), 0, "a line no block takes");
+assert_eq(_yk("a: 1\n\tb: 2"), 0, "a bad line, with the records before it");
+
+test_group("yaml: the _a forms keep nothing on the default heap");
+var ya_ar = arena_allocator(65536);
+var ya_u = alloc_used();
+var ya_b = bayan_yaml_parse_buf_a(ya_ar, RF_DOC, strlen(RF_DOC));
+assert_eq(alloc_used() - ya_u, 0, "parse_buf_a");
+assert_eq(str_eq(bayan_json_v_build(ya_b), rf_want), 1, "(and it reads the same tree)");
+ya_u = alloc_used();
+var ya_ps[48];
+assert_neq(bayan_yaml_parse_ctx_a(ya_ar, &ya_ps, RF_DOC, strlen(RF_DOC)), 0, "parse_ctx_a reads it");
+assert_eq(alloc_used() - ya_u, 0, "(and keeps nothing)");
+var ya_s = str_from("a: [1, 'b''c']\nb: \"x\\ty\"\n");
+ya_u = alloc_used();
+var ya_v = bayan_yaml_parse_a(ya_ar, ya_s);
+assert_eq(alloc_used() - ya_u, 0, "parse_a");
+assert_streq(str_data(bayan_json_v_build(ya_v)), "{\"a\":[1,\"b'c\"],\"b\":\"x\\ty\"}", "and it reads the tree");
+assert_eq(bayan_yaml_parse_a(ya_ar, 0), 0, "parse_a(0) is 0");
+assert_streq(bayan_yaml_last_error(), "null source", "(named)");
+assert_eq(bayan_yaml_parse_ctx_a(ya_ar, &ya_ps, "a: @", 4), 0, "parse_ctx_a reports into the state given");
+assert_streq(bayan_yaml_state_error(&ya_ps), "a plain scalar cannot start with this character", "(named)");
+
+test_group("yaml: a frontmatter split refused an allocation is 0, not \"no frontmatter\"");
+var FM = str_from("---\nrole: admin\n---\nbody\n");
+var fm_bad = 0;
+var fm_k = 1;
+while (fm_k <= 3) {
+    _rf_arm(fm_k);
+    if (bayan_yaml_frontmatter_split_a(RF, FM) != 0 || RF_OUT != 0) { fm_bad = fm_bad + 1; }
+    if (streq(bayan_yaml_last_error(), "out of memory") == 0) { fm_bad = fm_bad + 1; }
+    fm_k = fm_k + 1;
+}
+assert_eq(fm_bad, 0, "each of its three requests refused: 0, a reason, nothing kept");
+_rf_arm(0);
+var fm_p = bayan_yaml_frontmatter_split_a(RF, FM);
+assert_eq(RF_C, 3, "(the split makes three)");
+assert_eq(str_eq_cstr(bayan_yaml_fm_yaml(fm_p), "role: admin\n"), 1, "(and unrefused it answers the yaml)");
+assert_eq(str_eq_cstr(bayan_yaml_fm_body(fm_p), "body\n"), 1, "(and the body)");
+_rf_arm(0);
+assert_eq(bayan_yaml_frontmatter_split_a(RF, 0), 0, "a null source is 0");
+assert_eq(RF_OUT, 0, "with nothing kept (the pair was)");
+assert_streq(bayan_yaml_last_error(), "null source", "(named)");
+
+test_group("yaml: the frontmatter split ends a line where the parser does");
+fn _fm_is(doc: cstring, want_y: cstring, want_b: cstring): i64 {
+    var p = bayan_yaml_frontmatter_split(str_from(doc));
+    if (str_eq_cstr(bayan_yaml_fm_yaml(p), want_y) != 1) { return 0; }
+    return str_eq_cstr(bayan_yaml_fm_body(p), want_b);
+}
+assert_eq(_fm_is("---\rtitle: x\r---\rbody\r", "title: x\r", "body\r"), 1, "at a lone CR (it was no frontmatter)");
+assert_eq(_fm_is("---\r\ntitle: x\r\n---\r\nbody\r\n", "title: x\r\n", "body\r\n"), 1, "at a CR LF, as one");
+assert_eq(_fm_is("---\ntitle: x\n---\nbody\n", "title: x\n", "body\n"), 1, "at an LF");
+assert_eq(_fm_is("---\ntitle: x\n---", "title: x\n", ""), 1, "and at the end of the input");
+assert_eq(_fm_is("---\r---\r", "", ""), 1, "an empty block too");
+assert_eq(bayan_yaml_fm_yaml(bayan_yaml_frontmatter_split(str_from("---\r"))), 0, "one fence is no block");
+
+test_group("yaml: text past ASCII is checked where it stands");
+fn _yu(doc: cstring): i64 { return bayan_yaml_parse_buf(doc, strlen(doc)); }
+fn _yu_err(doc: cstring, pos): i64 {
+    if (_yu(doc) != 0) { return 0; }
+    if (streq(bayan_yaml_last_error(), "invalid UTF-8") != 1) { return 0; }
+    return bayan_yaml_last_error_pos() == pos;
+}
+assert_streq(str_data(bayan_json_v_build(_yu("k: \xd0\x9f\xd1\x80 \xe6\x97\xa5\xe6\x9c\xac \xc2\xa0\xe0\xa4\x85\xed\x95\x9c\xf0\x9f\x98\x80 x\n"))),
+  "{\"k\":\"\xd0\x9f\xd1\x80 \xe6\x97\xa5\xe6\x9c\xac \xc2\xa0\xe0\xa4\x85\xed\x95\x9c\xf0\x9f\x98\x80 x\"}",
+  "two, three and four bytes, every kind of lead");
+assert_eq(_yu_err("k: \xd0\x9f\xd1 bbbb\n", 5), 1, "a two-byte character cut short, at its lead");
+assert_eq(_yu_err("k: \xe6\x97\xa5\xe6\x97 bbbb\n", 6), 1, "a three-byte one");
+assert_eq(_yu_err("k: \xe6\x41\xa5 bbbb\n", 3), 1, "one whose second byte is ASCII");
+assert_eq(_yu_err("k: \xed\xa0\x80 bbbb\n", 3), 1, "a surrogate");
+assert_eq(_yu_err("k: \xe0\x80\x80 bbbb\n", 3), 1, "an overlong form");
+assert_eq(_yu_err("k: \xd0", 3), 1, "one the input ends in");
+assert_eq(_yu("k: \xc2\x80 bbbb\n"), 0, "and U+0080 is refused as what it is, a control character");
+
+test_group("csv: the _a forms");
+var CS_IN = "a,\"x,y\",\"say \"\"hi\"\"\",1,2,3,4,5,6,7,8,9,10,11,12,13,\"14,5\",15,\r\n";
+_rf_arm(0);
+var cs_f = bayan_csv_parse_line_a(RF, CS_IN);
+var cs_n = RF_C;
+assert_eq(vec_len(cs_f), 19, "parse_line_a reads the 19 fields");
+assert_streq(vec_get(cs_f, 2), "say \"hi\"", "(the quoted one decoded)");
+assert_eq(RF_OUT, 21, "its answer is the vec, its buffer and the fields: the scratch went back");
+var cs_bad = 0;
+var cs_i = 1;
+while (cs_i <= cs_n) {
+    _rf_arm(cs_i);
+    if (bayan_csv_parse_line_a(RF, CS_IN) != 0) { cs_bad = cs_bad + 1; }
+    # The second request is the vec's buffer, whose refusal leaves vec_new_a's header.
+    if (cs_i != 2 && RF_OUT != 0) { cs_bad = cs_bad + 1; }
+    cs_i = cs_i + 1;
+}
+assert_eq(cs_bad, 0, "each request refused alone is 0, with nothing kept");
+_rf_arm(0);
+var cs_w = bayan_csv_write_line_a(RF, cs_f);
+cs_n = RF_C;
+assert_streq(cs_w, CS_IN, "write_line_a writes the record back");
+assert_eq(RF_OUT, 1, "and keeps it alone");
+cs_bad = 0;
+cs_i = 1;
+while (cs_i <= cs_n) {
+    _rf_arm(cs_i);
+    if (bayan_csv_write_line_a(RF, cs_f) != 0) { cs_bad = cs_bad + 1; }
+    if (cs_i != 2 && RF_OUT != 0) { cs_bad = cs_bad + 1; }
+    cs_i = cs_i + 1;
+}
+assert_eq(cs_bad, 0, "each request refused alone is 0, with nothing kept");
+assert_streq(vec_get(cs_f, 18), "", "(and the caller's fields are not given back)");
+assert_streq(vec_get(cs_f, 1), "x,y", "(nor changed)");
+_rf_arm(0);
+assert_streq(bayan_csv_escape_a(RF, "a\"b"), "\"a\"\"b\"", "escape_a");
+assert_eq(RF_OUT, 1, "through the allocator given");
+var CS_PLAIN = "plain";
+assert_eq(bayan_csv_escape_a(RF, CS_PLAIN), CS_PLAIN, "a field that needs no quotes is the field itself");
+assert_eq(RF_OUT, 1, "(nothing allocated)");
+_rf_arm(1);
+assert_eq(bayan_csv_escape_a(RF, "a,b"), 0, "a refused one is 0");
+var cs_ar = arena_allocator(65536);
+var cs_u = alloc_used();
+bayan_csv_write_line_a(cs_ar, bayan_csv_parse_line_a(cs_ar, CS_IN));
+assert_eq(alloc_used() - cs_u, 0, "a round trip through an arena keeps nothing on the default heap");
+
+test_group("cyml: bayan_cyml_parse_a, and a negative length");
+var CP_MULTI = "[m]\n[[entries]]\nid = 1\n---\nA\n[[entries]]\nid = 2\n---\nB\n[[entries]]\nid = 3\n";
+var CP_ONE = "title = 1\n---\nbody\n";
+fn _cp_sweep(doc: cstring): i64 {
+    _rf_arm(0);
+    bayan_cyml_parse_a(RF, doc, strlen(doc));
+    var n = RF_C;
+    var bad = 0;
+    var k = 1;
+    while (k <= n) {
+        _rf_arm(k);
+        if (bayan_cyml_parse_a(RF, doc, strlen(doc)) != 0 || RF_OUT != 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    return bad * 1000 + n;
+}
+_rf_arm(0);
+var cp_d = bayan_cyml_parse_a(RF, CP_MULTI, strlen(CP_MULTI));
+assert_eq(bayan_cyml_doc_entry_count(cp_d), 3, "three entries");
+assert_eq(memeq(bayan_cyml_entry_body(bayan_cyml_doc_entry(cp_d, 1)), "B", 1), 1, "(the second's body)");
+assert_eq(RF_OUT, 5, "the doc, its array and the entries; the offsets went back");
+assert_eq(_cp_sweep(CP_MULTI), 6, "each of its six requests refused alone is 0, with nothing kept");
+assert_eq(_cp_sweep(CP_ONE), 3, "and each of a single entry's three");
+assert_eq(_cp_sweep("title = 1\n"), 1, "and a header's one");
+assert_eq(bayan_cyml_parse("role: x", 0 - 5), 0, "a negative length is 0 (it was the header's length)");
+
+test_group("cyml: ${env:NAME} reads the whole environment (it read the first 8,191 bytes)");
+# A file of our own stands for a 9 KB environment: a child process with one would need execve, which
+# qemu-user cannot answer for.
+var ev = alloc(9000);
+memset(ev, 120, 9000);
+memcpy(ev, "PAD=", 4);
+store8(ev + 8099, 0);
+memcpy(ev + 8100, "SPLIT=", 6);                 # its value crosses byte 8,191
+store8(ev + 8305, 69);
+store8(ev + 8306, 0);
+memcpy(ev + 8307, "LATE=late-value", 16);
+memcpy(ev + 8323, "NONE=", 6);
+file_write_all("build/ex-environ.bin", ev, 8329);
+var ev_path = _cyml_environ;
+_cyml_environ = "build/ex-environ.bin";
+var ev_s = bayan_cyml_expand_value("${env:SPLIT}");
+assert_eq(strlen(ev_s), 200, "a value across byte 8,191 is whole (it was cut to 85)");
+assert_eq(load8(ev_s + 199), 69, "(to its last byte)");
+assert_streq(bayan_cyml_expand_value("<${env:LATE}>"), "<late-value>", "one past it is found (it read as unset)");
+assert_streq(bayan_cyml_expand_value("<${env:NONE}>"), "<>", "an empty one is empty");
+assert_streq(bayan_cyml_expand_value("<${env:GONE}${env:}>"), "<${env:GONE}${env:}>",
+  "an unset or unnamed one stays");
+file_write_all("build/ex-environ.bin", "A=1\x00HOME=/real", 14);
+assert_streq(bayan_cyml_expand_value("${env:HOME}:${env:A}:${env:HOM}"), "/real:1:${env:HOM}",
+  "a last entry with no NUL is read, and a name is matched whole");
+# getenv keeps the environment it read on the default heap, which a program may rewind between
+# requests; what lies there then is the next request's. The expansion does not look there.
+getenv("PATH");
+var ev_blk = _env_blk;
+var ev_len = _env_len;
+_env_blk = "HOME=/from-a-request-body";
+_env_len = 26;
+assert_streq(bayan_cyml_expand_value("${env:HOME}"), "/real", "getenv's kept copy is not what is expanded");
+# Where there is no file, getenv answers.
+_cyml_environ = "build/ex-no-such-environ";
+assert_streq(bayan_cyml_expand_value("${env:HOME}"), "/from-a-request-body", "but answers where there is no file to read");
+_env_blk = ev_blk;
+_env_len = ev_len;
+_cyml_environ = ev_path;
+
+test_group("cyml: ${file:PATH} takes a regular file, whole, or stays");
+file_write_all("build/ex-six.txt", "1.2.3\n", 6);
+file_write_all("build/ex-empty.txt", "", 0);
+file_write_all("build/ex-nl.txt", "\n", 1);
+file_write_all("build/ex-nul.txt", "abc\x00def", 7);
+assert_streq(bayan_cyml_expand_value("v${file:build/ex-six.txt}-${file:build/ex-six.txt}"), "v1.2.3-1.2.3",
+  "a regular file");
+assert_streq(bayan_cyml_expand_value("[${file:build/ex-empty.txt}]"), "[]",
+  "an empty one is empty (it stayed as text)");
+assert_streq(bayan_cyml_expand_value("[${file:build/ex-nl.txt}]"), "[]", "as one of a newline is");
+assert_streq(bayan_cyml_expand_value("[${file:build/ex-nul.txt}]"), "[${file:build/ex-nul.txt}]",
+  "one holding a NUL stays (it was cut to abc)");
+assert_streq(bayan_cyml_expand_value("[${file:build}${file:build/ex-none}${file:}]"),
+  "[${file:build}${file:build/ex-none}${file:}]", "a directory, a missing file and an empty name stay");
+# A pipe, reached as a file: there is data in it, so the old reader took it.
+var ex_fds[8];
+assert_eq(sys_pipe(&ex_fds), 0, "(a pipe)");
+file_write(load32(&ex_fds + 4), "piped", 5);
+file_close(load32(&ex_fds + 4));
+var ex_sb = str_builder_new();
+str_builder_add_cstr(ex_sb, "${file:/proc/self/fd/");
+str_builder_add_int(ex_sb, load32(&ex_fds));
+str_builder_add_cstr(ex_sb, "}");
+var EX_PIPE = str_data(str_builder_build(ex_sb));
+assert_streq(bayan_cyml_expand_value(EX_PIPE), EX_PIPE, "a pipe stays (it was read)");
+file_close(load32(&ex_fds));
+# One buffer serves every reference. Each took 64 KiB that the bump heap never gave back.
+var ex_b = str_builder_new();
+var ex_i = 0;
+while (ex_i < 1000) { str_builder_add_cstr(ex_b, "${file:build/ex-six.txt}"); ex_i = ex_i + 1; }
+var EX_MANY = str_data(str_builder_build(ex_b));
+var ex_u = alloc_used();
+var ex_r = bayan_cyml_expand_value(EX_MANY);
+assert_eq(strlen(ex_r), 5000, "1,000 references to a 6-byte file");
+assert_lt(alloc_used() - ex_u, 65536, "keep under 64 KiB of heap (they kept 65 MB)");
+# A longer file than the buffer starts with, then a shorter: nothing of the first is left.
+var ex_big = alloc(5000);
+memset(ex_big, 97, 5000);
+file_write_all("build/ex-big.txt", ex_big, 5000);
+ex_r = bayan_cyml_expand_value("${file:build/ex-big.txt}|${file:build/ex-six.txt}|${file:build/ex-empty.txt}|");
+assert_eq(strlen(ex_r), 5008, "a 5,000-byte file, a 6-byte one and an empty one");
+assert_streq(ex_r + 5000, "|1.2.3||", "(each its own contents)");
+# LAST, because the old open(2) of it never came back: a FIFO with no writer.
+sys_unlink("build/ex-fifo");
+assert_eq(sys_mknodat(0 - 100, "build/ex-fifo", 0x1000 | 0x1A4, 0), 0, "(a FIFO)");
+assert_streq(bayan_cyml_expand_value("[${file:build/ex-fifo}]"), "[${file:build/ex-fifo}]", "a FIFO stays, at once");
+sys_unlink("build/ex-fifo");
+
+test_group("cyml: an unterminated ${ is text to the end, taken once (it was quadratic)");
+# Each `${` looked for a `}` to the end of the value and, finding none, appended one byte and let the
+# next one look again. What is left goes in one append now, so the answer takes one request.
+var uq = alloc(20001);
+var uq_i = 0;
+while (uq_i < 20000) { store8(uq + uq_i, 36); store8(uq + uq_i + 1, 123); uq_i = uq_i + 2; }
+store8(uq + 20000, 0);
+_da_arm(0);
+var uq_r = bayan_cyml_expand_value(uq);
+_da_off();
+assert_streq(uq_r, uq, "10,000 of them come back as they were");
+assert_eq(RF_C, 1, "in one request (the old one appended a byte at a time)");
+assert_streq(bayan_cyml_expand_value("a${x}b${file:build/ex-six.txt}c${d"), "a${x}b1.2.3c${d",
+  "after references too");
+
+test_group("cyml: expand_value_a through the allocator given");
+var EA = "a${file:build/ex-six.txt}b${env:PATH}c${file:build/ex-big.txt}d${nope}e${";
+var ea_want = bayan_cyml_expand_value(EA);
+_rf_arm(0);
+var ea_r = bayan_cyml_expand_value_a(RF, EA);
+var ea_n = RF_C;
+assert_streq(ea_r, ea_want, "the same text");
+assert_neq(ea_r, EA, "a new string");
+assert_eq(RF_OUT, 1, "the only block kept");
+assert_gt(ea_n, 3, "(of several)");
+var ea_bad = 0;
+var ea_k = 1;
+while (ea_k <= ea_n) {
+    _rf_arm(ea_k);
+    if (bayan_cyml_expand_value_a(RF, EA) != EA || RF_OUT != 0) { ea_bad = ea_bad + 1; }
+    ea_k = ea_k + 1;
+}
+assert_eq(ea_bad, 0, "each request refused alone answers the value itself, with nothing kept");
+_rf_arm(0);
+var EA_PLAIN = "plain $ text";
+assert_eq(bayan_cyml_expand_value_a(RF, EA_PLAIN), EA_PLAIN, "a value with no reference is itself");
+assert_eq(RF_C, 0, "(allocates nothing)");
+assert_eq(bayan_cyml_expand_value_a(RF, 0), 0, "and 0 is 0");
+
+test_group("base64: an encoding too long to count is -1, and encode_into writes nothing");
+assert_eq(bayan_base64_encode_len(0x6000000000000001), 0 - 1, "encode_len (it was -9223372036854775804)");
+assert_eq(bayan_base64url_encode_len(0x6000000000000001), 0 - 1, "url encode_len");
+assert_eq(bayan_base64_encode_len(0x7FFFFFFFFFFFFFFF), 0 - 1,
+  "encode_len of the largest i64 (it was less than its argument)");
+assert_eq(bayan_base64_encode_len(0x5FFFFFFFFFFFFFFD), 0x7FFFFFFFFFFFFFFC, "encode_len of the longest input");
+assert_eq(bayan_base64_encode_len(0x5FFFFFFFFFFFFFFE), 0 - 1, "and of one more");
+assert_eq(bayan_base64url_encode_len(0x5FFFFFFFFFFFFFFD), 0x7FFFFFFFFFFFFFFC, "url encode_len of the longest input");
+var bl[8];
+memset(&bl, 90, 8);
+assert_eq(bayan_base64_encode_into("abc", 0x6000000000000001, &bl, 4), 0 - 1, "encode_into (it ran past dst)");
+assert_streq(bayan_base64_last_error(), "base64: too long to encode", "named");
+assert_eq(bayan_base64url_encode_into("abc", 0x6000000000000001, &bl, 4), 0 - 1, "url encode_into");
+assert_eq(load8(&bl), 90, "dst untouched");
+assert_eq(bayan_base64_encode_a(RF, "abc", 0x6000000000000001), 0, "encode_a");
+assert_eq(bayan_base64url_encode_a(RF, "abc", 0x6000000000000001), 0, "url encode_a");
+
+test_group("base64: an encoder's refusal has its own reason (it left an older decode's, or none)");
+bayan_base64_decode("QR==", 4);
+assert_eq(bayan_base64_encode_into("abc", 3, &bl, 3), 0 - 1, "encode_into a buffer too small");
+assert_streq(bayan_base64_last_error(), "base64: the encoding does not fit the buffer", "named");
+bayan_base64_decode("QUJD", 4);
+assert_streq(bayan_base64_last_error(), "", "(a decode that succeeds clears it)");
+assert_eq(bayan_base64url_encode_into("abc", 3, &bl, 3), 0 - 1, "url encode_into");
+assert_streq(bayan_base64_last_error(), "base64: the encoding does not fit the buffer", "named");
+_rf_arm(1);
+assert_eq(bayan_base64_encode_a(RF, "abc", 3), 0, "encode_a refused its buffer");
+assert_streq(bayan_base64_last_error(), "base64: out of memory", "named");
+assert_eq(bayan_base64url_encode("abc", 0 - 1), 0, "a negative length");
+assert_streq(bayan_base64_last_error(), "base64: a negative length", "named");
+assert_streq(bayan_base64_encode("abc", 3), "YWJj", "an encode that succeeds");
+assert_streq(bayan_base64_last_error(), "base64: a negative length", "leaves the last reason where it was");
+
+test_group("base64: the table decodes what the alphabet says, at every place in a group");
+# A per-character reference, written from RFC 4648's two alphabets. Each byte value goes to each place
+# of the second group of three, so the four-at-a-time loop, its way out and the tail all meet it.
+fn _bt_ref(ch, url): i64 {
+    var tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (url == 1) { tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"; }
+    return memchr(tab, ch, 64);
+}
+var bt_bad = 0;
+var bt_ok = 0;
+var bt_u = 0;
+while (bt_u < 2) {
+    var bt_c = 0;
+    while (bt_c < 256) {
+        var bt_p = 4;
+        while (bt_p < 12) {
+            var bt_in[16];
+            var bt_out[16];
+            memcpy(&bt_in, "QUJDREVGR0hJ", 12);
+            store8(&bt_in + bt_p, bt_c);
+            var bt_n = 0;
+            if (bt_u == 0) { bt_n = bayan_base64_decode_into(&bt_in, 12, &bt_out, 9); }
+            else { bt_n = bayan_base64url_decode_into(&bt_in, 12, &bt_out, 9); }
+            var bt_v = _bt_ref(bt_c, bt_u);
+            if (bt_v < 0) {
+                # (`=` in the last place is padding, and then the bits it leaves are not zero.)
+                if (bt_n != 0 - 1 || strlen(bayan_base64_last_error()) == 0) { bt_bad = bt_bad + 1; }
+            } else {
+                bt_ok = bt_ok + 1;
+                if (bt_n != 9) { bt_bad = bt_bad + 1; }
+                var bt_back[16];
+                if (bt_u == 0) { bayan_base64_encode_into(&bt_out, 9, &bt_back, 12); }
+                else { bayan_base64url_encode_into(&bt_out, 9, &bt_back, 12); }
+                if (memeq(&bt_back, &bt_in, 12) == 0) { bt_bad = bt_bad + 1; }
+            }
+            bt_p = bt_p + 1;
+        }
+        bt_c = bt_c + 1;
+    }
+    bt_u = bt_u + 1;
+}
+assert_eq(bt_ok, 1024, "64 characters of each alphabet at eight places");
+assert_eq(bt_bad, 0, "decode to their own bits, and every other byte is refused with a reason");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

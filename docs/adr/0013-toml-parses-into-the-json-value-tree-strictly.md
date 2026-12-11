@@ -46,7 +46,9 @@ has.
   range"; tomllib returns a Python int. Nesting past json's cap of 128 levels is "nesting too deep",
   counted as json counts, the root table being level 1; tomllib stops at Python's recursion limit.
   The input is bytes, so bytes that are not UTF-8 are refused; tomllib.load raises
-  UnicodeDecodeError on them before parsing.
+  UnicodeDecodeError on them before parsing. A float of more than 65,536 bytes whose exponent is
+  past 999,999 is "float out of range" (1.11.3): the stdlib's `f64_parse_n` cuts such an exponent
+  short, so `0.<1,000,000 zeros>1e1000001`, which is 1.0, read as 0.
 - **A module of its own, `src/toml_tree.cyr`, and a sublib of its own, `bayan-toml-tree`** (dtoa,
   json, toml_tree). It shares nothing with `toml.cyr`. `bayan-toml` stays the flat parser alone, so
   its consumers neither carry json nor lose the right to include `bayan-json` beside it.
@@ -67,7 +69,10 @@ has.
 - **Positive** — the claim is checked, not asserted. CI regenerates 3,494 vectors from tomllib:
   hand-written documents per rule, random documents over a small key alphabet so that tables
   collide, mutations of those, and the string vectors' documents. A scratch differential of 384,384
-  more agreed at 1.11.0. A fuzz harness checks the properties no oracle is needed for, at volume.
+  more agreed at 1.11.0, and one of 2,523,223 from a second generator at 1.11.3.
+  `tests/toml_conformance.tcyr` (1.11.3) holds tomllib's answers to every document of a few small
+  grammars, 153,732 of them, as digests. A fuzz harness checks the properties no oracle is needed
+  for, at volume.
 - **Negative** — two TOML parsers, with different answers on the documents TOML refuses. The flat
   parser's header points at the tree one, and the CHANGELOG says which to use.
 - **Negative** — the reserved word is now read for one purpose. json's layout comment says so, and

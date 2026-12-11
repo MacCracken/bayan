@@ -19,8 +19,14 @@
 # caller allows it; the flow carries on laying out the rest.
 #
 # Units are milli-points, as everywhere in the writer. Lines are wrapped by
-# bayan_pdf_wrap_fit, so every line fits its column, a word wider than the
-# column included.
+# bayan_pdf_wrap_fit's rules, so every line fits its column, a word wider than
+# the column included; a codepoint the document will show as its substitute is
+# measured as that, and a TAB is drawn as the space it is measured as (1.11.3).
+#
+# What the layer itself cannot do — a refused allocation, a page that could not
+# be made — is recorded on the document too (1.11.3), so a caller that checks
+# only bayan_pdf_flow_finish or bayan_pdf_to_bytes is never given a file with a
+# paragraph or a row missing.
 #
 # NAMING: public names are bayan_pdf_flow_* and bayan_pdf_table_*; helpers
 # are `_pdfk_`, never a bare `_pdf_` (src/pdf.cyr's header has the reason, and
@@ -41,13 +47,20 @@
 #   +136 pages    vec of every page the flow made, in order
 #   +144 done     1 once bayan_pdf_flow_finish has drawn the footers
 #   +152 fresh    1 while the cursor's page holds nothing but a repeated header
-#   +160 rc       0, or 0 - 1 once any text the flow drew was refused
+#   +160 rc       0, or 0 - 1 once any text the flow drew was refused, or
+#                 anything it was asked to draw is missing
 #   +168 table    the table whose header repeats at a page break, or 0
 #   +176 a
 var _PDFK_SIZE = 184;
 var _PDFK_MAGIC = 1179406156;              # "FLOW"
 var _PDFK_TABLE_MAGIC = 1413628493;        # "TABM"
 var _PDFK_MAX_COLS = 32;
+# The most of a page's body, in quarters, that a repeated table header may take
+# (1.11.3). Every page break draws the header again, so its size times the pages
+# is what a table can cost beyond its rows: with a quarter of each page left to
+# them, at most four times the pages they fill. Real headers are a line or two;
+# on A4 with the default margins and leading this allows 36.
+const _PDFK_HEADER_QUARTERS = 3;
 
 # 1 when `fl` is a live flow.
 fn _pdfk_is(fl): i64 {
@@ -56,27 +69,90 @@ fn _pdfk_is(fl): i64 {
     return 1;
 }
 
-# A new flow over `doc` with pages of `w_mpt` x `h_mpt`: 72 pt margins,
-# Helvetica 11 pt on 14 pt leading, Helvetica-Bold headings, 6 pt after a
-# paragraph, no footer. No page is added until the first content. 0 on a bad
-# document or size, or on OOM.
+# Note that something the flow was asked to draw is missing, the reason already
+# on the document. Always returns 0 - 1.
+fn _pdfk_fail(fl): i64 {
+    store64(fl + 160, 0 - 1);
+    return 0 - 1;
+}
+
+# Record a refused allocation of the layer's own on the document. Always returns
+# 0 - 1. Through 1.11.2 only the call itself said so: the paragraph or the row
+# was dropped, bayan_pdf_flow_finish answered 0 and the file was written without
+# it (1.11.3).
+fn _pdfk_oom(fl): i64 {
+    _pdfe_doc_err(load64(fl + 8), "out of memory laying out the flow", 0 - 1);
+    return _pdfk_fail(fl);
+}
+
+# A copy of `s` through `a`, each TAB a space, or 0 on OOM. Footers and cells
+# are read after the call that gave them has returned, so the layer keeps its
+# own (1.11.3): cells written 1, 2, 3 through one buffer all showed 3. A TAB
+# separates words as a space does and is measured as one, but only a
+# standard-14 face accepts it in show-text.
+fn _pdfk_copy(a, s: Str): Str {
+    var n = str_len(s);
+    var p = str_data(s);
+    var buf = alloc_via(a, n + 1);
+    if (buf == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c == 9) { c = 32; }
+        store8(buf + i, c);
+        i = i + 1;
+    }
+    store8(buf + n, 0);
+    var t = str_new_a(a, buf, n);
+    if (t == 0) { free_via(a, buf); }
+    return t;
+}
+
+# 1 when `s` holds a TAB.
+fn _pdfk_has_tab(s: Str): i64 {
+    var i = 0;
+    while (i < str_len(s)) {
+        if (load8(str_data(s) + i) == 9) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A default margin on a page `extent` wide or high: 72 pt, or a quarter of a page
+# under 288 pt (1.11.3), so at least half of it is always left to write on. With 72
+# pt each side a page of 144 pt had no column, and one of 147 pt, a 52 mm label, a
+# letter a page.
+fn _pdfk_margin(extent): i64 {
+    if (extent >= 288000) { return 72000; }
+    return extent / 4;
+}
+
+# A new flow over `doc` with pages of `w_mpt` x `h_mpt`: 72 pt margins (a
+# quarter of a page of 144 pt or less), Helvetica 11 pt on 14 pt leading,
+# Helvetica-Bold headings, 6 pt after a paragraph, no footer. No page is added
+# until the first content. 0 on a bad document or size, or on OOM.
 fn bayan_pdf_flow_new(doc, w_mpt, h_mpt): i64 {
     if (_pdfe_magic(doc, PDF_MODE_WRITE) == 0) { return 0; }
     if (w_mpt <= 0 || h_mpt <= 0) { return 0; }
     var a = load64(doc + 16);
     var fl = alloc_via(a, _PDFK_SIZE);
     var pages = vec_new_a(a);
-    if (fl == 0 || pages == 0) { return 0; }
+    if (fl == 0 || pages == 0) {
+        if (fl != 0) { free_via(a, fl); }
+        _pdfo_vec_drop(a, pages);
+        _pdfe_doc_err(doc, "out of memory laying out the flow", 0 - 1);
+        return 0;
+    }
     var i = 0;
     while (i < _PDFK_SIZE) { store64(fl + i, 0); i = i + 8; }
     store64(fl, _PDFK_MAGIC);
     store64(fl + 8, doc);
     store64(fl + 24, w_mpt);
     store64(fl + 32, h_mpt);
-    store64(fl + 40, 72000);
-    store64(fl + 48, 72000);
-    store64(fl + 56, 72000);
-    store64(fl + 64, 72000);
+    store64(fl + 40, _pdfk_margin(w_mpt));
+    store64(fl + 48, _pdfk_margin(h_mpt));
+    store64(fl + 56, _pdfk_margin(w_mpt));
+    store64(fl + 64, _pdfk_margin(h_mpt));
     store64(fl + 80, PDF_FONT_HELVETICA);
     store64(fl + 88, 11000);
     store64(fl + 96, 14000);
@@ -93,8 +169,12 @@ fn bayan_pdf_flow_new(doc, w_mpt, h_mpt): i64 {
 fn bayan_pdf_flow_set_margins(fl, left, top, right, bottom): i64 {
     if (_pdfk_is(fl) == 0) { return 0 - 1; }
     if (left < 0 || top < 0 || right < 0 || bottom < 0) { return 0 - 1; }
-    if (left + right >= load64(fl + 24)) { return 0 - 1; }
-    if (top + bottom >= load64(fl + 32)) { return 0 - 1; }
+    # By subtraction: two margins of 2^62 sum to a negative number, and were
+    # accepted through 1.11.2.
+    var pw = load64(fl + 24);
+    var ph = load64(fl + 32);
+    if (left >= pw || right >= pw - left) { return 0 - 1; }
+    if (top >= ph || bottom >= ph - top)  { return 0 - 1; }
     store64(fl + 40, left);
     store64(fl + 48, top);
     store64(fl + 56, right);
@@ -124,25 +204,42 @@ fn bayan_pdf_flow_set_heading_font(fl, font): i64 {
 
 # Set the running footer, drawn centred in the bottom margin of every page by
 # bayan_pdf_flow_finish: `{page}` becomes the page's number and `{pages}` the
-# flow's page count. A 0 `fmt` removes it. 0, or 0 - 1.
+# flow's page count. A 0 `fmt` removes it. The flow keeps a copy of `fmt`
+# (1.11.3). 0, or 0 - 1.
 fn bayan_pdf_flow_set_footer(fl, fmt: Str, size_mpt): i64 {
     if (_pdfk_is(fl) == 0) { return 0 - 1; }
     if (size_mpt <= 0) { return 0 - 1; }
-    store64(fl + 120, fmt);
+    var a = load64(fl + 176);
+    var kept = 0;
+    if (fmt != 0) {
+        kept = _pdfk_copy(a, fmt);
+        if (kept == 0) { return _pdfk_oom(fl); }
+    }
+    _pdfz_drop_a(a, load64(fl + 120));
+    store64(fl + 120, kept);
     store64(fl + 128, size_mpt);
     return 0;
 }
+
+# The codepoint the document shows for one the font lacks, or 0 for none.
+fn _pdfk_subst(fl): i64 { return load64(load64(fl + 8) + 216); }
 
 # The column's left edge and width.
 fn _pdfk_left(fl): i64 { return load64(fl + 40); }
 fn _pdfk_width(fl): i64 { return load64(fl + 24) - load64(fl + 40) - load64(fl + 56); }
 
-# Start a new page and put the cursor at its top. 0, or 0 - 1.
+# Start a new page and put the cursor at its top. 0, or 0 - 1 when the page, or
+# the room for its header, could not be had.
+#
+# A repeated header holding text its font cannot show is drawn all the same, the
+# refusal recorded: it is no reason to give up the page, or the row that needed
+# it. Through 1.11.2 it was, and one such header lost the row at every page
+# break (1.11.3).
 fn _pdfk_new_page(fl): i64 {
     var doc = load64(fl + 8);
     var pg = bayan_pdf_add_page(doc, load64(fl + 24), load64(fl + 32));
-    if (pg == 0) { return 0 - 1; }
-    if (vec_push_a(load64(fl + 176), load64(fl + 136), pg) < 0) { return 0 - 1; }
+    if (pg == 0) { return _pdfk_fail(fl); }            # add_page recorded why
+    if (vec_push_a(load64(fl + 176), load64(fl + 136), pg) < 0) { return _pdfk_oom(fl); }
     store64(fl + 16, pg);
     store64(fl + 72, load64(fl + 32) - load64(fl + 48));
     store64(fl + 152, 1);
@@ -150,7 +247,8 @@ fn _pdfk_new_page(fl): i64 {
     var t = load64(fl + 168);
     if (t != 0) {
         if (load64(t + 40) != 0) {
-            if (_pdfk_table_row(t, load64(t + 40), 1) != 0) { return 0 - 1; }
+            if (_pdfk_table_row(t, load64(t + 40), 2) < 0) { return 0 - 1; }
+            if (load64(t + 104) == 0) { _pdfk_set_header(t, 0); }
             store64(fl + 152, 1);
         }
     }
@@ -188,19 +286,38 @@ fn _pdfk_line(fl, font, size, leading, s: Str): i64 {
 }
 
 # Lay out `s` (UTF-8; newlines are line breaks) in `font` at `size` on
-# `leading`, breaking pages between lines. 0, or 0 - 1 when a line was refused
-# or a page could not be made.
-fn _pdfk_text(fl, font, size, leading, s: Str): i64 {
-    var lines = bayan_pdf_wrap_fit_a(load64(fl + 176), font, size, _pdfk_width(fl), s);
-    if (lines == 0) { return 0 - 1; }
-    var bad = 0;
-    var i = 0;
-    var n = vec_len(lines);
-    while (i < n) {
-        if (_pdfk_room(fl, leading) != 0) { return 0 - 1; }
-        if (_pdfk_line(fl, font, size, leading, vec_get(lines, i)) != 0) { bad = 0 - 1; }
-        i = i + 1;
+# `leading`, breaking pages between lines. With `keep` not 0 the first line
+# starts where the whole of `s` and `keep` mpt more fit, or on a new page. 0, or
+# 0 - 1 when a line was refused or a page could not be made.
+fn _pdfk_text(fl, font, size, leading, s: Str, keep): i64 {
+    var a = load64(fl + 176);
+    var text = s;
+    var copy = 0;
+    if (_pdfk_has_tab(s) == 1) {
+        copy = _pdfk_copy(a, s);                       # each TAB drawn as a space
+        if (copy == 0) { return _pdfk_oom(fl); }
+        text = copy;
     }
+    var rc = 0;
+    var bad = 0;
+    var lines = _pdfr_wrap_fit_a(a, font, size, _pdfk_width(fl), text, _pdfk_subst(fl));
+    if (lines == 0) {
+        rc = _pdfk_oom(fl);
+    } else {
+        var i = 0;
+        var n = vec_len(lines);
+        if (keep != 0) { rc = _pdfk_room(fl, n * leading + keep); }
+        while (i < n && rc == 0) {
+            rc = _pdfk_room(fl, leading);
+            if (rc == 0) {
+                if (_pdfk_line(fl, font, size, leading, vec_get(lines, i)) != 0) { bad = 0 - 1; }
+            }
+            i = i + 1;
+        }
+        _pdfr_drop_lines(a, lines);
+    }
+    _pdfz_drop_a(a, copy);
+    if (rc != 0) { return 0 - 1; }
     return bad;
 }
 
@@ -211,7 +328,7 @@ fn _pdfk_text(fl, font, size, leading, s: Str): i64 {
 fn bayan_pdf_flow_paragraph(fl, s: Str): i64 {
     if (_pdfk_is(fl) == 0) { return 0 - 1; }
     if (s == 0) { return 0 - 1; }
-    var rc = _pdfk_text(fl, load64(fl + 80), load64(fl + 88), load64(fl + 96), s);
+    var rc = _pdfk_text(fl, load64(fl + 80), load64(fl + 88), load64(fl + 96), s, 0);
     store64(fl + 72, load64(fl + 72) - load64(fl + 112));
     return rc;
 }
@@ -225,20 +342,9 @@ fn bayan_pdf_flow_heading(fl, s: Str, level): i64 {
     var size = load64(fl + 88) * 2;
     if (level == 2) { size = load64(fl + 88) * 3 / 2; }
     if (level == 3) { size = load64(fl + 88) * 5 / 4; }
-    var leading = size * 6 / 5;
-    var font = load64(fl + 104);
-    var lines = bayan_pdf_wrap_fit_a(load64(fl + 176), font, size, _pdfk_width(fl), s);
-    if (lines == 0) { return 0 - 1; }
-    if (_pdfk_room(fl, vec_len(lines) * leading + load64(fl + 96) + size / 2) != 0) { return 0 - 1; }
-    var bad = 0;
-    var i = 0;
-    while (i < vec_len(lines)) {
-        if (_pdfk_room(fl, leading) != 0) { return 0 - 1; }
-        if (_pdfk_line(fl, font, size, leading, vec_get(lines, i)) != 0) { bad = 0 - 1; }
-        i = i + 1;
-    }
+    var rc = _pdfk_text(fl, load64(fl + 104), size, size * 6 / 5, s, load64(fl + 96) + size / 2);
     store64(fl + 72, load64(fl + 72) - size / 2);
-    return bad;
+    return rc;
 }
 
 # A horizontal rule across the column, with 4 pt above and below. 0, or 0 - 1.
@@ -254,7 +360,7 @@ fn bayan_pdf_flow_rule(fl): i64 {
     rc = rc + bayan_pdf_stroke(pg);
     store64(fl + 72, load64(fl + 72) - 8000);
     store64(fl + 152, 0);
-    if (rc != 0) { return 0 - 1; }
+    if (rc != 0) { return _pdfk_fail(fl); }
     return 0;
 }
 
@@ -320,8 +426,8 @@ fn _pdfk_footer_text(a, fmt: Str, k, total): Str {
             i = i + 1;
         }
     }
-    if (rc != 0) { return 0; }
-    return str_builder_build_a(a, sb);
+    if (rc != 0) { _pdfw_sb_drop(a, sb); return 0; }
+    return _pdfw_sb_take(a, sb);
 }
 
 # Finish the flow: draw the footer, if any, on every page it made, centred in
@@ -344,12 +450,16 @@ fn bayan_pdf_flow_finish(fl): i64 {
     var k = 0;
     while (k < total) {
         var t = _pdfk_footer_text(a, fmt, k + 1, total);
-        if (t == 0) { return 0 - 1; }
-        var w = bayan_pdf_measure(font, size, t);
+        if (t == 0) { return _pdfk_oom(fl); }
+        # Measured as it will be drawn, the document's substitute included: text
+        # bayan_pdf_measure refuses counted as no width, and started at the
+        # centre of the page (1.11.3).
+        var w = _pdfe_muldiv(_pdfr_run_w(font, str_data(t), str_len(t), 0, _pdfk_subst(fl)), size, 1000);
         if (w < 0) { w = 0; }
         var x = _pdfk_left(fl) + (_pdfk_width(fl) - w) / 2;
         var y = load64(fl + 64) / 2;
         if (bayan_pdf_text_at(vec_get(pages, k), font, size, x, y, t) != 0) { bad = 0 - 1; }
+        _pdfz_drop_a(a, t);
         k = k + 1;
     }
     return bad;
@@ -357,14 +467,17 @@ fn bayan_pdf_flow_finish(fl): i64 {
 
 # === tables ===================================================================
 
-# PdfTable (104).
+# PdfTable (112).
 #   +0  magic   +8 flow   +16 ncols   +24 widths (ncols i64s)
-#   +32 cells   vec of the row being built (Str, or 0 for an empty cell)
-#   +40 header  vec of the header row's cells, or 0 for none
+#   +32 cells   vec of the row being built (the table's own Str, or 0 for an
+#               empty cell)
+#   +40 header  vec of the cells of the header that repeats, or 0 for none
 #   +48 font    +56 hfont   +64 size   +72 leading   +80 pad
 #   +88 rows    rows drawn, header included
 #   +96 a
-var _PDFK_TABLE_SIZE = 104;
+#   +104 rep    1 when the header last laid out leaves the rows room on a page,
+#               and so may repeat (1.11.3)
+var _PDFK_TABLE_SIZE = 112;
 
 fn _pdfk_table_is(t): i64 {
     if (t < 65536) { return 0; }
@@ -383,7 +496,13 @@ fn bayan_pdf_table_new(fl, ncols): i64 {
     var t = alloc_via(a, _PDFK_TABLE_SIZE);
     var ws = alloc_via(a, ncols * 8);
     var cells = vec_new_a(a);
-    if (t == 0 || ws == 0 || cells == 0) { return 0; }
+    if (t == 0 || ws == 0 || cells == 0) {
+        if (t != 0) { free_via(a, t); }
+        if (ws != 0) { free_via(a, ws); }
+        _pdfo_vec_drop(a, cells);
+        _pdfk_oom(fl);
+        return 0;
+    }
     var i = 0;
     while (i < _PDFK_TABLE_SIZE) { store64(t + i, 0); i = i + 8; }
     var cw = _pdfk_width(fl) / ncols;
@@ -414,13 +533,43 @@ fn bayan_pdf_table_set_width(t, col, mpt): i64 {
     return 0;
 }
 
-# Add a cell (UTF-8; newlines are line breaks) to the row being built. 0, or
-# 0 - 1 for a bad table or a row that already has every column.
+# Give a row's cells back: each copy the table made, leaving the vec empty.
+fn _pdfk_drop_cells(a, cells): i64 {
+    var i = 0;
+    while (i < vec_len(cells)) { _pdfz_drop_a(a, vec_get(cells, i)); i = i + 1; }
+    return vec_truncate(cells, 0);
+}
+
+# Make `cells` (a vec the table now owns, or 0 for none) the header that
+# repeats, giving back the one before it.
+fn _pdfk_set_header(t, cells): i64 {
+    var old = load64(t + 40);
+    if (old != 0) {
+        _pdfk_drop_cells(load64(t + 96), old);
+        _pdfo_vec_drop(load64(t + 96), old);
+    }
+    store64(t + 40, cells);
+    return 0;
+}
+
+# Add a cell (UTF-8; newlines are line breaks) to the row being built. The table
+# keeps a copy of `s` (1.11.3), so one buffer may serve every cell. 0, or 0 - 1
+# for a bad table, a row that already has every column, or a refused allocation
+# (which is recorded on the document).
 fn bayan_pdf_table_cell(t, s: Str): i64 {
     if (_pdfk_table_is(t) == 0) { return 0 - 1; }
     var cells = load64(t + 32);
     if (vec_len(cells) >= load64(t + 16)) { return 0 - 1; }
-    if (vec_push_a(load64(t + 96), cells, s) < 0) { return 0 - 1; }
+    var a = load64(t + 96);
+    var kept = 0;
+    if (s != 0) {
+        kept = _pdfk_copy(a, s);
+        if (kept == 0) { return _pdfk_oom(load64(t + 8)); }
+    }
+    if (vec_push_a(a, cells, kept) < 0) {
+        _pdfz_drop_a(a, kept);
+        return _pdfk_oom(load64(t + 8));
+    }
     return 0;
 }
 
@@ -434,7 +583,7 @@ fn _pdfk_grid(t, h, header): i64 {
     var rc = 0;
     var c = 0;
     var n = load64(t + 16);
-    if (header == 1) {
+    if (header != 0) {
         rc = rc + bayan_pdf_gsave(pg);
         rc = rc + bayan_pdf_set_gray(pg, 900);
         var wx = 0;
@@ -461,66 +610,98 @@ fn _pdfk_grid(t, h, header): i64 {
 # tallest cell. A row that does not fit what is left of the page moves to the
 # next page (whose top repeats the header); a row taller than a whole page is
 # split between lines, the rest of every cell continuing on the next page.
-# `header` 1 draws it in the header font on grey. 0, or 0 - 1.
+# `header` is 0 for a body row, 1 for the header where it is given and 2 where a
+# page break repeats it; both are drawn in the header font on grey.
+#
+# 0, or 1 when the row was drawn and some of its text refused, or 0 - 1 when it
+# could not be laid out. The caller needs the two apart (1.11.3): the first is
+# no reason to abandon what follows.
+#
+# A HEADER REPEATS ONLY IF IT LEAVES THE ROWS ROOM on a page (+104): a quarter
+# of the body (_PDFK_HEADER_QUARTERS) and at least one line. A taller one filled
+# every page it was repeated on, so each row cost a page and a whole header, and
+# 18 KB of cells made an 849 MB file (1.11.3). Such a header is laid out once,
+# as a row, splitting across pages. A repeat that no longer fits, after
+# bayan_pdf_flow_set_margins or bayan_pdf_table_set_width, is not drawn, and the
+# header stops repeating.
 fn _pdfk_table_row(t, cells, header): i64 {
     var fl = load64(t + 8);
     var a = load64(t + 96);
     var n = load64(t + 16);
     var size = load64(t + 64);
-    var leading = load64(t + 72);
     var pad = load64(t + 80);
     var font = load64(t + 48);
-    if (header == 1) { font = load64(t + 56); }
+    if (header != 0) { font = load64(t + 56); }
     # Wrap every cell first.
     var wrapped = vec_new_a(a);
-    if (wrapped == 0) { return 0 - 1; }
+    if (wrapped == 0) { return _pdfk_oom(fl); }
+    var rc = 0;
     var maxl = 1;
     var c = 0;
-    while (c < n) {
+    while (c < n && rc == 0) {
         var s = 0;
         if (c < vec_len(cells)) { s = vec_get(cells, c); }
         var w = load64(load64(t + 24) + c * 8) - pad * 2;
-        var lines = bayan_pdf_wrap_fit_a(a, font, size, w, s);
-        if (lines == 0) { return 0 - 1; }
-        if (vec_len(lines) > maxl) { maxl = vec_len(lines); }
-        if (vec_push_a(a, wrapped, lines) < 0) { return 0 - 1; }
+        var lines = _pdfr_wrap_fit_a(a, font, size, w, s, _pdfk_subst(fl));
+        if (lines == 0) {
+            rc = _pdfk_oom(fl);
+        } elif (vec_push_a(a, wrapped, lines) < 0) {
+            _pdfr_drop_lines(a, lines);
+            rc = _pdfk_oom(fl);
+        } elif (vec_len(lines) > maxl) {
+            maxl = vec_len(lines);
+        }
         c = c + 1;
     }
+    var rep = 0;
+    if (rc == 0) {
+        var body = load64(fl + 32) - load64(fl + 48) - load64(fl + 64);
+        var h = maxl * load64(t + 72) + pad * 2;
+        if (h * 4 <= body * _PDFK_HEADER_QUARTERS && h + load64(t + 72) + pad * 2 <= body) { rep = 1; }
+        if (header != 2 || rep == 1) { rc = _pdfk_row_draw(t, wrapped, maxl, font, header); }
+    }
+    # Stored last: drawing a second header can repeat the first on a new page.
+    if (header != 0) { store64(t + 104, rep); }
+    c = 0;
+    while (c < vec_len(wrapped)) { _pdfr_drop_lines(a, vec_get(wrapped, c)); c = c + 1; }
+    _pdfo_vec_drop(a, wrapped);
+    return rc;
+}
+
+# Draw a row of `maxl` lines whose cells `wrapped` holds as vecs of lines, on
+# as many pages as it needs. _pdfk_table_row's answers.
+fn _pdfk_row_draw(t, wrapped, maxl, font, header): i64 {
+    var fl = load64(t + 8);
+    var n = load64(t + 16);
+    var size = load64(t + 64);
+    var leading = load64(t + 72);
+    var pad = load64(t + 80);
     var bad = 0;
     var done = 0;
-    # A header row is drawn whole on the page it starts (it is short; it is
-    # what a page break repeats, and must not itself break).
-    if (header == 0) {
-        if (load64(fl + 16) == 0) {
-            if (_pdfk_new_page(fl) != 0) { return 0 - 1; }
-        }
-        if (maxl * leading + pad * 2 > load64(fl + 72) - load64(fl + 64)) {
-            if (load64(fl + 152) == 0) {
-                if (_pdfk_new_page(fl) != 0) { return 0 - 1; }
-            }
-        }
-    } else {
+    if (header != 2) {                     # a repeat is at the top of its page
         if (_pdfk_room(fl, maxl * leading + pad * 2) != 0) { return 0 - 1; }
     }
     while (done < maxl) {
-        # How many lines fit on this page; at least one, so a page always
-        # makes progress.
+        # How many lines fit on this page; at least one, so a page always makes
+        # progress. Where not even one fits, it overhangs the margin alone:
+        # through 1.11.2 all that was left of the row went with it, below the
+        # bottom of the page, and every call answered 0 (1.11.3).
         var fit = (load64(fl + 72) - load64(fl + 64) - pad * 2) / leading;
-        if (header == 1 || fit < 1) { fit = maxl - done; }
+        if (fit < 1) { fit = 1; }
         if (fit > maxl - done) { fit = maxl - done; }
         var h = fit * leading + pad * 2;
-        if (_pdfk_grid(t, h, header) != 0) { return 0 - 1; }
+        if (_pdfk_grid(t, h, header) != 0) { return _pdfk_fail(fl); }
         var x = _pdfk_left(fl);
-        c = 0;
+        var c = 0;
         while (c < n) {
-            var lines2 = vec_get(wrapped, c);
+            var lines = vec_get(wrapped, c);
             var j = done;
-            while (j < done + fit && j < vec_len(lines2)) {
-                var ln = vec_get(lines2, j);
+            while (j < done + fit && j < vec_len(lines)) {
+                var ln = vec_get(lines, j);
                 if (str_len(ln) > 0) {
                     var top = load64(fl + 72) - pad - (j - done) * leading;
                     if (bayan_pdf_text_at(load64(fl + 16), font, size, x + pad,
-                        _pdfk_baseline(top, size, leading), ln) != 0) { bad = 0 - 1; }
+                        _pdfk_baseline(top, size, leading), ln) != 0) { bad = 1; }
                 }
                 j = j + 1;
             }
@@ -534,7 +715,7 @@ fn _pdfk_table_row(t, cells, header): i64 {
             if (_pdfk_new_page(fl) != 0) { return 0 - 1; }
         }
     }
-    if (bad != 0) { store64(fl + 160, 0 - 1); }
+    if (bad != 0) { _pdfk_fail(fl); }
     return bad;
 }
 
@@ -545,27 +726,39 @@ fn bayan_pdf_table_end_row(t): i64 {
     var cells = load64(t + 32);
     var rc = _pdfk_table_row(t, cells, 0);
     store64(t + 88, load64(t + 88) + 1);
-    var fresh = vec_new_a(load64(t + 96));
-    if (fresh == 0) { return 0 - 1; }
-    store64(t + 32, fresh);
-    return rc;
+    _pdfk_drop_cells(load64(t + 96), cells);
+    if (rc != 0) { return 0 - 1; }
+    return 0;
 }
 
 # Lay out the row built with bayan_pdf_table_cell as the table's HEADER: drawn
 # now in the header font on grey, and again at the top of each page the table
 # continues on. 0, or 0 - 1.
+#
+# A header that would take more than three quarters of a page's body, or leave no
+# room for a line of a row under it, is drawn once, split across pages as a row
+# is, and not repeated (1.11.3).
 fn bayan_pdf_table_end_header(t): i64 {
     if (_pdfk_table_is(t) == 0) { return 0 - 1; }
+    var a = load64(t + 96);
     var cells = load64(t + 32);
+    # The next row's vec first: the header keeps this one.
+    var next = vec_new_a(a);
+    if (next == 0) { return _pdfk_oom(load64(t + 8)); }
     # Recorded AFTER it is drawn: a first page made to hold it would otherwise
     # repeat it before it was drawn, and draw it twice.
     var rc = _pdfk_table_row(t, cells, 1);
-    store64(t + 40, cells);
+    if (load64(t + 104) == 1) {
+        _pdfk_set_header(t, cells);
+    } else {
+        _pdfk_set_header(t, 0);
+        _pdfk_drop_cells(a, cells);
+        _pdfo_vec_drop(a, cells);
+    }
+    store64(t + 32, next);
     store64(t + 88, load64(t + 88) + 1);
-    var fresh = vec_new_a(load64(t + 96));
-    if (fresh == 0) { return 0 - 1; }
-    store64(t + 32, fresh);
-    return rc;
+    if (rc != 0) { return 0 - 1; }
+    return 0;
 }
 
 # End the table: its header stops repeating and the cursor moves past it by
@@ -574,6 +767,7 @@ fn bayan_pdf_table_end(t): i64 {
     if (_pdfk_table_is(t) == 0) { return 0 - 1; }
     var fl = load64(t + 8);
     if (load64(fl + 168) == t) { store64(fl + 168, 0); }
+    _pdfk_set_header(t, 0);
     store64(fl + 72, load64(fl + 72) - load64(fl + 112));
     return 0;
 }

@@ -27,14 +27,28 @@
 > 1.11.1 (2026-10-23) and 1.11.2 (2026-12-07) had no slot. 1.11.1 was cyrius 6.7.18's audit; 1.11.2
 > moved the pin to 6.7.18 and repaired the eighteen issues filed after it, every one, so nothing
 > joined a slot from them. Their CHANGELOG entry names what each left for later.
+> 1.11.3 (2026-12-10) is the audit 1.12.0 asked for, brought forward by the user: every module but
+> the flat and tree TOML parsers had it ([report](../audit/2026-12-10-audit.md)), and what it left is
+> below.
 
 ## 1.12.0 — the frozen surface
 
 These are the open half of the criteria the scaffold set for a stable surface. The met half: a
 reference-coverage floor of 100 in CI, the benchmarks, the fuzz harnesses, and a complete CHANGELOG.
 
-- **A security audit pass** written to `docs/audit/YYYY-MM-DD-audit.md`, covering every parser that
-  reads untrusted input. Its fixes ship as patches.
+- **The security audit, finished.** 1.11.3's ([2026-12-10](../audit/2026-12-10-audit.md)) read every
+  parser of untrusted input but TOML's two, whose auditor stopped before it reported. They got a
+  conformance and refusal check instead (2.5 million documents against `tomllib`). What is left is the
+  reading the others had: cost on hostile input, memory under mutation, limits.
+- **What that audit left open**, each with the reason in its report:
+  - PDF: extract text drawn through a Form XObject. Scan the form's stream with its own `/Resources`
+    (else the page's), with a depth cap, a cycle check and its bytes charged to `_PDF_MAX_CONTENT`; then
+    drop 1.11.3's warning for the forms that were read.
+  - PDF: `bayan_pdf_free`, so that a reader on an allocator that frees can give one document back.
+  - PDF: a `bayan_pdf_wrap_fit` that takes the document's substitute, so a caller who wraps text itself
+    measures what will be drawn (the flow layer does).
+  - `_a` forms of the flat TOML parser, of the json, toml and cyml file readers, and of
+    `bayan_json_build`. yaml, csv, cyml and the JSON stream got theirs at 1.11.3.
 - **Every exported symbol documented and tested.** Then the public API is called frozen, and later
   changes follow the deprecate-then-remove path.
 - (Not bayan's work, but part of the criterion: one downstream consumer green on the frozen

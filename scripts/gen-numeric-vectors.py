@@ -16,6 +16,7 @@ Format, one operation per line, all values hex, no 0x prefix:
     SH alo ahi n    rlo rhi        for shifts
     DV alo ahi blo bhi qlo qhi mlo mhi
     MM a b m r                     u64 mulmod
+    (u256.vec: see u256_vectors)
     PM b e m r                     u64 powmod
     CMP alo ahi blo bhi gt ge lt le
 
@@ -431,6 +432,14 @@ def main():
         qlo, qhi = parts(q)
         emit("DV", alo, ahi, d, 0, qlo, qhi, r, 0)
 
+    # 1.11.3: shift counts outside 0..127 that are negative as an i64 (the arguments are i64), where
+    # the old `n >= 128` guard was false and the hardware took the count mod 64. Appended.
+    for a in vals[:24]:
+        alo, ahi = parts(a)
+        for n in (M64, M64 - 3, M64 - 63, M64 - 127, 1 << 63, (1 << 63) + 1):
+            emit("SHL", alo, ahi, n, 0, 0)
+            emit("SHR", alo, ahi, n, 0, 0)
+
     p = os.path.join(out_dir, "u128.vec")
     with open(p, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -465,12 +474,57 @@ def main():
         f.write("\n".join(dl) + "\n")
     print(f"wrote {p2} ({len(dl)} vectors)")
 
+    ul = u256_vectors()
+    p4 = os.path.join(out_dir, "u256.vec")
+    with open(p4, "w") as f:
+        f.write("\n".join(ul) + "\n")
+    print(f"wrote {p4} ({len(ul)} vectors)")
+
     pl = f64_parse_vectors()
     p3 = os.path.join(out_dir, "f64parse.vec")
     with open(p3, "w") as f:
         f.write("\n".join(pl) + "\n")
     print(f"wrote {p3} ({len(pl)} vectors)")
     return 0
+
+
+# --- bigint: u256 (1.11.3) ---------------------------------------------------
+#
+# bayan_u256_mulmod reduced a product already cut to 256 bits from 1.0.0 to 1.11.2, so it was wrong
+# for nearly every pair of full-size operands, and this script had no u256 row to say so. One line
+# holds three operands and every two- and three-operand answer, all 64-digit hex:
+#
+#   a b p  sum carry  difference borrow  product(mod 2^256)  a%p  a*b%p  (a%p+b%p)%p  (a%p-b%p)%p
+#
+# carry and borrow are one digit. p is never 0. The moduli cover every width, and above all those
+# past 2^255, where the remainder's own doubling leaves 256 bits.
+def u256_vectors():
+    rnd = random.Random(11131)
+    M = (1 << 256) - 1
+    primes = [2 ** 255 - 19, 2 ** 256 - 2 ** 32 - 977,
+              0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551]
+    edges = [0, 1, 2, M64, M64 + 1, M128, M128 + 1, (1 << 192) - 1, 1 << 192,
+             (1 << 255) - 1, 1 << 255, (1 << 255) + 1, M - 1, M] + primes + [q - 1 for q in primes]
+    rows = []
+    for a in edges:
+        for b in edges[:17:3] + [M]:
+            rows.append((a, b, rnd.choice(edges[1:])))
+    for p in edges[1:]:
+        rows.append((M, M, p))
+    for _ in range(160):
+        rows.append((rnd.getrandbits(256), rnd.getrandbits(256), rnd.choice(primes)))
+    for _ in range(160):
+        w = rnd.choice([1, 7, 32, 63, 64, 65, 127, 128, 129, 191, 192, 193, 254, 255, 256])
+        rows.append((rnd.getrandbits(rnd.choice([64, 128, 192, 256])),
+                     rnd.getrandbits(rnd.choice([64, 128, 192, 256])),
+                     rnd.getrandbits(w) | (1 << (w - 1))))
+    out = []
+    for a, b, p in rows:
+        h = lambda v: f"{v:064x}"
+        out.append(" ".join([h(a), h(b), h(p), h((a + b) & M), str((a + b) >> 256),
+                             h((a - b) & M), "1" if a < b else "0", h((a * b) & M),
+                             h(a % p), h(a * b % p), h((a % p + b % p) % p), h((a % p - b % p) % p)]))
+    return out
 
 
 # --- dtoa: decimal -> f64 parsing, aimed at the HARD inputs (1.5.7) ---------

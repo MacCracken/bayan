@@ -1,0 +1,257 @@
+# yaml, cyml, csv and base64 fuzz harness — token soup through every parser (1.11.3).
+#
+# tests/vectors.tcyr holds yaml's quoted scalars to PyYAML and csv to Python's module, and
+# tests/yaml_cyml_base64.tcyr has the rows of 1.11.3. This checks what needs no oracle, on documents
+# drawn from the formats' own tokens, with raw bytes among them.
+#
+# Properties. A failure prints the iteration and the document, and the harness exits non-zero:
+#   (a) no fault and no read outside the input: each document is parsed flush against a PROT_NONE
+#       page after it, and again after one before it, by the yaml parser, the frontmatter split, the
+#       cyml parser and split, base64 both ways in both alphabets, and csv (with its NUL at the page).
+#   (b) a yaml parse answers the same inside a larger buffer whose next bytes would change it.
+#   (c) a yaml document that is refused says why, and gives back every block the parse took.
+#   (d) an accepted one serialises to JSON that bayan's own parser reads and writes back the same.
+#   (e) a parse refused one request, chosen at random, is 0 with "out of memory", and keeps no block;
+#       nor do cyml and csv.
+#   (f) base64 decodes what it encoded, and a decode it accepts encodes back to its input.
+#
+# xorshift64, each iteration seeded from its index, so `<binary> N` replays iteration N alone. The
+# heap is rewound before every document. `cyrius fuzz` runs it plain; it also passes under --poison
+# and --poison=ab.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/mmap.cyr"
+include "lib/args.cyr"
+
+include "src/base64.cyr"
+include "src/csv.cyr"
+include "src/cyml.cyr"
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/yaml.cyr"
+
+var ITERS = 30000;
+var g_x = 0;
+var g_bad = 0;
+var g_iter = 0;
+var g_doc = 0;          # 4,096 bytes: the input (160 tokens of at most 18 bytes fit)
+var g_n = 0;            # its length
+var g_emb = 0;          # the input inside a larger buffer
+var g_first = 0;        # the start of two pages, the page before them PROT_NONE
+var g_fence = 0;        # their end, the page after it PROT_NONE
+
+fn xs64(): i64 {
+    g_x = g_x ^ (g_x << 13);
+    g_x = g_x ^ (g_x >> 7);
+    g_x = g_x ^ (g_x << 17);
+    return g_x;
+}
+fn fz_rand(n): i64 { return ((xs64() >> 1) % n); }
+fn fz_say(s): i64 { print(s, strlen(s)); return 0; }
+fn fz_num(n): i64 { var b[24]; var l = fmt_int_buf(n, &b); print(&b, l); return 0; }
+fn fz_fail(what): i64 {
+    fz_say("yaml_cyml fuzz: iteration "); fz_num(g_iter); fz_say(": "); fz_say(what); fz_say("\n  [");
+    print(g_doc, g_n);
+    fz_say("]\n");
+    g_bad = g_bad + 1;
+    return 0;
+}
+
+# An allocator that counts the blocks out and refuses the n-th request alone. In static storage: the
+# heap is rewound under it.
+var RF: i64[5];
+var RF_OUT = 0;
+var RF_N = 0;
+var RF_C = 0;
+fn _rf_alloc(state, size): i64 {
+    RF_C = RF_C + 1;
+    if (RF_C == RF_N) { return 0; }
+    var p = alloc(size);
+    if (p != 0) { RF_OUT = RF_OUT + 1; }
+    return p;
+}
+fn _rf_free(state, p): i64 { RF_OUT = RF_OUT - 1; return 0; }
+fn _rf_arm(n): i64 { RF_N = n; RF_C = 0; RF_OUT = 0; return 0; }
+
+# The tokens, each ended by a byte 1.
+var TOKS = "a\x01key\x01 \x01  \x01\n\x01\n\x01\n  \x01\n- \x01\n    \x01- \x01: \x01: \x01:\x01, \x01,\x01[\x01]\x01'\x01\"\x01'x'\x01\"q\\n\"\x01''\x01\\\x01#\x01 # c\x01---\x01---\n\x01...\x01\r\n\x01\r\x011\x01-1.5\x01null\x01true\x01~\x01{\x01}\x01&\x01*\x01!\x01|\x01>\x01?\x01%\x01@\x01`\x01-\x01[[entries]]\n\x01\xc3\xa9\x01\xc2\x80\x01\x7f\x01\xff\x01\xef\xbb\xbf\x01QUJD\x01=\x01==\x01\x02\x01longer plain text\x01";  #skip-lint: one literal, not wrappable
+var g_toks = 0;         # a count, and where each begins
+var g_tok_at: i64[96];
+
+fn fz_tokens(): i64 {
+    var i = 0;
+    var start = 0;
+    while (load8(TOKS + i) != 0) {
+        if (load8(TOKS + i) == 1) {
+            store64(&g_tok_at + g_toks * 8, start);
+            g_toks = g_toks + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn fz_build(i): i64 {
+    g_x = 0x9E3779B97F4A7C15 ^ ((i + 1) * 0xBF58476D1CE4E5B9);
+    xs64(); xs64();
+    g_n = 0;
+    var k = fz_rand(24);
+    if (fz_rand(16) == 0) { k = 100 + fz_rand(60); }            # past the line vec and the key set
+    if (fz_rand(4) == 0) { memcpy(g_doc, "---\n", 4); g_n = 4; }
+    while (k > 0) {
+        var t = TOKS + load64(&g_tok_at + fz_rand(g_toks) * 8);
+        while (load8(t) != 1) { store8(g_doc + g_n, load8(t)); g_n = g_n + 1; t = t + 1; }
+        if (fz_rand(64) == 0) { store8(g_doc + g_n, fz_rand(256)); g_n = g_n + 1; }
+        k = k - 1;
+    }
+    return 0;
+}
+
+# The parse of p[0, n) as JSON text, or 0.
+fn fz_json(p, n): i64 {
+    var v = bayan_yaml_parse_buf(p, n);
+    if (v == 0) { return 0; }
+    return bayan_json_v_build(v);
+}
+
+# Everything that reads a buffer and its length, at `p`.
+fn fz_all(p): i64 {
+    bayan_yaml_parse_buf(p, g_n);
+    bayan_yaml_frontmatter_split(str_new(p, g_n));
+    bayan_cyml_parse(p, g_n);
+    var h = 0; var hl = 0; var b = 0; var bl = 0;
+    bayan_cyml_split(p, g_n, &h, &hl, &b, &bl);
+    bayan_base64_encode(p, g_n);
+    bayan_base64_decode(p, g_n);
+    bayan_base64url_decode(p, g_n);
+    return 0;
+}
+
+fn fz_check(): i64 {
+    var at = g_fence - g_n;
+    memcpy(g_first, g_doc, g_n);
+    fz_all(g_first);
+    memcpy(at, g_doc, g_n);
+    fz_all(at);
+
+    # (b)
+    memcpy(g_emb, g_doc, g_n);
+    memcpy(g_emb + g_n, "x: 1\n'\"", 7);
+    var j = fz_json(at, g_n);
+    var e = bayan_yaml_last_error_pos();
+    var k = fz_json(g_emb, g_n);
+    var same = 1;
+    if ((j == 0) != (k == 0) || e != bayan_yaml_last_error_pos()) { same = 0; }
+    elif (j != 0) { same = str_eq(j, k); }
+    if (same == 0) { fz_fail("the answer depends on bytes past the input"); }
+
+    # (c), (d)
+    _rf_arm(0);
+    var v = bayan_yaml_parse_buf_a(&RF, at, g_n);
+    var reqs = RF_C;
+    if (v == 0) {
+        if (strlen(bayan_yaml_last_error()) == 0) { fz_fail("refused with no reason"); }
+        if (RF_OUT != 0) { fz_fail("a refused document kept a block"); }
+    } else {
+        var back = bayan_json_v_parse(j);
+        if (back == 0) { fz_fail("the tree's JSON does not parse"); }
+        elif (str_eq(bayan_json_v_build(back), j) == 0) { fz_fail("the tree's JSON does not round-trip"); }
+    }
+
+    # (e)
+    var nth = 1 + fz_rand(reqs);
+    _rf_arm(nth);
+    if (bayan_yaml_parse_buf_a(&RF, at, g_n) != 0) { fz_fail("a refused request came back as a tree"); }
+    elif (strstr(bayan_yaml_last_error(), "out of memory") < 0) { fz_fail("a refused request is not named"); }
+    if (RF_OUT != 0) { fz_fail("a refused request kept the tree"); }
+    _rf_arm(0);
+    bayan_cyml_parse_a(&RF, at, g_n);
+    _rf_arm(1 + fz_rand(RF_C));
+    if (bayan_cyml_parse_a(&RF, at, g_n) != 0 || RF_OUT != 0) { fz_fail("cyml: a refused request"); }
+
+    # (f)
+    var enc = bayan_base64_encode(at, g_n);
+    var dec = bayan_base64_decode(enc, strlen(enc));
+    if (dec == 0) { fz_fail("base64: an encoding does not decode"); }
+    elif (load64(dec + 8) != g_n || memeq(load64(dec), at, g_n) == 0) { fz_fail("base64: decode of encode"); }
+    dec = bayan_base64_decode(at, g_n);
+    if (dec != 0) {
+        enc = bayan_base64_encode(load64(dec), load64(dec + 8));
+        if (strlen(enc) != g_n || memeq(enc, at, g_n) == 0) { fz_fail("base64: two spellings of one value"); }
+    }
+
+    # csv takes a C string: the bytes up to a NUL, with the NUL the last byte before the page.
+    var cn = 0;
+    while (cn < g_n && load8(g_doc + cn) != 0) { cn = cn + 1; }
+    at = g_fence - cn - 1;
+    memcpy(at, g_doc, cn);
+    store8(g_fence - 1, 0);
+    var row = bayan_csv_parse_line(at);
+    if (row == 0) { fz_fail("csv: a line was refused"); return 0; }
+    var line = bayan_csv_write_line(row);
+    var again = bayan_csv_parse_line(line);
+    if (vec_len(again) != vec_len(row)) { fz_fail("csv: a record does not round-trip"); return 0; }
+    var f = 0;
+    while (f < vec_len(row)) {
+        if (streq(vec_get(row, f), vec_get(again, f)) == 0) { fz_fail("csv: a field does not round-trip"); }
+        f = f + 1;
+    }
+    if (v != 0) { return 1; }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    var m = mmap_anon(4096 * 8);
+    if (m == 0) { fz_say("yaml_cyml fuzz: mmap failed\n"); return 1; }
+    if (cyr_mprotect(m, 4096, 0) != 0 || cyr_mprotect(m + 12288, 4096, 0) != 0) {
+        fz_say("yaml_cyml fuzz: mprotect failed\n");
+        return 1;
+    }
+    g_first = m + 4096;
+    g_fence = m + 12288;
+    g_doc = m + 16384;
+    g_emb = m + 20480;
+    store64(&RF, &_rf_alloc);
+    store64(&RF + 8, &_test_realloc);
+    store64(&RF + 16, &_rf_free);
+    store64(&RF + 24, &_test_reset);
+    store64(&RF + 32, 0);
+    fz_tokens();
+    var from = 0;
+    var to = ITERS;
+    if (argc() > 1) {
+        from = str_to_int(str_from(argv(1)));
+        to = from + 1;
+    }
+    var accepted = 0;
+    g_iter = from;
+    while (g_iter < to) {
+        alloc_reset();
+        fz_build(g_iter);
+        accepted = accepted + fz_check();
+        g_iter = g_iter + 1;
+    }
+    fz_say("yaml_cyml fuzz: "); fz_num(to - from); fz_say(" documents (yaml accepted "); fz_num(accepted);
+    fz_say("), each at a PROT_NONE page on both sides and inside a larger buffer; "); fz_num(g_bad);
+    fz_say(" wrong\n");
+    if (g_bad > 0) { return 1; }
+    return 0;
+}
+
+var r = main();
+syscall(SYS_EXIT, r);

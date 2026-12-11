@@ -2,6 +2,503 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.3] — 2026-12-10
+
+Patch release: the one open issue, and **the security audit the roadmap kept for 1.12.0**, brought
+forward by the user. Eight auditors read the tree, one to an area, and reported only what a program
+they ran showed, against a reference that was not bayan: 121 findings, 18 of them high, none critical
+([report](docs/audit/2026-12-10-audit.md)). Every one is fixed or answered, each fix with a row that
+fails on 1.11.2. Four reviewers then looked for what the fixes had broken and found 25 things more,
+fixed too. The two that matter most: `bayan_u256_mulmod` was wrong for nearly every full-size operand
+since 1.0.0, and a few kilobytes of PDF could take gigabytes of memory or minutes of time. The pin
+stays **6.7.18** and the floor 6.7.9.
+
+Like 1.11.2, this patch adds public API and changes answers to valid input, which the roadmap's rule
+keeps for a minor; the version is the user's. The box below has each change a consumer may meet.
+
+⚠ **TOML did not get the audit's adversarial reading**: its auditor stopped before it reported. It got
+a conformance and refusal check in its place (2.5 million documents against `tomllib`); the rest is
+the roadmap's first item.
+
+> ### ⚠ What to re-check
+>
+> - **u256.** `bayan_u256_mulmod` gives a different, right, answer wherever `a * b` reached 2^256, and
+>   −1 for `p == 0` (it returned 0). Anything computed with the old one is suspect.
+> - **JSON.** `bayan_json_parse_file_r` is an `Err` where it was `Ok(0)`: `JsonParseErr` for a repeated
+>   key, `JsonIoErr` for refused memory. `bayan_json_v_obj_set(_a)` refuses a null key, −1.
+> - **PDF, reading.**
+>   - A stream's decoded bytes belong to the document, not to the `a` passed to
+>     `bayan_pdf_stream_data_a` (and to `bayan_pdf_page_content_a`, for a page with one stream): do not
+>     free them, and do not expect an arena a page to bound them ([ADR 0018](docs/adr/0018-a-pdf-document-owns-its-caches-and-its-budgets.md)).
+>   - An entry whose value is null, or a reference to an object that is free, undefined or null, reads
+>     as no entry; a raw CR or CR LF in a literal string reads as LF; a font whose codes are one byte,
+>     and `/Differences` names of Latin Extended-A, now give their text.
+>   - A page that draws a Form XObject adds one to `bayan_pdf_doc_error_count`, "page draws a Form
+>     XObject (Do); text inside it is not extracted". A caller that takes any count above 0 for a
+>     failure must read the message; a real error replaces it.
+>   - Documents past a new limit are refused, or stop, by name: 8,388,608 cells of parsed objects,
+>     256 MiB of text, 512 MiB of CMap work, 64 objects being resolved at once, 32 filters on a stream,
+>     256 trailer keys. `bayan_pdf_parse_file_r` says `PdfIoErr` for every failure to read.
+> - **PDF, writing.**
+>   - Text shown after `bayan_pdf_grestore` is in the font the matching `bayan_pdf_gsave` saved, and
+>     text shown with no font in force is refused.
+>   - `bayan_pdf_gsave`, `_grestore`, the path operators and the painting operators are refused between
+>     `bayan_pdf_text_begin` and `_text_end`.
+>   - Lines break earlier where a text has two or more spaces in a row; the flow layer's default
+>     margins are a quarter of the page on a page under 288 pt; a table header taller than three
+>     quarters of the page is drawn once; rows that ran off the bottom of a page go on to the next.
+>   - `/Info` text with curly quotes, dashes, an ellipsis, a bullet, a euro sign or a no-break space is
+>     written in UTF-16BE. Nine character widths changed.
+> - **YAML** refuses what YAML does not allow and 1.11.2 read as strings: `title: Foo: bar`, a value
+>   that starts with `, ] } % @` or a backquote, `[a[b]`, raw control bytes, invalid UTF-8. Quote such a
+>   value. A quote inside a plain value is text (`rock 'n roll # x` loses its comment), `---` and `...`
+>   are markers only in the first column, and a lone CR ends a line.
+> - **cyml.** `${file:PATH}` takes a regular file: a pipe, a FIFO or a device stays as text, as does a
+>   file holding a NUL. A variable past the first 8 KB of the environment expands.
+> - **Flat TOML.** An inline table that holds an array or a triple-quoted string over several lines is
+>   one value, so section and pair counts change, to the right ones, for a file that has one. A
+>   triple-quoted array element loses the two quotes it kept. An empty file has its root section.
+> - **Markdown.** A document's references may repeat max(its length, 100,000) bytes of url and title;
+>   later ones are text. The limit on filled-in table cells is per document.
+> - **tz.** `EST5:`, `<A,B>5` and a rule time ending in a colon are no zone (UTC). A refused allocation
+>   is UTC, never a zone with a part missing.
+> - **`bayan-pdf`'s sidecar names `syscalls`** (8 leaves, 7 before). A hand-written include list for that
+>   sublib adds `lib/syscalls.cyr`; the `# Requires` block carries it.
+
+### Added — JSON keeps an out-of-range number on request
+
+- **`JSON_OPT_KEEP_OUT_OF_RANGE`** (issue 2026-12-09, from bhava). 1.11.2 refuses a document holding a
+  number past the largest double (`1e400`, a 401-digit integer) wherever it stands; serde_json refuses
+  one only where a reader takes it, so `{"a":1,"extra":1e400}` reads into a struct whose one field is
+  `a`. Under the option such a number is `JTAG_FLOAT` ±∞ with its span, and the stream passes ±∞'s bits
+  to `on_float`. JSON cannot spell an infinity, so a non-finite number from a parse is always an
+  overflowed token: a caller that takes the field refuses it, and one that skips the member never looks.
+  The default still refuses (ADR 0015).
+- **`bayan_json_stream_parse_opts_a(a, buf, len, h, flags, max_depth)`**: the stream through an
+  allocator. The other entries decode every key and string on the default heap, which never frees.
+
+### Added — allocator forms
+
+- **Allocator forms of the yaml, csv and cyml parsers**: `bayan_yaml_parse_ctx_a` / `_parse_buf_a` /
+  `_parse_a`, `bayan_csv_parse_line_a` / `_escape_a` / `_write_line_a`, `bayan_cyml_parse_a` and
+  `bayan_cyml_expand_value_a`. The original names are these on `default_alloc()`, which keeps every byte
+  for the life of the process; through an arena a parse keeps nothing there.
+- **`bayan_tz_init_a(a)`**: `bayan_tz_init` for a program that calls it on every prompt. The plain form
+  leaves 6 to 8 KB a call on the default heap, which never frees.
+
+### Fixed — u256 and u128 arithmetic
+
+- **`bayan_u256_mulmod` was wrong whenever `a * b` reached 2^256**, which is nearly every pair of
+  full-size operands, from 1.0.0 to 1.11.2. It multiplied modulo 2^256 and then reduced: the high half
+  of the product was gone. The suite's one value row was `7 * 9 mod 10`, the alias row compared it with
+  the function it forwards to, and the oracle vectors had no u256 row. The whole 512-bit product is
+  reduced now, the remainder's own carry included (a modulus past 2^255 needs it). `p == 0` returns −1
+  with `r` zero, as `bayan_u256_mod` does (it returned 0). `tests/fixtures/numeric/u256.vec` (479 rows
+  of eight operations from Python's integers, regenerated in CI) and `tests/u256.tcyr` cover the module.
+- **`bayan_u256_mod` took 32 bytes of heap a call that nothing freed**; it works on its frame, as
+  `mulmod` does. The constructors and the two hex functions return 0 on a refused allocation (each
+  stored through address 0), and a string `bayan_u256_from_hex` refuses takes no heap.
+- **`bayan_u128_shl` and `_shr` by a negative count** answered a plausible wrong value: the range tests
+  are signed, so −4 reached the hardware shift, which took it mod 64. A count outside 0..127 is 0 on
+  both sides; 288 new vector rows.
+
+### Security — reading PDFs and fonts (ADR 0018)
+
+- **A small PDF could hold the reader for ever, run its stack out or take gigabytes.** The reader's
+  per-document budgets covered Flate output and page content and nothing else. Each route below was
+  reproduced, and has a row in the new `tests/pdf_reader.tcyr`.
+  - **A failed object was parsed again for every reference**, and a failed object stream for every
+    object in it. Two lookups in each of a chain of object streams doubled the time every 100 bytes: 2.7
+    KB took 12.5 s. A failure is now kept, as a decoded stream's has been since 1.11.1: 2.4 KB went from
+    1,158 ms to under 1 ms.
+  - **Object streams that take their `/Filter` from one another recursed without a bound**: 490 KB
+    overflowed an 8 MiB stack. At most 64 objects may be under resolution at once, "object resolution is
+    nested too deeply".
+  - **Parsed objects were charged to nothing**: entries of one object stream may all name the same
+    bytes, and 5,374 bytes took 1.4 GB. A document may build 8,388,608 cells (one a value, four an array
+    or dictionary, one per 32 bytes scanned), which is 645,000 dictionaries of nine entries and at most
+    800 MB.
+  - **A page-tree visit copied the page's dictionary and counted as one step**: 5,194 bytes took 512 MB,
+    and two more levels 2.1 GB. A visit is charged its dictionary's entries. A tree whose nodes are all
+    its own is never refused for it, however large. The same file now takes 138 ms and 32 MB.
+  - **ASCIIHex, ASCII85 and RunLength escaped the decode limit, and a `/Filter` array had no length
+    limit**: 522 KB took 3.8 GB and 36 s. Every stage is charged what it reads and allocates, and a
+    stream names at most 32 filters.
+  - **Object-stream indexes were kept one at a time**, so two streams read in turn indexed each other
+    away: 97 KB took 500 MB, now 1 MB.
+  - **A trailer's keys merged in quadratic time** (80,000 keys, 53 s), and **an xref stream's `/Index`
+    could describe the same objects again and again** (225 KB, 3.6 s; now 0.2 s). The merged trailer is
+    limited to 256 keys and `/Index` to `/Size` objects.
+- **Two threads reading two documents could read each other's objects.** The object-stream record was a
+  module global, and so was the table of decompression totals, where a 17th open document took another's
+  place. Both are on the document. Before, 59 to 199 of 160,000 reads were wrong in a run; after, none
+  in 8,000,000.
+- **A decoded stream outlived the arena it was allocated from.** `bayan_pdf_stream_data_a` kept its
+  bytes on the stream and took them from the caller's `a`, so resetting a per-page arena left the next
+  page that named the stream reading whatever was written there since. The bytes now come from the
+  document's allocator.
+- **A `/ToUnicode` CMap's budget restarted with every `beginbfrange` block, and with every font.** 20
+  blocks in a 4.9 KB file took 358 MB; they take 18 MB. The count of codes (262,144) is now the whole
+  CMap's, a CMap several fonts name is parsed once, a range of 256 codes or more is kept as one word a
+  page (the `<0000> <FFFF> <0000>` several libraries write for every font: 526 KB, now 2 KB), and a
+  document's CMaps may cost 512 MiB of work between them.
+- **The font-map cache stopped at 256 fonts.** Past it every `Tf` and every page parsed the font's CMap
+  again: 500 pages sharing 500 fonts (132 KB) took 513 MB and 1.0 s, and ordinary merged PDFs with a
+  subset font a page had the same shape. The map is kept on the font's own dictionary: 1.2 MB, 10 ms.
+- **Malformed operands were retried without a bound.** Each unterminated `(` was read to the end of the
+  stream and the scan went on from the next byte, so 20,000 of them took 0.42 s and 80,000 took 12.7 s;
+  `[` nested past the depth cap kept 23 KB of heap a byte. What a stream makes the scan read again is
+  bounded (64 times its length and 1 MiB) and charged to the document's page-content budget, in content
+  streams and CMaps alike.
+- **Extracted text had no budget.** A one-byte code may stand for eight codepoints, so 4.9 KB of PDF
+  gave 128 MB of text and 1 GB of heap. A document may produce 256 MiB of text; past it the extraction
+  stops, by name, with the text so far.
+- **Content-stream operands were kept on the heap**: 24 bytes for a byte of ordinary kerned text, 92 for
+  a byte of `[]`. They are built in scratch blocks emptied after every operator: about 1 byte a byte,
+  most of it the text itself. One operand may hold 128 MiB.
+- **A TrueType font could make its document 94 times its own size.** Each codepoint on a shared glyph
+  copied the outline: a 101 KB font and 94 ASCII letters wrote 9.4 MB. The outline is written once and a
+  `/CIDToGIDMap` stream points each code at it (104 KB; [ADR
+  0017](docs/adr/0017-pdf-embeds-caller-truetype-fonts-as-cid-subsets.md) is amended). A subset past
+  twice its font and 1 MiB is refused.
+- **PDF: `bayan_pdf_ttf_load` read overlapping `name` records in full**: 118 KB of font took 1.2 s to
+  load, 856 KB took 24 s. It reads at most 65,535 bytes looking for the PostScript name: 1.1 ms.
+- **Two subset buffers were zeroed up to 6 bytes past their end**, harmless on the stdlib's allocators
+  and a heap overflow on one that serves the exact size.
+- **An allocation refused while a TrueType glyph was numbered ended the process** at the next run (`vec:
+  index out of bounds`). The numbering goes back to what it was.
+- **Quadratic lookups.** Each `Tf` walked the page's `/Font` dictionary (16,000 fonts and 16,000 `Tf`,
+  333 KB: 1.6 s, now 60 ms); each character on a shared glyph walked the list of shared ones (16,000:
+  1.4 s, now 18 ms); each character shown walked its glyph's composite tree again (2,000 of one nested
+  glyph: 689 ms, now 0.7 ms).
+
+### Security — writing a PDF
+
+- **`bayan_pdf_wrap_fit` costs its text, not its square.** A word wider than the column was measured
+  whole again at every cut, so 200 KB of base64 in one flow paragraph took 25 s and 20 KB in an 8 pt
+  column 18 s. Each word is now measured once: 0.04 s and 0.01 s. The lines are the same on 40,000
+  random inputs.
+- **A table header taller than the page is drawn once.** It was redrawn whole for every row: 8,000
+  header lines and 2,000 rows, 18 KB of cells, made an 849 MB file. A header repeats only if it takes at
+  most three quarters of the page body (36 lines on A4 with the defaults) and leaves a line for a row.
+  The same table is now 661 KB.
+- **`bayan_pdf_to_bytes_a` leaves nothing of the caller's allocator in the document.** The object table
+  and each page's `/Parent` and `/Contents` pointed into it, so after an arena reset the next write read
+  and wrote its new owner's memory, or crashed. They are now built for the call alone.
+
+### Security — markdown, cyml
+
+- **A long link definition referenced many times made Markdown's HTML quadratic in the document.** Each
+  reference writes its definition's url and title again and nothing counted the total: 40,006 bytes
+  rendered to 66.7 MB in 1.5 s, 80 KB to 267 MB, through the default entry points with no flag. A
+  document's references may now repeat max(its length, 100,000) bytes in all (`_MD_REF_BYTES_MIN`,
+  cmark's bound); a later one is its source text. The same 40,006 bytes render to 100,050 in 12 ms.
+  Rows: `tests/markdown.tcyr` "what references may repeat is bounded", `tests/markdown_scaling.cyr` "one
+  long url, k references".
+- **Markdown's bound on filled-in table cells was per table, so small tables multiplied it.** A short
+  row is filled out with empty cells, up to 524,288; every 4 KB table of 512 columns spent that again,
+  and 32,792 bytes with `MD_EXT_TABLES` built an 844 MB tree. The count is the document's now, and once
+  it is spent no further table is begun. An empty cell no longer gets two content buffers it never used
+  (128 bytes, 200 before), so four such tables, 16,396 bytes, take 69 MB where they took 422 MB. Row:
+  `tests/markdown.tcyr` "one document, one budget of filled cells".
+- **cyml: `bayan_cyml_expand_value` was quadratic in unterminated `${`.** Each `${` looked for a `}` to
+  the end of the value, found none, and let the next one look again: 40 KB took 738 ms and 80 KB about
+  5.9 s. What follows the first unterminated `${` is text and goes out once: 40 KB takes 163 µs.
+- **cyml: each `${file:PATH}` kept 64 KiB of heap that is never freed.** A 19 KB value naming a 6-byte
+  file 1,000 times kept 65.7 MB. One buffer serves the whole expansion: 17 KB.
+- **cyml: `${file:PATH}` takes a regular file, or stays as text.** It opened whatever the value named,
+  so a FIFO with no writer blocked the caller for good and `/dev/zero` was read until memory ran out.
+  The file is opened non-blocking and checked with `fstat`. The header now says that the value is
+  trusted input: it names any file and any variable this process can read.
+
+### Fixed — reading a PDF
+
+- **A null entry is no entry** (PDF 32000-1 7.3.7). `/Filter null` and `/Predictor null` blanked the
+  page, `/Encrypt null` refused the file, `/MediaBox null` did not inherit, and `/Contents null` was an
+  error. A reference to an object that is free, undefined or null reads the same way.
+- **A `/Filter` or `/DecodeParms` that does not resolve handed out the stored bytes as the decoded
+  ones.** It answers the empty Str, with the reason.
+- **A valid file could be refused as too small for its `/Size`.** The rule allowed one object per eight
+  bytes, which an object inside a Flate object stream does not need: a 147 KB file of 20,027 objects was
+  refused, and so was a six-object file numbered from 5001. The limit is now one a byte plus 65,536, and
+  the table is sized by what the file describes, not by `/Size`.
+- **An older revision's `/XRefStm` brought back an object a newer revision had deleted.**
+- **An object looked up while the cross-reference was still loading stayed null**, or failed, for good.
+- **A refused allocation could come back as success**: page content cut short, a page without one of its
+  keys, a trailer without `/Info`. A sweep that refuses each request of three documents in turn found
+  123 wrong answers with no error and 252 refusals with no reason; now none, and a single refusal is
+  always reported as one.
+- **A raw CR or CR LF in a literal string reads as LF** (7.3.4.2); the CR was kept.
+- **`bayan_pdf_parse_file` reads a pipe past 1 MiB.** It found the size by opening the path again, and a
+  pipe's second reader starts in the middle. It opens once, into a block of the file's own size where it
+  has one, and accepts a file of exactly 64 MiB.
+- **`bayan_pdf_parse_file_r` answers `PdfIoErr` for every failure to read** (a directory, a read error,
+  over 64 MiB, no memory); it said `PdfParseErr`.
+- **`bayan_pdf_is_encrypted(0)` is about the last parse**, also when that was an empty buffer or a file
+  that did not open. `bayan_pdf_parse_a(a, 0)` records "empty pdf source".
+- **`bayan_pdf_obj_eq` compares a repeated key occurrence by occurrence.** `<</A 1/A 1>>` equalled `<</A
+  1/B 2>>` one way round, and `<</A 1/A 2>>` did not equal its own copy.
+- **A decode parameter of -2147483648 emptied the stream with no error.** It is refused by name.
+- **A composite font with one-byte codes lost all its text**, with no error. The width is the
+  `/Encoding` CMap's own; an `/Encoding` name (`/Identity-H`, `/Identity-V`) stays two bytes.
+- **100 glyph names of the Adobe Glyph List were missing**, the rest of Latin Extended-A and the
+  comma-below letters, so Polish, Czech, Hungarian, Turkish and Romanian text in fonts without a
+  `/ToUnicode` came out as other letters (`wi¦c` for `więc`). The table is generated by
+  `scripts/gen-pdf-glyphs.py` and binary-searched; a `/Differences` name cost 10 us and costs under 1.
+- **A refused allocation gave a shorter text and no error, or 0.** It gives the empty Str and "out of
+  memory extracting text".
+
+### Fixed — writing a PDF
+
+- **A PDF table row is never drawn below the page.** Where less than one line fitted, all that was left
+  of the row went off the bottom and every call returned 0: 54 of 60 lines in the audit's file.
+- **A repeated header with a codepoint its font lacks no longer drops rows.** The refusal was taken for
+  a page that could not be made: 5 of 200 rows were lost, one at each page break.
+- **`/Info` text reads back as it was set.** It was written in WinAnsi, which viewers read as
+  PDFDocEncoding: `It’s — “Q3”` showed as `It™s Š ﬁQ3ﬂ`. Text on which the two encodings differ is now
+  UTF-16BE.
+- **A line holding a run of spaces fits its column.** `bayan_pdf_wrap` and `bayan_pdf_wrap_fit` counted
+  the run as one space, so a line could measure 545 pt in a 451 pt column. The flow layer draws a TAB as
+  a space; in a TrueType font or a font set a TAB used to refuse the text.
+- **Text shown after `bayan_pdf_grestore` is in the font the viewer restored.** In a standard-14 face it
+  was written as WinAnsi bytes under whatever font the `Q` restored, garbage under an embedded one. Text
+  shown with no font ever selected, which no viewer draws, is now refused.
+- **`bayan_pdf_text_at` closes its text object when the font or the size is refused.** Every later call
+  on the page failed, and the document could not be written even with errors allowed.
+- **The flow layer measures the document's substitute, not `?`.** 60 substituted characters ran to x=732
+  on a 595 pt page, and a substituted footer began at the centre instead of being centred.
+- **A refused allocation in the flow or table layer is recorded.** Refusing each allocation of a small
+  report in turn left 151 written files with content missing; now there are none, a refused
+  `bayan_pdf_table_new` and `_flow_new` included.
+- **Nine standard-14 widths**: Symbol's Upsilon and ZapfDingbats 0x81 and 0x8D measured 0, and the micro
+  sign was off by 10 to 45 units in six faces. `scripts/gen-widths.py` takes them from Adobe's Core-14
+  values, and `scripts/check-widths.py` now checks them.
+- **A failed write says why.** `bayan_pdf_last_error()` was empty after a refused `bayan_pdf_to_bytes`,
+  and `bayan_pdf_doc_error` kept naming a reason since put right. A full disk was reported as a file
+  that could not be opened.
+- **An out-of-memory text call no longer reports an older text's error**; a successful
+  `bayan_pdf_set_info` leaves no error behind; a null string is recorded.
+- **`5.` serialises as a real**, so parse, serialise, parse gives an equal object.
+- **Default flow margins leave at least half the page**: 72 pt, or a quarter of a page under 288 pt. 500
+  letters took 500 pages on a 144 pt square. Margins whose sum overflows are refused.
+- **The PDF writer's allocating functions give back what they took when they fail**, and
+  `bayan_pdf_obj_to_bytes_a` gives back its builder.
+- **U+0000 was shown by a TrueType font whose cmap maps it** and then missing from the extracted text.
+  No font has it; the run is refused by name.
+- **`bayan_pdf_ttf_load_a` gives back what it took** when it refuses a font.
+- **A run refused part way is taken back out of the page**, in every font. With errors allowed
+  (`bayan_pdf_set_allow_errors`) the document is written, and the open `(` or `<` it left swallowed the
+  lines after it in every viewer.
+- **After a write through an arena, `bayan_pdf_page_number` answers as it did before**, like the other
+  accessors into the object table.
+
+### Fixed — JSON
+
+- **`bayan_json_parse_file_r` was `Ok(0)` for a file with a repeated key**, so a document a peer wrote
+  came back as a success whose first `vec_len` read address 0. It is `Err(JsonParseErr)`, and a refused
+  allocation inside the parse `Err(JsonIoErr)`: `Ok` always holds a vec.
+- **`bayan_json_build(0)` faulted**, and 0 is what `bayan_json_parse` answers for a document it refuses.
+  A null vec, a null pair, a null key or value and a string node holding no Str are 0, as any refusal;
+  `bayan_json_v_obj_set(_a)` refuses a null key, −1 and nothing stored.
+- **`bayan_json_parse_file` took a failed read for the end of the file** and returned the pairs read so
+  far (4,681 of 8,000 with EIO injected into the second read). It answers as for a file it cannot open.
+  toml's copy of the loop was corrected in 1.5.3.
+- **A JSON Pointer index of 19 or more digits wrapped back into the array**: `/92233720368547758080` (5
+  × 2^64) was element 0. Lookups also take no heap (48 bytes or more a token before), and no longer
+  fault when it is refused.
+- **The flat parser stepped over the byte after a backslash without looking at it**, so a raw control
+  byte or a byte that is not UTF-8 passed there and `bayan_json_build` rewrote it. Only `\"` and `\\`
+  are stepped over; any other byte is checked, as the tree parser checks it.
+- **`bayan_json_last_error()` kept an earlier call's reason** when a flat parse was refused memory or a
+  file could not be read. The slots are cleared first, and a refused allocation is "out of memory".
+- **`bayan_json_stream_handler_new` stored through a refused allocation**; it returns 0.
+- **What an allocator that frees never got back**: the serializer's builder and every buffer it outgrew
+  (a 1,718-byte result left 2,615 bytes), and an object's key set when its document was refused. The
+  `_a` parsers still leave a refused document's partial tree with the allocator, which their header now
+  says.
+- **An empty container takes 80 bytes, not 176**: its vec starts with room for 4 elements, not 16.
+  `[{"":0},…]` of 1 MB: 38.5 → 24.8 MB of tree. The parsers give back the buffer a container outgrows.
+
+### Fixed — yaml, cyml, base64
+
+- **yaml: a refused allocation could change the document.** Almost no result was checked. Refusing one
+  request at a time over a 49-line document gave 52 wrong trees reported as success (a key gone, `8080`
+  as a string), 92 faults, 4 process exits and 57 zeros with no message out of 211; only 6 were refused
+  properly. Every request is checked now: 260 of 260 return 0 with "out of memory ...", and a parse that
+  returns 0 for any reason gives back what it took.
+- **yaml: a quote inside a plain scalar is text.** A quote after a space, tab, `[` or `,` opened a
+  quoted region, so `genre: rock 'n roll # x` kept its comment and `foo 'bar: baz` was a string. It
+  opens one only where a key, a value or a flow element can begin.
+- **yaml: `---` and `...` are markers only at column 0.** An indented one dropped its value: `a:\n  ...`
+  was `{"a":null}`.
+- **yaml: plain scalars YAML does not allow are refused**, where they were strings: `title: Foo: bar`,
+  `k: @x`, `[a[b]`, `%TAG ! x` and the rest of the indicators. The header promised this for everything
+  outside the subset.
+- **yaml: bytes that are not text are refused.** Invalid UTF-8 and raw control bytes went into the tree,
+  whose JSON `bayan_json_v_parse` then refused. DEL, U+0080..U+009F (but NEL), U+FFFE and U+FFFF are
+  refused outside quotes; a quoted scalar keeps them, as YAML 1.2 section 5.1 requires.
+- **yaml: a lone CR ends a line**, as YAML 1.2 says. It was listed as undetected, and `a: 1<CR>b: 2` was
+  one entry whose value held the CR. The frontmatter split ends its lines there too.
+- **yaml and cyml: a negative length is refused.** It is what `file_read` answers for a failed read, and
+  it read as an empty document (yaml) or a header of negative length (cyml).
+- **yaml: a frontmatter split refused an allocation returned "no frontmatter"**, or a null body. It
+  returns 0, with the reason in `bayan_yaml_last_error()`, and keeps nothing on a null source.
+- **cyml: `${env:NAME}` read the first 8,191 bytes of the environment.** A later variable read as unset,
+  one across the edge came back cut as a whole value, and a refused copy was written through address 0.
+  It reads the whole environment, once an expansion, and asks the stdlib's `getenv` where there is no
+  file to read (macOS, Windows, agnos). Not on Linux: what `getenv` keeps lies on the default heap, and
+  a program that rewinds that heap between requests would have expanded `${env:HOME}` out of a request
+  body.
+- **cyml: `${file:PATH}` of an empty file expands to nothing** (the reference stayed as text), and a
+  file holding a NUL keeps its reference (the bytes before the NUL were substituted as if they were the
+  file).
+- **base64: the encoded lengths wrapped past i64**, so `bayan_base64_encode_into` with a length of
+  0x6000000000000001 passed its fit test and wrote past `dst`. `bayan_base64_encode_len` and
+  `bayan_base64url_encode_len` answer −1 past 0x5FFFFFFFFFFFFFFD, and the encoders refuse it.
+- **base64: the encoders record why they refused.** The header said they did;
+  `bayan_base64_last_error()` held an older decode's reason, or `""`.
+- Evidence for yaml: a scratch differential against PyYAML 6.0.4 over about 1.8 million documents,
+  655,000 of them every string of up to five characters from `a`, space, `'`, `"`, `#`, `:`, `,`, `[`,
+  `]`, `-` after several openings. The exhaustive set has no misread; in the random set the only one is
+  `[?x`, where PyYAML keeps YAML 1.1's rule.
+
+### Fixed — TOML
+
+- **Flat TOML cut an inline table at its first newline**, even inside an array or a multi-line string.
+  TOML allows both, and Cargo.toml's usual `serde = { version = "1", features = [` over several lines is
+  one: the value lost its tail, and the lines after it were read as keys and headers of the document, so
+  the text of a string could add a section. The value now ends at its brace. An unclosed table still
+  ends at its line, unless what is open is an array or a triple-quoted string.
+- **`bayan_toml_array_parse` did not know a triple quote.** `["""a"b, c""", 2]` split inside its first
+  string, and `["""a"""]` gave `""a""`. The array capture, the inline-table capture, the splitter and
+  the element trim each kept a quote state of their own; all four step over strings with one function
+  now, and a triple-quoted element is decoded as a triple-quoted value is. Against `tomllib`: 1,022,182
+  generated values and 200,000 whole documents, 0 wrong. 1.11.2 got 4,522 of 40,000 such documents
+  wrong.
+- **An empty TOML file has its root section.** `bayan_toml_parse_file` and `_file_r` gave no sections at
+  all for a zero-byte file, so `sections[0]`, which every other document has, ended the process. An
+  empty vec from `bayan_toml_parse_file` now always means the file was not loaded.
+- **`bayan_toml_v_parse` read a float with an exponent past 999,999 as 0 or infinity when its digits put
+  it back in range**: `0.<1,000,000 zeros>1e1000001`, which is 1.0, read as 0. The stdlib's
+  `f64_parse_n` cuts such an exponent short. A float of more than 65,536 bytes with such an exponent is
+  refused, "float out of range"; ADR 0013 records it as the fourth place bayan and `tomllib` differ.
+- **`bayan_toml_v_parse_buf` and `_ctx` took a negative length for the empty document** and returned a
+  tree. They return 0, "negative length".
+- **`bayan_toml_get_sections_by_cstr` / `_by_str` faulted on a refused vec** and ended the process on a
+  refused growth; they return 0. `bayan_toml_parse(0)` faulted and returns 0.
+- **The `_a` forms of the flat parser took some empty strings from the default allocator** (an empty
+  multi-line string, an unterminated string, a null Str to unescape or escape). Every one comes from
+  `a`. `bayan_toml_unescape_a` and `_escape_a` give their buffer back when the Str over it is refused.
+- **`bayan_toml_v_parse_a` kept its scratch**: the key index (48 to 96 bytes a key, and every table it
+  outgrew), two vecs and each float's text. They go back through the allocator on every path.
+
+### Fixed — markdown
+
+- **A run of blank lines was matched against every open block.** After 60 nested list items each empty
+  line cost 120 steps, about 36× what text costs a byte, and 10 MB of them about 30 s. From the second
+  blank line of a run on, the line is counted and done, and inside a code block in a list item it is
+  appended directly. Against plain text of the same length the two cases now measure 0.2× and 0.7× (36×
+  and 35× before). Rows: `tests/markdown_scaling.cyr`, against plain text.
+- **The 999-character limit on a link label counted bytes**, so a label of 334 to 999 CJK characters
+  never matched its definition, and both came out as text.
+- **A vertical tab or form feed at the edge of a paragraph or heading was dropped**, and a paragraph of
+  nothing else disappeared. CommonMark 0.31.2 strips spaces, tabs and line endings only.
+- **A space written `&#32;` before a line ending was stripped** as if it were a literal one. An entity
+  stands for text.
+- **A byte that is not UTF-8 before a delimiter run was skipped**, and the character in front of it
+  decided the emphasis. It is U+FFFD there, as it already was after a run. The module header now says
+  that such bytes pass through to the HTML.
+- **`bayan_markdown_to_html` of a table row or cell returned an empty Str**, which reads as a successful
+  render. It writes the row or the cell, as its table does.
+- **`bayan_markdown_last_error()`** was documented as 0 before any failure. It is, and was, `""`.
+
+### Fixed — time zones
+
+- **A refused footer rule was a zone without one**, an hour off in every summer past the file's last
+  transition, and a refused `posixrules` load fell back to the US rules. A refusal is 0 at every step,
+  with everything taken given back. A string refused after its standard offset no longer keeps its
+  112-byte rule, nor does a DST string that loaded `posixrules`.
+- **The loader sized its read by the path's stat and read another file** when one was renamed over it in
+  between, and loaded the cut image. The size is the open file's.
+- **A privileged process (real and effective ids differ) ignores `$TZDIR`** and reads no absolute path
+  outside `/usr/share/zoneinfo` but `/etc/localtime`, and none with `../`, as glibc does. The
+  unprivileged caller could have it open any file of up to 64 KiB.
+- **`EST5:`, `<A,B>5` and `<<<<>5` are refused**, as POSIX, glibc and Python refuse them. A rule time
+  ending in a colon is refused too, where glibc ignores the colon: a known difference, in the header
+  with the others.
+
+### Changed
+
+- **The reader asks for an allocator you reset as a whole**, and `bayan_pdf_parse_ctx_a` and
+  `bayan_pdf_parse_a` now say so: a document frees nothing, and neither does a refused parse. The
+  cross-reference tables it outgrows while loading do go back.
+- The page walk is 3 to 4% slower on files of 5,000 pages, from the accounting; `pdf_parse` in `cyrius
+  bench` 7%.
+- **A page that draws a Form XObject records a warning**: text drawn through one is not extracted, and
+  nothing said so. It is told from an image by the bytes of its dictionary, so a damaged image costs the
+  page nothing, and it gives up the message to the first error.
+- Text extraction is faster and lighter: the one-page benchmark takes 158 µs (245). 1.11.2 and this
+  version give the same text for all 334 PDFs found on one machine.
+- Showing text in a TrueType font keeps 1.1 KB of heap a line (5.1 KB) and takes 0.46 s for 1.6 million
+  characters (1.03 s).
+- **`q`, `Q`, the path operators and the painting operators are refused inside `BT..ET`**, each by name
+  (PDF 32000-1 section 8.2). They were written out without a word.
+- **`bayan_pdf_table_cell` and `bayan_pdf_flow_set_footer` copy their text**, so one buffer may serve
+  every cell of a row.
+- **Measuring ASCII in a standard-14 face is 4.7 times faster** (480,000 bytes: 30.0 ms to 6.4 ms),
+  `bayan_pdf_wrap_fit` on 960,000 bytes of prose 3 times (66 ms to 22 ms), and laying out and writing a
+  227 KB report takes 34 ms to 25 ms.
+- **JSON strings with non-ASCII text parse 3.2× (CJK) and 4.2× (Cyrillic) faster**: a run of text is
+  found a word at a time whatever its bytes, and its UTF-8 checked once. Same acceptance, message and
+  offset as a character at a time, over 120,000 lead and second byte shapes.
+- **`bayan_f64_to_json` computes its cached-power index** where it searched 87 entries from the first:
+  676 → 206 ns near 1e300, with the same text; the telemetry body in `tests/bayan.bcyr` builds in 0.70×
+  the time, and documents with few floats in 0.91 to 0.95×. A test holds the index to the search at
+  every exponent a double reaches.
+- **base64 decoding reads four characters at a time through a static table**: 26,668 characters in 82 µs
+  (234 µs before), 40 characters in 194 ns (407). Same answers, same refusals.
+- yaml costs what it did on ASCII text, and 1.1 to 1.3 times as much on French, Cyrillic, CJK and
+  Arabic, whose bytes it now checks (2,000 lines: 2.5 → 3.0 ms for CJK).
+- **Markdown parses documentation 1.2 to 1.3× faster, and a table of code cells 2.2×.** The backtick
+  memo (1,001 slots) was cleared in full for every paragraph, heading or cell holding a backtick; only
+  the slots the last scan could have set are cleared now. The plain-text scan looks each byte up in a
+  256-byte table instead of making up to 13 compares. Best of nine, `MD_EXT_GFM`, the same host: this
+  repository's CHANGELOG.md 16.9 → 13.1 ms, the GFM spec's text 10.9 → 9.3 ms, 4,000 rows of two code
+  spans 22.9 → 10.6 ms; `cyrius bench`'s 5.4 KB note 557 → 492 µs, rendering unchanged.
+- Two unreferenced private names are gone from `src/markdown.cyr`, and the code that takes link
+  definitions off the front of a paragraph, written out twice, is one function.
+- The flat TOML parse is 2 to 4% slower (a 3.1 KB manifest: 32.7 µs, 31.9 before, the median of eight
+  pinned runs each); the tree parse is unchanged.
+
+### CI
+
+- **`scripts/consumer-check.sh` compiles each bundle without its own includes.** From 1.5.12 a bundle
+  opens with its `# Requires` block and the check sees bayan's whole `lib/`, so it passed with every
+  `.deps` sidecar empty.
+- The bare `_pdf_` helper check matches names of more than one word (`_pdf_replace_all` passed).
+- `u256.vec` regenerates with the numeric vectors.
+- The fuzz harnesses also run under the allocator's poison mode (`--poison=ab`). It is red on 1.11.2:
+  the TrueType subsetter zeroed two buffers past their ends.
+- The glyph-name table and the digests in `tests/toml_conformance.tcyr` are checked against their
+  scripts.
+
+### Tests
+
+- New files: `tests/pdf_reader.tcyr` (172), `tests/pdf_text.tcyr` (190), `tests/json_hardening.tcyr` (99),
+  `tests/toml_conformance.tcyr` (83: 153,732 generated documents against digests of `tomllib`'s answers),
+  `tests/markdown.tcyr` (78), `tests/yaml_cyml_base64.tcyr` (201), `tests/u256.tcyr` (16); the fuzz
+  harness `tests/yaml_cyml.fcyr`. `tests/pdf_writer.tcyr` 228 → 388, `tests/pdf_flow.tcyr` 99 → 176,
+  `tests/tz.tcyr` 147 → 179, `tests/json_serde.tcyr` 175 → 199. 20 test files, 10 fuzz harnesses, every
+  one green on x86_64 and, under qemu, aarch64.
+- Every fix was reverted alone and turned a row red, or is named where it lives as a change of cost only.
+- `tests/bayan.bcyr` gains four JSON rows.
+- Coverage: 648 / 648 functions referenced.
+
+Public API: 10 functions added (`bayan_json_stream_parse_opts_a`, `bayan_tz_init_a`,
+`bayan_yaml_parse_ctx_a` / `_parse_buf_a` / `_parse_a`, `bayan_csv_parse_line_a` / `_escape_a` /
+`_write_line_a`, `bayan_cyml_parse_a`, `bayan_cyml_expand_value_a`) and 1 constant
+(`JSON_OPT_KEEP_OUT_OF_RANGE`). None removed, deprecated or re-signed.
+
 ## [1.11.2] — 2026-12-07
 
 Patch release: the pin moves **6.7.16 → 6.7.18**, and every open issue is repaired, eighteen

@@ -1,7 +1,8 @@
 # pdf_flate.tcyr — the FlateDecode / FlateEncode path, isolated.
 #
-# This is the ONLY test that pulls in lib/sankoch.cyr, and it is separate from
-# tests/bayan.tcyr for a reason worth stating: src/pdf.cyr deliberately does NOT
+# This and tests/pdf_reader.tcyr (1.11.3) are the only tests that pull in
+# lib/sankoch.cyr, and they are separate from tests/bayan.tcyr for a reason worth
+# stating: src/pdf.cyr deliberately does NOT
 # depend on sankoch. bayan folds into cyrius's stdlib, and a hard include of
 # sankoch.cyr from a folded module would create a module-ordering hazard there
 # for a filter most consumers never touch. So compression is reached through
@@ -376,13 +377,16 @@ var FR = allocator_new(&fr_alloc, &fr_realloc, &fr_free, &fr_reset, 0);
 fn fr_err_hook(src, n, dst, cap): i64 { return 0 - 1; }
 fn fr_over_hook(src, n, dst, cap): i64 { return cap + 1; }
 # The bytes FR still holds after one /FlateDecode stream (4 bytes, no hint: a 4097-byte
-# buffer) is asked for through `hook`; fr_doc keeps the document.
+# buffer) is asked for through `hook`; fr_doc keeps the document. FR is the document's
+# allocator: the bytes are kept on the stream's cell, so from 1.11.3 they come from there and
+# not from the call's `a`.
 var fr_doc = 0;
 fn fr_held(hook): i64 {
     bayan_pdf_set_inflate(hook);
-    fr_doc = bayan_pdf_parse(fb_pdf(1, 0));
+    fr_doc = bayan_pdf_parse_a(FR, fb_pdf(1, 0));
+    var st = bayan_pdf_obj(fr_doc, 3);
     var before = fr_live;
-    var d = bayan_pdf_stream_data_a(FR, fr_doc, bayan_pdf_obj(fr_doc, 3));
+    var d = bayan_pdf_stream_data_a(default_alloc(), fr_doc, st);
     if (str_len(d) != 0) { return 0 - 1; }
     return fr_live - before;
 }
@@ -485,7 +489,7 @@ var fr_es = bayan_pdf_obj_stream_new(fr_ed, str_from(""));
 store64(fr_es + 16, str_from(""));
 store64(fr_es + 24, 0);
 fr_foreign = 0;
-var fr_eout = bayan_pdf_stream_data_a(FR, bayan_pdf_new(), fr_es);
+var fr_eout = bayan_pdf_stream_data_a(default_alloc(), bayan_pdf_new_a(FR), fr_es);
 assert_eq(fr_foreign, 0, "empty flate: the chain frees nothing FR never handed out");
 assert_eq(str_len(fr_eout), 0, "empty flate: and the stream decodes to no bytes");
 

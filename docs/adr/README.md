@@ -38,6 +38,7 @@ Decisions about bayan — what we chose, the context, and the consequences we ac
 | [0015](0015-json-numbers-and-strings-read-as-serde-json-reads-them.md) | JSON numbers and strings read as serde_json reads them | Accepted |
 | [0016](0016-markdown-carries-its-own-unicode-tables.md) | markdown carries its own Unicode tables, generated from the stdlib's | Accepted |
 | [0017](0017-pdf-embeds-caller-truetype-fonts-as-cid-subsets.md) | The PDF writer embeds the caller's TrueType fonts as CID subsets, and refuses what it cannot show | Accepted |
+| [0018](0018-a-pdf-document-owns-its-caches-and-its-budgets.md) | A PDF document owns what is cached on it, and carries its own budgets | Accepted |
 
 0001 and 0002 were written at 1.5.0, alongside `bayan_pdf_*`. They record the
 two decisions in that module a future reader is most likely to try to
@@ -79,3 +80,8 @@ stdlib's Unicode tables rather than requiring `lib/unicode`, and what keeps the 
 TrueType only, embeds a subset renumbered in order of first use rather than the whole font, gives
 a glyph one number per codepoint it is shown for, and refuses a codepoint no font has unless the
 caller chose a substitute.
+
+0018 was written at 1.11.3, after the audit. It records the rule behind most of its PDF fixes: what a
+document caches comes from the document's own allocator, and every kind of work a file can ask for is
+charged to a limit the document carries. 1.11.3 also amended 0013 (a fourth place where bayan and
+tomllib differ), 0015 (a third parse option) and 0017 (glyphs shared through a /CIDToGIDMap).

@@ -348,13 +348,17 @@ fn fz_str_close(d, len, s): i64 {
 
 # 1 when d[s, e) is a string body JSON allows (1.11.2): no raw byte below 0x20, and every byte from
 # 0x80 inside a well-formed UTF-8 sequence (RFC 3629: decoded, then held to its length's least code
-# point, below U+10FFFF and outside the surrogates). A byte after a backslash is skipped whatever
-# it is, as the flat scan skips it. Decodes, where src/json.cyr checks each byte's range.
+# point, below U+10FFFF and outside the surrogates). A byte after a backslash is checked like any
+# other unless it is the quote or the backslash the escape is of (1.11.3; it was skipped whatever it
+# was, as the flat scan skipped it). Decodes, where src/json.cyr checks each byte's range.
 fn fz_body_ok(d, s, e): i64 {
     var i = s;
     while (i < e) {
         var c = load8(d + i);
-        if (c == 92) { i = i + 2; }
+        if (c == 92) {
+            i = i + 1;
+            if (i < e) { var n = load8(d + i); if (n == 34 || n == 92) { i = i + 1; } }
+        }
         elif (c < 32) { return 0; }
         elif (c < 128) { i = i + 1; }
         else {

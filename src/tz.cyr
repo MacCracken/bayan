@@ -19,7 +19,9 @@
 # The two lookups return 0 for a zone of 0. A parse returns the zone, or 0 when the bytes are
 # not a usable zone or an allocation was refused; every allocation goes through the allocator
 # given, a refused one gives back what the parse had taken, and the zone holds no pointer into
-# the input, which may be freed once the parse returns.
+# the input, which may be freed once the parse returns. A refusal is never a zone with something
+# missing: until 1.11.3 a refused footer rule was a zone without one, an hour off every summer
+# past the file's last transition.
 #
 # THE LOADER chooses the zone as glibc does, for the TZ value given (`spec`, a C string):
 #   * unset (spec 0): /etc/localtime;
@@ -32,6 +34,10 @@
 # takes the US rules (M3.2.0, M11.1.0), which bayan_tz_parse_posix gives such a string too.
 #   bayan_tz_load(_a)(spec)   that zone, or 0 for UTC
 #   bayan_tz_init()           bayan_tz_load(getenv("TZ")) into module state; returns 0
+#   bayan_tz_init_a(a)        the same, the zone and its scratch on `a` (1.11.3): bayan_tz_init
+#                             leaves 6 to 8 KB a call on the default heap, which never frees, so a
+#                             program that calls it again and again gives this an arena, and resets
+#                             the arena just before each call
 #   bayan_tz_offset(t)        that zone's offset at t, 0 when none loaded
 #   bayan_tz_isdst(t)         that zone's daylight flag at t
 #   bayan_tz_zone()           that zone, or 0
@@ -46,7 +52,9 @@
 # disk. A hang there leaves a prompt with no prompt, so a file is read only when stat says it
 # has a size of 1 to 65,536 bytes, it is opened non-blocking, fstat must then say it is a
 # regular file (a FIFO can be swapped in after the stat, and open(2) on a FIFO with no writer
-# blocks forever), and a read that is not whole is refused, never cut. A TZif file's counts are
+# blocks forever), and a read that is not whole is refused, never cut. The size read is the open
+# file's own (1.11.3): the path's can be another file's, when an upgrade renames a new zone file over
+# it in between. A TZif file's counts are
 # checked against its length before anything is read or allocated (every bound in the
 # `n > total - at` form, which cannot overflow), a transition naming a type the file does not
 # have is refused, and so is a type whose isdst is neither 0 nor 1 (as glibc refuses it). A
@@ -54,10 +62,17 @@
 # 1..12 / 1..5 / 0..6) refuses the string, where darshini took a wrapped value. tests/tz.fcyr
 # feeds the parser hostile files and strings at a PROT_NONE page.
 #
-# Known differences from glibc, all in strings no zone uses (darshini's, kept): a rule with no
-# end date, a trailing comma or a trailing space (`EST5EDT,M3.2.0`, `EST5,`, `EST5EDT `) is not
-# a rule here, so it reads as UTC where glibc applies a zone. Leap-second ("right/") zones are
-# read as their plain counterparts, 27 seconds off. Past posixrules' last transition glibc keeps
+# A PRIVILEGED PROCESS (real and effective uid or gid differ) reads what glibc's reads there: $TZDIR
+# is ignored, and a spec holding `../`, or an absolute one outside /usr/share/zoneinfo other than
+# /etc/localtime, is no file (1.11.3). Until then the unprivileged caller chose any file of up to 64
+# KiB for such a program to open and parse. The kernel's AT_SECURE covers more (file capabilities);
+# the ids are what the stdlib's floor can ask.
+#
+# Known differences from glibc, all in strings no zone uses (darshini's, kept but for the last): a
+# rule with no end date, or text after a complete zone, is not a rule here, so `EST5EDT,M3.2.0`,
+# `EST5,` and `EST5EDT ` read as UTC where glibc applies the part before it, and so from 1.11.3 does a
+# rule time ending in a colon (`...,M11.1.0/2:`). Leap-second ("right/") zones are read as their plain
+# counterparts, 27 seconds off. Past posixrules' last transition glibc keeps
 # that file's own offsets (New York's, for a zone named XST); this uses the footer's dates with
 # the string's offsets. scripts/tz-parity.sh holds the rest to `date(1)`.
 #
@@ -148,7 +163,8 @@ fn _btz_words_a(a, n): i64 {
 
 # ---------------------------------------------------------------- POSIX TZ strings
 
-# A zone name ("EST" or "<+0530>") at s[pos..n): the position after it, or -1.
+# A zone name ("EST" or "<+0530>") at s[pos..n): the position after it, or -1. Between angle
+# brackets POSIX allows letters, digits, `+` and `-`, three or more (1.11.3: any byte passed).
 fn _btz_name(s, n, pos): i64 {
     if (pos >= n) { return 0 - 1; }
     if (load8(s + pos) == 60) {                      # '<'
@@ -157,6 +173,10 @@ fn _btz_name(s, n, pos): i64 {
             if (load8(s + q) == 62) {                  # '>'
                 if (q - pos - 1 < 3) { return 0 - 1; }
                 return q + 1;
+            }
+            var b = load8(s + q);
+            if (!((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45)) {
+                return 0 - 1;
             }
             q = q + 1;
         }
@@ -175,7 +195,9 @@ fn _btz_name(s, n, pos): i64 {
 # [+-]hh[:mm[:ss]] at s[pos..n) as seconds stored at `out`: the position after it, or -1. Each
 # part is at most four digits (hours up to 167 are the TZif v3 extension for rule times). With
 # `offset` this is a UTC offset and not a rule time, so glibc's compute_offset applies: hours
-# stop at 24, minutes and seconds at 59.
+# stop at 24, minutes and seconds at 59. A ':' with no digit after it is refused (1.11.3): `EST5:` was
+# five hours, where glibc refuses it and reads UTC. In a rule's time, where glibc ignores it, POSIX's
+# grammar and Python's zoneinfo refuse it too (the header's known differences).
 fn _btz_hms(s, n, pos, out, offset): i64 {
     var sign = 1;
     if (pos < n) {
@@ -195,7 +217,7 @@ fn _btz_hms(s, n, pos, out, offset): i64 {
             digits = digits + 1;
             pos = pos + 1;
         }
-        if (digits == 0) { break; }
+        if (digits == 0) { return 0 - 1; }           # no hours, or nothing after a ':'
         store64(&parts + k * 8, v);
         k = k + 1;
         if (k == 3) { break; }
@@ -203,7 +225,6 @@ fn _btz_hms(s, n, pos, out, offset): i64 {
         if (load8(s + pos) != 58) { break; }
         pos = pos + 1;
     }
-    if (k == 0) { return 0 - 1; }
     var hh = load64(&parts);
     var mm = 0;
     var ss = 0;
@@ -283,19 +304,31 @@ fn _btz_date(s, n, pos, blk): i64 {
     return pos;
 }
 
-# A POSIX TZ string s[0..n) as a rule (_BTZ_RULE_SIZE bytes through `a`), or 0.
+# A POSIX TZ string s[0..n) as a rule (_BTZ_RULE_SIZE bytes through `a`): 0 when it is not one, -1
+# when the allocation is refused. Two answers from 1.11.3, so a caller can tell "this zone has no
+# rule" from "this zone's rule was lost". The string is read into the frame first and the one block
+# taken once it is whole, so nothing is left behind by any of the refusals on the way (eight of them
+# kept the rule until 1.11.3).
 fn _btz_rule_a(a, s, n): i64 {
+    var t[_BTZ_RULE_SIZE];
+    if (_btz_rule_read(s, n, &t) == 0) { return 0; }
+    var r = alloc_via(a, _BTZ_RULE_SIZE);
+    if (r == 0) { return 0 - 1; }
+    memcpy(r, &t, _BTZ_RULE_SIZE);
+    return r;
+}
+
+# The POSIX TZ string s[0..n) into the _BTZ_RULE_SIZE bytes at r: 1, or 0 when it is not one.
+fn _btz_rule_read(s, n, r): i64 {
     if (s == 0 || n <= 0) { return 0; }
+    memset(r, 0, _BTZ_RULE_SIZE);
     var off: i64[1];
     var pos = _btz_name(s, n, 0);
     if (pos < 0) { return 0; }
     pos = _btz_hms(s, n, pos, &off, 1);
     if (pos < 0) { return 0; }
-    var r = alloc_via(a, _BTZ_RULE_SIZE);
-    if (r == 0) { return 0; }
-    memset(r, 0, _BTZ_RULE_SIZE);
     store64(r, 0 - load64(&off));                    # POSIX offsets are WEST
-    if (pos >= n) { return r; }                      # no DST
+    if (pos >= n) { return 1; }                      # no DST
     pos = _btz_name(s, n, pos);
     if (pos < 0) { return 0; }
     store64(r + 8, 1);
@@ -311,7 +344,7 @@ fn _btz_rule_a(a, s, n): i64 {
         _btz_date("M3.2.0", 6, 0, r + 24);
         _btz_date("M11.1.0", 7, 0, r + 64);
         store64(r + 104, 1);
-        return r;
+        return 1;
     }
     if (load8(s + pos) != 44) { return 0; }
     pos = _btz_date(s, n, pos + 1, r + 24);
@@ -321,7 +354,7 @@ fn _btz_rule_a(a, s, n): i64 {
     pos = _btz_date(s, n, pos + 1, r + 64);
     if (pos < 0) { return 0; }
     if (pos != n) { return 0; }
-    return r;
+    return 1;
 }
 
 # The instant a rule date takes effect in year y, as glibc's compute_change computes it:
@@ -432,8 +465,9 @@ fn _btz_free_a(a, z): i64 {
     return 0;
 }
 
-# A TZif image b[0..n) as a zone through `a`, or 0. Every check on the bytes comes before the
-# first allocation, so a refused file costs nothing under an allocator that frees.
+# A TZif image b[0..n) as a zone through `a`: 0 when it is not a usable one, -1 when an allocation
+# is refused, everything taken given back. Every check on the bytes comes before the first
+# allocation, so a refused file costs nothing under an allocator that frees.
 fn _btz_tzif_a(a, b, n): i64 {
     if (b == 0 || n < 44) { return 0; }
     if (memeq(b, "TZif", 4) == 0) { return 0; }
@@ -472,7 +506,7 @@ fn _btz_tzif_a(a, b, n): i64 {
         i = i + 1;
     }
     var z = alloc_via(a, _BTZ_ZONE_SIZE);
-    if (z == 0) { return 0; }
+    if (z == 0) { return 0 - 1; }
     memset(z, 0, _BTZ_ZONE_SIZE);
     store64(z, timecnt);
     store64(z + 24, typecnt);
@@ -484,7 +518,7 @@ fn _btz_tzif_a(a, b, n): i64 {
     store64(z + 64, _btz_words_a(a, typecnt));
     var k = 8;
     while (k <= 64) {
-        if (k != 24 && k != 48 && load64(z + k) == 0) { _btz_free_a(a, z); return 0; }
+        if (k != 24 && k != 48 && load64(z + k) == 0) { _btz_free_a(a, z); return 0 - 1; }
         k = k + 8;
     }
     var times = load64(z + 8);
@@ -516,11 +550,16 @@ fn _btz_tzif_a(a, b, n): i64 {
         i = i + 1;
     }
     if (tsz == 8 && data_end < n && load8(b + data_end) == 10) {
-        # The footer: "\n<TZ string>\n". One that is not a rule leaves the zone without one.
+        # The footer: "\n<TZ string>\n". One that is not a rule leaves the zone without one; one
+        # that is, and whose block is refused, is a refusal of the whole zone (1.11.3).
         var fs = data_end + 1;
         var fe = fs;
         while (fe < n && load8(b + fe) != 10) { fe = fe + 1; }
-        if (fe > fs) { store64(z + 48, _btz_rule_a(a, b + fs, fe - fs)); }
+        if (fe > fs) {
+            var rule = _btz_rule_a(a, b + fs, fe - fs);
+            if (rule == 0 - 1) { _btz_free_a(a, z); return 0 - 1; }
+            store64(z + 48, rule);
+        }
     }
     return z;
 }
@@ -529,16 +568,20 @@ fn _btz_tzif_a(a, b, n): i64 {
 
 # Parse a TZif file's bytes into a zone through `a`: the zone, or 0 when they are not a usable
 # TZif file (or an allocation was refused). The zone holds no pointer into buf.
-fn bayan_tz_parse_tzif_a(a, buf, len): i64 { return _btz_tzif_a(a, buf, len); }
+fn bayan_tz_parse_tzif_a(a, buf, len): i64 {
+    var z = _btz_tzif_a(a, buf, len);
+    if (z == 0 - 1) { return 0; }
+    return z;
+}
 
 # Parse a TZif file's bytes into a zone (default allocator).
-fn bayan_tz_parse_tzif(buf, len): i64 { return _btz_tzif_a(default_alloc(), buf, len); }
+fn bayan_tz_parse_tzif(buf, len): i64 { return bayan_tz_parse_tzif_a(default_alloc(), buf, len); }
 
 # Parse a POSIX TZ string s[0..len) (no leading ':') into a zone through `a`, or 0. A string
 # naming DST with no dates takes the US rules, M3.2.0 and M11.1.0.
 fn bayan_tz_parse_posix_a(a, s, len): i64 {
     var r = _btz_rule_a(a, s, len);
-    if (r == 0) { return 0; }
+    if (r == 0 || r == 0 - 1) { return 0; }
     return _btz_rule_zone_a(a, r);
 }
 
@@ -635,25 +678,28 @@ fn _btz_open(path): i64 {
     #endif
 }
 
-# 1 when `fd` is a regular file; on agnos, always (see the header).
-fn _btz_fd_regular(fd): i64 {
+# The size of the open file `fd` when it is a regular one, else -1. On agnos, whose fstat is a stub,
+# `size`, what the path's stat gave (see the header).
+fn _btz_fd_size(fd, size): i64 {
     #ifdef CYRIUS_TARGET_WIN
-    return 0;
+    return 0 - 1;
     #else
     #ifdef CYRIUS_TARGET_AGNOS
-    return 1;
+    return size;
     #else
     var st[144];
-    if (sys_fstat(fd, &st) < 0) { return 0; }
-    if ((load32(&st + STAT_MODE) & _BTZ_S_IFMT) != _BTZ_S_IFREG) { return 0; }
-    return 1;
+    if (sys_fstat(fd, &st) < 0) { return 0 - 1; }
+    if ((load32(&st + STAT_MODE) & _BTZ_S_IFMT) != _BTZ_S_IFREG) { return 0 - 1; }
+    return load64(&st + STAT_SIZE);
     #endif
     #endif
 }
 
-# The file at `path` in a fresh buffer through `a`, its length stored at `out_len`; 0 when it is
+# The file at `path` in a fresh buffer through `a`, its length stored at `out_len`: 0 when it is
 # absent, empty, unreadable, not a regular file, larger than _BTZ_READ_CAP, or shorter than its
-# stat said. Nothing is cut: a read that cannot be whole is refused.
+# own size said, and -1 when the buffer is refused. Nothing is cut: a read that cannot be whole is
+# refused. The path's stat keeps a device or an empty /proc file from being opened at all; the size
+# that counts is then the open file's (1.11.3).
 fn _btz_slurp_a(a, path, out_len): i64 {
     if (path == 0) { return 0; }
     var st[144];
@@ -662,9 +708,10 @@ fn _btz_slurp_a(a, path, out_len): i64 {
     if (size <= 0 || size > _BTZ_READ_CAP) { return 0; }
     var fd = _btz_open(path);
     if (fd < 0) { return 0; }
-    if (_btz_fd_regular(fd) == 0) { sys_close(fd); return 0; }
-    var buf = alloc_via(a, size + 1);
-    if (buf == 0) { sys_close(fd); return 0; }
+    size = _btz_fd_size(fd, size);
+    if (size <= 0 || size > _BTZ_READ_CAP) { sys_close(fd); return 0; }
+    var buf = alloc_via(a, size);
+    if (buf == 0) { sys_close(fd); return 0 - 1; }
     var got = 0;
     while (got < size) {
         var n = sys_read(fd, buf + got, size - got);
@@ -690,17 +737,43 @@ fn _btz_path_a(a, root, rel): i64 {
     return out;
 }
 
-# The TZif file at `path` as a zone through `a`, or 0. Its bytes go back once parsed.
+# The TZif file at `path` as a zone through `a`: 0 when there is no usable one, -1 when an allocation
+# is refused. Its bytes go back once parsed.
 fn _btz_load_file_a(a, path): i64 {
     var n: i64[1];
     var b = _btz_slurp_a(a, path, &n);
-    if (b == 0) { return 0; }
+    if (b == 0 || b == 0 - 1) { return b; }
     var z = _btz_tzif_a(a, b, load64(&n));
     free_via(a, b);
     return z;
 }
 
+# 1 when the process runs with more than its invoker's rights, whose environment it may not trust.
+fn _btz_privileged(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (sys_getuid() != sys_geteuid()) { return 1; }
+    if (sys_getgid() != sys_getegid()) { return 1; }
+    #endif
+    return 0;
+}
+
+# 1 when a privileged process may read the file that `spec` (not empty) names: glibc's test
+# (time/tzfile.c, __tzfile_read), the default file, or one under the default directory with no `../`.
+fn _btz_trusted(spec): i64 {
+    var n = strlen(spec);
+    var i = 0;
+    while (i + 3 <= n) {
+        if (memeq(spec + i, "../", 3) == 1) { return 0; }
+        i = i + 1;
+    }
+    if (load8(spec) != 47) { return 1; }
+    if (streq(spec, "/etc/localtime") == 1) { return 1; }
+    if (n < 19) { return 0; }
+    return memeq(spec, "/usr/share/zoneinfo", 19);
+}
+
 fn _btz_dir(): i64 {
+    if (_btz_privileged() == 1) { return "/usr/share/zoneinfo"; }
     var dir = getenv("TZDIR");
     if (dir == 0) { return "/usr/share/zoneinfo"; }
     if (strlen(dir) == 0) { return "/usr/share/zoneinfo"; }
@@ -719,14 +792,15 @@ fn _btz_dir(): i64 {
 # (Read from glibc's time/tzfile.c; the second rule is why the 1960-62 DST ends land 7 hours
 # before New York's rather than 3.) Past the file's last transition glibc keeps evaluating the
 # file's footer with the FILE'S offsets, a glibc defect not copied here: this uses the footer's
-# dates with the string's offsets. The zone, or 0 (no posixrules, fewer than two types, or a
-# refused allocation), which leaves the caller the US rules.
+# dates with the string's offsets. The zone; 0 (no posixrules, or fewer than two types in it), which
+# leaves the caller the US rules; or -1, an allocation refused, which is not a reason to answer with
+# another rule's dates (1.11.3).
 fn _btz_posixrules_a(a, r): i64 {
     var path = _btz_path_a(a, _btz_dir(), "posixrules");
-    if (path == 0) { return 0; }
+    if (path == 0) { return 0 - 1; }
     var pz = _btz_load_file_a(a, path);
     free_via(a, path);
-    if (pz == 0) { return 0; }
+    if (pz == 0 || pz == 0 - 1) { return pz; }
     if (load64(pz + 24) < 2) { _btz_free_a(a, pz); return 0; }
     var n = load64(pz);
     var times = load64(pz + 8);
@@ -746,7 +820,7 @@ fn _btz_posixrules_a(a, r): i64 {
     var stdoff = load64(r);
     var dstoff = load64(r + 16);
     var z = alloc_via(a, _BTZ_ZONE_SIZE);
-    if (z == 0) { _btz_free_a(a, pz); return 0; }
+    if (z == 0) { _btz_free_a(a, pz); return 0 - 1; }
     memset(z, 0, _BTZ_ZONE_SIZE);
     store64(z, n);
     store64(z + 24, 2);
@@ -772,7 +846,7 @@ fn _btz_posixrules_a(a, r): i64 {
             if (k2 != 48 || (frule != 0 && load64(frule + 8) == 1)) {
                 _btz_free_a(a, z);
                 _btz_free_a(a, pz);
-                return 0;
+                return 0 - 1;
             }
         }
         k2 = k2 + 8;
@@ -803,28 +877,39 @@ fn _btz_posixrules_a(a, r): i64 {
 # ---------------------------------------------------------------- the loader's API
 
 # The zone a TZ value of `spec` (a C string; 0 = TZ unset) names, as glibc chooses it (see the
-# header), through `a`; 0 means UTC. Reads $TZDIR and files, and holds no state.
+# header), through `a`; 0 means UTC. Reads $TZDIR and files, and holds no state. 0 is also the answer
+# when an allocation is refused, at whatever step: no later step stands in for the one that was lost
+# (1.11.3), and everything taken is given back.
 fn bayan_tz_load_a(a, spec): i64 {
-    if (spec == 0) { return _btz_load_file_a(a, "/etc/localtime"); }
+    var z = 0;
+    if (spec == 0) {
+        z = _btz_load_file_a(a, "/etc/localtime");
+        if (z == 0 - 1) { return 0; }
+        return z;
+    }
     var s = spec;
     if (load8(s) == 58) { s = s + 1; }               # ':'
     var sl = strlen(s);
     if (sl == 0) { return 0; }
-    var z = 0;
-    if (load8(s) == 47) { z = _btz_load_file_a(a, s); }
+    if (_btz_privileged() == 1 && _btz_trusted(s) == 0) { z = 0; }
+    elif (load8(s) == 47) { z = _btz_load_file_a(a, s); }
     else {
         var path = _btz_path_a(a, _btz_dir(), s);
-        if (path != 0) {
-            z = _btz_load_file_a(a, path);
-            free_via(a, path);
-        }
+        if (path == 0) { return 0; }
+        z = _btz_load_file_a(a, path);
+        free_via(a, path);
     }
+    if (z == 0 - 1) { return 0; }
     if (z != 0) { return z; }
     var r = _btz_rule_a(a, s, sl);
-    if (r == 0) { return 0; }
+    if (r == 0 || r == 0 - 1) { return 0; }
     if (load64(r + 104) == 1) {
         var pz = _btz_posixrules_a(a, r);
-        if (pz != 0) { return pz; }
+        if (pz != 0) {
+            free_via(a, r);                          # its offsets are copied into pz
+            if (pz == 0 - 1) { return 0; }
+            return pz;
+        }
     }
     return _btz_rule_zone_a(a, r);
 }
@@ -833,9 +918,18 @@ fn bayan_tz_load_a(a, spec): i64 {
 fn bayan_tz_load(spec): i64 { return bayan_tz_load_a(default_alloc(), spec); }
 
 # Load the local zone: bayan_tz_load(getenv("TZ")) into module state. Each call starts over, so
-# a caller may repeat it. Returns 0. (darshini's tz_init, a contract.)
-fn bayan_tz_init(): i64 {
-    _btz_cur = bayan_tz_load_a(default_alloc(), getenv("TZ"));
+# a caller may repeat it; what it loads stays on the default heap (bayan_tz_init_a does not have
+# to). Returns 0. (darshini's tz_init, a contract.)
+fn bayan_tz_init(): i64 { return bayan_tz_init_a(default_alloc()); }
+
+# bayan_tz_init with the zone, and the file and path read on the way, on `a` (1.11.3). The zone is
+# the one bayan_tz_offset, _isdst and _zone answer from until the next init, so `a` must not be reset
+# before then, except just before that init itself:
+#     reset_via(tz_arena);
+#     bayan_tz_init_a(tz_arena);
+# (The stdlib's getenv still copies TZ's value to the default heap.) Returns 0.
+fn bayan_tz_init_a(a): i64 {
+    _btz_cur = bayan_tz_load_a(a, getenv("TZ"));
     return 0;
 }
 

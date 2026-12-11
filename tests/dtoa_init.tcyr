@@ -113,4 +113,36 @@ while (dt_i < DT_N * DT_K) {
 }
 assert_eq(dt_bad, 0, "dtoa: every thread's first answers equal the published tables' answers");
 
+test_group("dtoa: the cached power is computed where it was searched for (1.11.3)");
+# 1.11.2's _d_pick_power: the first entry, from 0, whose product lands in Grisu's window.
+fn _dt_walk(e): i64 {
+    var idx = 0;
+    while (idx < 87) {
+        var pe = _d_binexp(idx) + e + 64;
+        if (pe >= (0 - 59) && pe <= (0 - 32)) { return idx; }
+        idx = idx + 1;
+    }
+    return 86;
+}
+# A double's normalised boundary exponent runs from -1137 (the least subnormal) to 960 (the largest).
+var dt_pick = 0;
+var dt_e = 0 - 1160;
+while (dt_e <= 980) {
+    if (_d_pick_power(dt_e) != _dt_walk(dt_e)) { dt_pick = dt_pick + 1; }
+    dt_e = dt_e + 1;
+}
+assert_eq(dt_pick, 0, "dtoa: the computed entry is the walk's at every exponent a double reaches");
+var dt_dig = 0;
+var dt_p10 = 1;
+var dt_nd = 1;
+while (dt_nd <= 10) {
+    # 10^(n-1) and 10^n - 1 have n digits; the largest 32-bit value has 10.
+    if (_d_dec_digits32(dt_p10) != dt_nd) { dt_dig = dt_dig + 1; }
+    if (dt_nd < 10 && _d_dec_digits32(dt_p10 * 10 - 1) != dt_nd) { dt_dig = dt_dig + 1; }
+    dt_p10 = dt_p10 * 10;
+    dt_nd = dt_nd + 1;
+}
+if (_d_dec_digits32(0xFFFFFFFF) != 10) { dt_dig = dt_dig + 1; }
+assert_eq(dt_dig, 0, "dtoa: the digit count of every power of ten, the value below it, and 2^32 - 1");
+
 var r = assert_summary();

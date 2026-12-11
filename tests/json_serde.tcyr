@@ -336,6 +336,47 @@ assert_eq(bayan_json_stream_parse_opts(dk, strlen(dk), SH, JSON_OPT_KEEP_DUPLICA
 assert_eq(SV_KEY, 6, "dup: every key fires, the repeats included");
 assert_eq(_js(dk), 0 - 1, "dup: and refuses by default");
 
+test_group("json options: a number past the largest double kept on request (1.11.3)");
+# serde_json skips an unknown member's number by its grammar and never computes it, so a document
+# holding one parses where a serde-derived reader does not take it (issue 2026-12-09, from bhava).
+fn _jo(doc: cstring): i64 {
+    return bayan_json_v_parse_opts(&JS_PS, doc, strlen(doc), JSON_OPT_KEEP_OUT_OF_RANGE, 0);
+}
+var oor = _jo("{\"a\":1,\"extra\":1e400}");
+assert_neq(oor, 0, "oor: 1e400 in a member the reader skips parses");
+assert_eq(bayan_json_v_int(bayan_json_v_obj_get_by_cstr(oor, "a")), 1, "oor: and `a` reads 1");
+var oor_x = bayan_json_v_obj_get_by_cstr(oor, "extra");
+assert_eq(bayan_json_v_tag(oor_x), JTAG_FLOAT, "oor: the number is a float");
+assert_eq(bayan_json_v_float(oor_x), 0x7FF0000000000000, "oor: +inf");
+assert_eq(bayan_json_v_num_pos(oor_x), 15, "oor: its span says where it stands");
+assert_eq(bayan_json_v_num_len(oor_x), 5, "oor: and how long it is");
+assert_eq(str_eq_cstr(bayan_json_v_build(oor), "{\"a\":1,\"extra\":null}"), 1, "oor: it builds as null");
+assert_eq(bayan_json_v_float(bayan_json_v_arr_get(_jo("[-1e400]"), 0)), 0xFFF0000000000000, "oor: -1e400 is -inf");
+assert_eq(bayan_json_v_float(bayan_json_v_obj_get_by_cstr(_jo("{\"x\":1.5e309}"), "x")), 0x7FF0000000000000,
+  "oor: 1.5e309 too, below the top");
+var oor_big = bayan_json_v_parse_opts(&JS_PS, str_data(big_doc), str_len(big_doc), JSON_OPT_KEEP_OUT_OF_RANGE, 0);
+assert_eq(bayan_json_v_float(bayan_json_v_arr_get(oor_big, 0)), 0x7FF0000000000000, "oor: and a 401-digit integer");
+assert_eq(bayan_json_v_num_len(bayan_json_v_arr_get(oor_big, 0)), 401, "oor: with all 401 digits in its span");
+assert_eq(bayan_json_v_float(bayan_json_v_arr_get(_jo("[1.7976931348623157e308]"), 0)), 0x7FEFFFFFFFFFFFFF,
+  "oor: a number in range reads as it does by default");
+assert_eq(bayan_json_v_tag(bayan_json_v_arr_get(_jo("[-0]"), 0)), JTAG_FLOAT, "oor: and -0 stays json's, not yaml's");
+assert_eq(bayan_json_v_tag(bayan_json_v_arr_get(_jo("[18446744073709551615]"), 0)), JTAG_UINT, "oor: and a u64");
+# The option changes the range rule alone: the grammar and the duplicate rule stand.
+assert_eq(_jo("[1e]"), 0, "oor: a malformed number is still refused");
+assert_eq(_jo("[01e400]"), 0, "oor: so is a leading zero");
+assert_eq(_jo("{\"x\":1,\"x\":1e400}"), 0, "oor: so is a repeated key");
+var oor_both = "{\"x\":1,\"x\":1e400}";
+assert_neq(bayan_json_v_parse_opts(&JS_PS, oor_both, strlen(oor_both), JSON_OPT_KEEP_OUT_OF_RANGE | JSON_OPT_KEEP_DUPLICATES, 0), 0,
+  "oor: both options together keep both");
+assert_eq(bayan_json_v_parse_opts(&JS_PS, "[1e400]", 7, JSON_OPT_KEEP_DUPLICATES, 0), 0,
+  "oor: the duplicate option alone still refuses 1e400");
+assert_eq(streq(bayan_json_state_error(&JS_PS), "number out of range"), 1, "oor: (out of range)");
+_sv_reset();
+assert_eq(bayan_json_stream_parse_opts("[1e400]", 7, SH, JSON_OPT_KEEP_OUT_OF_RANGE, 0), 0, "oor: the stream keeps it too");
+assert_eq(SV_FLT, 1, "oor: through on_float");
+assert_eq(SV_BITS, 0x7FF0000000000000, "oor: as +inf's bits");
+assert_eq(_js("[1e400]"), 0 - 1, "oor: and refuses by default");
+
 test_group("json options: a caller's nesting cap (1.11.2)");
 fn _deep(n): i64 {
     var sb = str_builder_new();

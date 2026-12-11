@@ -400,19 +400,24 @@ assert_eq(_ta_live(), 0, "tz alloc: bayan_tz_zone_free_a gives every block back"
 var ta_k = 1;
 var ta_partial = 0;
 var ta_held = 0;
-while (ta_k <= 7) {
+while (ta_k <= 8) {
     ta_nth = ta_k; ta_calls = 0; ta_n = 0;
     if (bayan_tz_parse_tzif_a(TA, TW, zn) != 0) { ta_partial = ta_partial + 1; }
     ta_held = ta_held + _ta_live();
     ta_k = ta_k + 1;
 }
-assert_eq(ta_partial, 0, "tz alloc: each of the zone and its six tables, refused, returns 0");
+assert_eq(ta_partial, 0, "tz alloc: each of the zone, its six tables and its footer rule, refused, returns 0");
 assert_eq(ta_held, 0, "tz alloc: and gives back what it had taken");
-# The eighth is the footer's rule: refused, the zone has no rule, as for a footer that is not one.
-ta_nth = 8; ta_calls = 0; ta_n = 0;
+# The eighth is the footer's rule. Until 1.11.3 its refusal was a zone without one, whose last type
+# answered for every later summer (-18000 for New York in July); a footer that is not a rule still is.
+zn = tw_v2("EST5EDT,M3.2", 12);
+ta_nth = 0; ta_calls = 0; ta_n = 0;
 ta_z = bayan_tz_parse_tzif_a(TA, TW, zn);
-assert(ta_z != 0, "tz alloc: a refused footer rule leaves a zone without one");
+assert(ta_z != 0, "tz alloc: a footer that is no rule leaves a zone without one");
 assert_eq(bayan_tz_zone_offset(ta_z, 1720000000), 0 - 18000, "tz alloc: (whose last type answers)");
+bayan_tz_zone_free_a(TA, ta_z);
+assert_eq(_ta_live(), 0, "tz alloc: and which takes no block for the rule it does not have (1.11.3)");
+zn = tw_v2("EST5EDT,M3.2.0,M11.1.0", 22);
 # A refused file costs nothing.
 ta_nth = 0; ta_calls = 0; ta_n = 0;
 store8(TW + 44 + 10 + 44 + 8 + 1 + 4, 7);   # the 64-bit block's type 0: isdst 7
@@ -452,6 +457,80 @@ while (ta_k <= 8) {
 assert_eq(ta_partial, 0, "tz alloc: each refused allocation of a load returns 0 (a path is no POSIX string)");
 assert_eq(ta_held, 0, "tz alloc: and holds nothing");
 sys_unlinkat(0 - 100, tz_path, 0);
+# A string with DST and no dates borrows the host's posixrules when there is one: refuse each block
+# of that load in turn. It used to fall back to the US rules, and to keep its own rule on success.
+ta_nth = 0; ta_calls = 0; ta_n = 0;
+ta_z = bayan_tz_load_a(TA, "XST8XDT");
+assert(ta_z != 0, "tz alloc: XST8XDT loads");
+ta_points = ta_calls;
+bayan_tz_zone_free_a(TA, ta_z);
+assert_eq(_ta_live(), 0, "tz alloc: and its zone is all it holds (1.11.3: the string's rule stayed)");
+ta_k = 1;
+ta_partial = 0;
+ta_held = 0;
+while (ta_k <= ta_points) {
+    ta_nth = ta_k; ta_calls = 0; ta_n = 0;
+    if (bayan_tz_load_a(TA, "XST8XDT") != 0) { ta_partial = ta_partial + 1; }
+    ta_held = ta_held + _ta_live();
+    ta_k = ta_k + 1;
+}
+assert_eq(ta_partial, 0, "tz alloc: each refused allocation of it returns 0, not another rule's zone (1.11.3)");
+assert_eq(ta_held, 0, "tz alloc: and holds nothing");
+
+test_group("tz: a refused string keeps no block (1.11.3)");
+ta_nth = 0; ta_calls = 0; ta_n = 0;
+fn _tz_no(s: cstring): i64 {
+    if (bayan_tz_parse_posix_a(TA, s, strlen(s)) != 0) { return 0 - 1; }
+    return _ta_live();
+}
+assert_eq(_tz_no("EST5X"), 0, "tz: a DST name too short");
+assert_eq(_tz_no("EST5EDT;"), 0, "tz: text where the dates belong");
+assert_eq(_tz_no("EST5EDT,"), 0, "tz: no first date");
+assert_eq(_tz_no("EST5EDT,M3.2.0"), 0, "tz: no second date");
+assert_eq(_tz_no("EST5EDT,M3.2.0;"), 0, "tz: no comma between them");
+assert_eq(_tz_no("EST5EDT,M3.2.0,M13.1.0"), 0, "tz: a second date out of range");
+assert_eq(_tz_no("EST5EDT,M3.2.0,M11.1.0 "), 0, "tz: text after the last");
+assert_eq(ta_calls, 0, "tz: none of them allocated");
+
+test_group("tz: malformed names and times (1.11.3)");
+assert_eq(_tz_no("EST5:"), 0, "tz: an offset ending in ':'");
+assert_eq(_tz_no("EST5:30:"), 0, "tz: and after its minutes");
+assert_eq(_tz_no("EST5EDT,M3.2.0/2:,M11.1.0"), 0, "tz: and in a rule's time");
+assert_eq(_tz_no("EST5EDT,M3.2.0/2,M11.1.0/2:"), 0, "tz: the last one's too, a known difference from glibc");
+assert_eq(_tz_no("<A,B>5"), 0, "tz: a comma in a quoted name");
+assert_eq(_tz_no("<<<<>5"), 0, "tz: a '<' in one");
+assert_eq(_tz_no("<A B>5"), 0, "tz: a space in one");
+assert(bayan_tz_parse_posix("<+05-a>5:30:15", 14) != 0, "tz: letters, digits, + and - are what one holds");
+
+test_group("tz: what a privileged process may read (1.11.3)");
+# The test for the ids needs a set-uid program (the audit ran one); this is the rule it applies.
+assert_eq(_btz_privileged(), 0, "tz: this process is not one");
+assert_eq(_btz_trusted("Europe/Paris"), 1, "tz: a zone name");
+assert_eq(_btz_trusted("/etc/localtime"), 1, "tz: the default file");
+assert_eq(_btz_trusted("/usr/share/zoneinfo/UTC"), 1, "tz: a file under the default directory");
+assert_eq(_btz_trusted("/etc/shadow"), 0, "tz: any other absolute path");
+assert_eq(_btz_trusted("/etc/localtimes"), 0, "tz: or one that starts as the default does");
+assert_eq(_btz_trusted("../../../etc/shadow"), 0, "tz: a way out of the directory");
+assert_eq(_btz_trusted("/usr/share/zoneinfo/../../../etc/shadow"), 0, "tz: or of the absolute one");
+assert_eq(_btz_trusted("/"), 0, "tz: the root");
+
+test_group("tz: bayan_tz_init_a loads on the caller's allocator (1.11.3)");
+var ti_ar = arena_allocator_growable(16384);
+var ti_want = 0;
+bayan_tz_init();
+ti_want = bayan_tz_offset(1720000000);
+bayan_tz_init_a(ti_ar);
+# getenv copies the value it finds onto the default heap (16 bytes for a short TZ): not bayan's.
+var ti_env = alloc_used();
+getenv("TZ");
+getenv("TZDIR");
+ti_env = alloc_used() - ti_env;
+var ti_used = alloc_used();
+var ti_i = 0;
+while (ti_i < 200) { reset_via(ti_ar); bayan_tz_init_a(ti_ar); ti_i = ti_i + 1; }
+assert(alloc_used() - ti_used <= 200 * ti_env, "tz init_a: 200 loads on an arena reset between them take no heap of their own");
+assert_eq(bayan_tz_offset(1720000000), ti_want, "tz init_a: and answer as bayan_tz_init does");
+bayan_tz_init();
 
 var r = assert_summary();
 syscall(SYS_EXIT, r);

@@ -1,6 +1,14 @@
 # A number past f64's range (`1e400`) refuses the whole JSON document, inside a member a serde reader skips as well
 
-**Status:** 🟡 **OPEN**. Verified 2026-12-09 against bayan 1.11.2 (`02a72c5`, the tag), its `dist/bayan-json.cyr`
+> **RESOLVED — bayan 1.11.3 (2026-12-10).** The opt-in asked for: `JSON_OPT_KEEP_OUT_OF_RANGE`,
+> through `bayan_json_v_parse_opts(_a)` and `bayan_json_stream_parse_opts`. Under it a number past
+> the largest double is `JTAG_FLOAT` ±∞ with its span, and the stream passes ±∞'s bits to
+> `on_float`. The default still refuses, and the grammar, the duplicate rule, `-0` and the u64
+> reading are the same under it. `bayan_json_v_build` writes such a node as `null`; the option's note
+> says so. The repro has the option in its `OPTS` and exits 0. See CHANGELOG [1.11.3] and
+> [ADR 0015](../../../adr/0015-json-numbers-and-strings-read-as-serde-json-reads-them.md).
+
+**Status:** ✅ **RESOLVED** in bayan 1.11.3 (2026-12-10). Was 🟡 **OPEN**. Verified 2026-12-09 against bayan 1.11.2 (`02a72c5`, the tag), its `dist/bayan-json.cyr`
 built with cyrius 6.7.18. The repro exits 1. This is a request, not a defect: the refusal is right as the default and
 should stay.
 **Placement:** unpinned.
@@ -62,7 +70,7 @@ document is refused.
 release's `dist/bayan-json.cyr`:
 
 ```sh
-cyrius build docs/development/issues/repros/2026-12-09-json-number-past-f64-range-refuses-a-member-serde-skips.cyr \
+cyrius build docs/development/issues/archived/repros/2026-12-09-json-number-past-f64-range-refuses-a-member-serde-skips.cyr \
   build/json-number-skip
 ./build/json-number-skip; echo "exit=$?"
 ```

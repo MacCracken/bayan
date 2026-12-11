@@ -62,11 +62,19 @@ scanner, keeps 1.11.1's answers.
   cap (`max_depth`, clamped to `JSON_MAX_DEPTH_CEILING`, 4,096) lets a document nested past 128 in a
   member the caller ignores parse. Both go through `bayan_json_v_parse_opts(_a)` and
   `bayan_json_stream_parse_opts`; the state stays 48 bytes (the options pack into its depth word).
+- **A third option, added at 1.11.3: `JSON_OPT_KEEP_OUT_OF_RANGE`** (issue 2026-12-09, from bhava).
+  serde_json refuses `1e400` only where a reader takes it: a member the reader skips is checked by
+  its grammar and never computed, so the default here refuses documents a serde-derived reader reads.
+  Under the option such a number is `JTAG_FLOAT` ±∞ with its span. It needs no second mark: JSON
+  cannot spell an infinity, so a non-finite number from a parse is always an overflowed token, and
+  the caller that takes the field refuses it. The default still refuses.
 
 ## Consequences
 
 - **Positive** — a port reads every document serde_json reads, and refuses what it refuses, with no
-  pre-pass; the eight ports' stand-ins can go. A u64 round-trips exactly. The tree's strings are
+  pre-pass; the eight ports' stand-ins can go. (One exception, found at 1.11.3: serde_json's limit of
+  128 opens 127 containers and bayan's opens 128, so a document of exactly 128 levels parses here
+  only. A `max_depth` of 127 gives serde_json's answer.) A u64 round-trips exactly. The tree's strings are
   always UTF-8 with no raw control byte, which every consumer that re-emits them relied on without
   a check.
 - **Negative** — two answers to valid input changed: `-0` is a float (an integer reader that checked

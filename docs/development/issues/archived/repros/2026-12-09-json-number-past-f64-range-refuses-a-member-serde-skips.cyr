@@ -14,15 +14,15 @@
 # From the bayan root, against the release's bundle:
 #
 #   cyrius build \
-#     docs/development/issues/repros/2026-12-09-json-number-past-f64-range-refuses-a-member-serde-skips.cyr \
+#     docs/development/issues/archived/repros/2026-12-09-json-number-past-f64-range-refuses-a-member-serde-skips.cyr \
 #     build/json-number-skip
 #   ./build/json-number-skip; echo "exit=$?"
 #
 # Exit 1 while no option lets the first document parse; exit 0 once one does and `a` reads 1. An option that a fix
-# adds goes into OPTS.
+# adds goes into OPTS: 1.11.3 added JSON_OPT_KEEP_OUT_OF_RANGE, which is there now, so this exits 0.
 include "dist/bayan-json.cyr"
 
-var OPTS = JSON_OPT_KEEP_DUPLICATES;
+var OPTS = JSON_OPT_KEEP_DUPLICATES | JSON_OPT_KEEP_OUT_OF_RANGE;
 
 fn out(s): i64 { print(s, strlen(s)); return 0; }
 

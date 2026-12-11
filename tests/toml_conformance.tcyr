@@ -1,0 +1,1093 @@
+# tests/toml_conformance.tcyr — both TOML parsers against tomllib, and what they do when refused
+# (1.11.3).
+#
+# tests/vectors.tcyr holds tomllib's answers to 3,494 chosen and random documents. This file holds
+# its answers to EVERY document of a few small grammars, 153,732 of them, as digests: short token
+# sequences, numbers, the string forms, every sequence of one to three statements over 21, every
+# pair list of one to three over 14, every date of eight years, every time field, each of the 256
+# bytes in 30 places, the unicode escapes, the UTF-8 sequences around each bound, every prefix of
+# 16 documents and ten routes past the nesting cap. A digest says less than a vector when it fails,
+# so each covers one first token, and the row that fails is named.
+#
+# The cf_row lines are generated:
+#
+#   python3 scripts/gen-toml-tree-vectors.py --sums
+#
+# Then the flat parser's arrays and inline tables, judged by the tree parser the rows above have
+# just judged; and the failures: refused allocations, a failed read, a negative length.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/mmap.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/toml.cyr"
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/toml_tree.cyr"
+
+alloc_init();
+
+fn cf_say(m: cstring): i64 { print(m, strlen(m)); return 0; }
+
+# --- A tree as bytes into a digest ---------------------------------------------------------------
+#
+# The canonical form scripts/gen-toml-tree-vectors.py documents, written by this file's own code
+# and hashed as it is written: FNV-1a 64.
+
+var cf_h = 0;
+
+fn cf_b(c): i64 {
+    cf_h = (cf_h ^ c) * 0x100000001B3;
+    return 0;
+}
+
+fn cf_s(s: cstring): i64 {
+    var i = 0;
+    while (load8(s + i) != 0) { cf_b(load8(s + i)); i = i + 1; }
+    return 0;
+}
+
+fn cf_nib(v): i64 {
+    if (v < 10) { return cf_b(48 + v); }
+    return cf_b(87 + v);
+}
+
+fn cf_hex(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        cf_nib(load8(p + i) >> 4);
+        cf_nib(load8(p + i) & 15);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A date or time cell: its value as tomllib holds it, the fraction as six digits.
+fn cf_dt(v): i64 {
+    var k = bayan_toml_v_datetime_kind(v);
+    var p = str_data(bayan_json_v_str(v));
+    var i = 0;
+    cf_b(68); cf_b(48 + k); cf_b(58);
+    if (k != TOML_DT_TIME) {
+        while (i < 10) { cf_b(load8(p + i)); i = i + 1; }
+        if (k == TOML_DT_DATE) { return 0; }
+        cf_b(84);
+        p = p + 11;
+    }
+    i = 0;
+    while (i < 8) { cf_b(load8(p + i)); i = i + 1; }
+    p = p + 8;
+    cf_b(46);
+    var left = str_data(bayan_json_v_str(v)) + str_len(bayan_json_v_str(v)) - p;
+    if (left > 0 && load8(p) == 46) { p = p + 1; left = left - 1; }
+    i = 0;
+    while (left > 0 && load8(p) >= 48 && load8(p) <= 57) {
+        if (i < 6) { cf_b(load8(p)); i = i + 1; }
+        p = p + 1;
+        left = left - 1;
+    }
+    while (i < 6) { cf_b(48); i = i + 1; }
+    if (k != TOML_DT_OFFSET) { return 0; }
+    if (load8(p) == 90 || load8(p) == 122 || memeq(p, "-00:00", 6) == 1) { return cf_s("+00:00"); }
+    i = 0;
+    while (i < 6) { cf_b(load8(p + i)); i = i + 1; }
+    return 0;
+}
+
+fn cf_tree(v): i64 {
+    var t = bayan_json_v_tag(v);
+    var i = 0;
+    # The parse's flags are gone from every table and array.
+    if ((t == JTAG_ARR || t == JTAG_OBJ) && load64(v + 16) != 0) { cf_b(33); }
+    if (t == JTAG_BOOL) { cf_b(66); return cf_b(48 + bayan_json_v_bool(v)); }
+    if (t == JTAG_INT) {
+        var nb[24];
+        var nl = fmt_int_buf(bayan_json_v_int(v), &nb);
+        cf_b(73);
+        while (i < nl) { cf_b(load8(&nb + i)); i = i + 1; }
+        return 0;
+    }
+    if (t == JTAG_FLOAT) {
+        cf_b(70);
+        i = 60;
+        while (i >= 0) { cf_nib((bayan_json_v_float(v) >> i) & 15); i = i - 4; }
+        return 0;
+    }
+    if (t == JTAG_STR) {
+        if (bayan_toml_v_datetime_kind(v) != 0) { return cf_dt(v); }
+        cf_b(83);
+        return cf_hex(str_data(bayan_json_v_str(v)), str_len(bayan_json_v_str(v)));
+    }
+    if (t == JTAG_ARR) {
+        cf_b(91);
+        while (i < bayan_json_v_arr_len(v)) {
+            cf_tree(bayan_json_v_arr_get(v, i));
+            cf_b(59);
+            i = i + 1;
+        }
+        return cf_b(93);
+    }
+    if (t != JTAG_OBJ) { return cf_b(63); }
+    cf_b(123);
+    while (i < bayan_json_v_obj_len(v)) {
+        var key = bayan_json_v_obj_key(v, i);
+        cf_hex(str_data(key), str_len(key));
+        cf_b(61);
+        cf_tree(bayan_json_v_obj_val(v, i));
+        cf_b(59);
+        i = i + 1;
+    }
+    return cf_b(125);
+}
+
+# --- Documents -----------------------------------------------------------------------------------
+
+var CF_ARENA = arena_allocator(1 << 20);
+var cf_doc = alloc(4096);      # the document being built
+var cf_len = 0;
+var cf_docs = 0;               # documents and accepted ones, in the current row
+var cf_acc = 0;
+var cf_all = 0;                # documents in every row
+var cf_bad = 0;                # rows that disagree
+
+# Each document is parsed from the end of a mapping whose next page refuses every access, so a
+# read past a document's end is a fault, not a byte of the last one.
+const CF_CAP = 65536;
+var CF_MAP = mmap_anon(CF_CAP + 65536);
+assert_eq(cyr_mprotect(CF_MAP + CF_CAP, 65536, 0), 0, "toml tree: (the documents' guard page)");
+
+fn cf_new(): i64 { cf_len = 0; return 0; }
+fn cf_putn(p, n): i64 { memcpy(cf_doc + cf_len, p, n); cf_len = cf_len + n; return 0; }
+fn cf_put(s: cstring): i64 { return cf_putn(s, strlen(s)); }
+fn cf_putb(c): i64 { store8(cf_doc + cf_len, c); cf_len = cf_len + 1; return 0; }
+fn cf_put2(n): i64 { cf_putb(48 + n / 10); return cf_putb(48 + n % 10); }
+
+# The n-th field of a \x01-separated list, into *p and *len; 0 past the last.
+fn cf_field(list, n, p, len): i64 {
+    var i = 0;
+    while (n > 0) {
+        while (load8(list + i) != 1) {
+            if (load8(list + i) == 0) { return 0; }
+            i = i + 1;
+        }
+        i = i + 1;
+        n = n - 1;
+    }
+    var st = i;
+    while (load8(list + i) != 1 && load8(list + i) != 0) { i = i + 1; }
+    store64(p, list + st);
+    store64(len, i - st);
+    return 1;
+}
+
+# Append the n-th field of a list to the document; 0 past the last.
+fn cf_putf(list, n): i64 {
+    var p[8]; var l[8];
+    if (cf_field(list, n, &p, &l) == 0) { return 0; }
+    cf_putn(load64(&p), load64(&l));
+    return 1;
+}
+
+# Parse the document and add its answer to the digest.
+fn cf_end(): i64 {
+    reset_via(CF_ARENA);
+    memcpy(CF_MAP + CF_CAP - cf_len, cf_doc, cf_len);
+    var v = bayan_toml_v_parse_buf_a(CF_ARENA, CF_MAP + CF_CAP - cf_len, cf_len);
+    cf_docs = cf_docs + 1;
+    if (v == 0) { cf_b(69); } else { cf_acc = cf_acc + 1; cf_tree(v); }
+    return cf_b(10);
+}
+
+# --- The families, built in the order sums_rows() in the generator builds them -------------------
+
+const CF_DOC  = 0;
+const CF_NUM  = 1;
+const CF_MLB  = 2;
+const CF_LIT  = 3;
+const CF_STMT = 4;
+const CF_INL  = 5;
+const CF_DATE = 6;
+const CF_TIME = 7;
+const CF_BYTE = 8;
+const CF_U4   = 9;
+const CF_U8   = 10;
+const CF_UTF8 = 11;
+const CF_PRE  = 12;
+const CF_DEEP = 13;
+
+# For each of the six grammars: what goes before the tokens, what joins them, what goes after.
+var CF_WRAP = "\x01\x01\x01a=\x01\x01\x01a=\"\"\"\x01\x01\"\"\"\x01a='\x01\x01'\x01\x01\n\x01\n\x01t = {\x01, \x01}\n";
+var CF_T_DOC = "a\x01=\x011\x01.\x01[\x01]\x01{\x01}\x01,\x01\"\x01\n\x01 \x01#";
+var CF_T_NUM = "0\x011\x019\x01_\x01.\x01e\x01+\x01-\x01x\x01b\x01o";
+var CF_T_MLB = "\"\x01\\\x01\n\x01\r\x01 \x01\t\x01n\x01u";
+var CF_T_LIT = "'\x01\n\x01\r\x01a\x01\\\x01#";
+var CF_T_STMT = "[a]\x01[a.b]\x01[a.b.c]\x01[b]\x01[[a]]\x01[[a.b]]\x01[[a.b.c]]\x01a = 1\x01a.b = 1\x01a.b.c = 1\x01b = 1\x01b.c = 1\x01b.c.d = 1\x01c = 1\x01a = {}\x01a = []\x01a = [{}]\x01b = {}\x01b = {c = 1}\x01a = {b.c = 1}\x01b = [{}]";
+var CF_T_INL = "a = 1\x01a.b = 1\x01a.b.c = 1\x01b = 1\x01a = {}\x01a = {b = 1}\x01a = []\x01a = [{}]\x01a.b = {}\x01a.b = []\x01a.b = {c.d = 1}\x01b.a = 1\x01a.c = 1\x01a.b.d = 1";
+
+# Every document of one to `most` tokens whose first is token `first`, shortest first, the last
+# token varying fastest.
+fn cf_product(fam, toks, first, most): i64 {
+    var ix: i64[8];
+    var p[8]; var l[8];
+    var nt = 0;
+    while (cf_field(toks, nt, &p, &l) == 1) { nt = nt + 1; }
+    var n = 1;
+    while (n <= most) {
+        memset(&ix, 0, 64);
+        loop {
+            cf_new();
+            cf_putf(CF_WRAP, fam * 3);
+            cf_putf(toks, first);
+            var i = 1;
+            while (i < n) {
+                cf_putf(CF_WRAP, fam * 3 + 1);
+                cf_putf(toks, ix[i]);
+                i = i + 1;
+            }
+            cf_putf(CF_WRAP, fam * 3 + 2);
+            cf_end();
+            i = n - 1;
+            while (i >= 1) {
+                ix[i] = ix[i] + 1;
+                if (ix[i] < nt) { break; }
+                ix[i] = 0;
+                i = i - 1;
+            }
+            if (i < 1) { break; }
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+var CF_YEARS = "0000\x010001\x011900\x012000\x012023\x012024\x019999\x01a979";
+fn cf_dates(row): i64 {
+    var mo = 0;
+    while (mo < 14) {
+        var da = 0;
+        while (da < 33) {
+            cf_new();
+            cf_put("x = ");
+            cf_putf(CF_YEARS, row);
+            cf_put("-"); cf_put2(mo); cf_put("-"); cf_put2(da); cf_put("\n");
+            cf_end();
+            da = da + 1;
+        }
+        mo = mo + 1;
+    }
+    return 0;
+}
+
+# What goes before and after the number, or the byte, a row varies.
+var CF_TIMES = "\x01:30:30Z\x0112:\x01:30Z\x0112:30:\x01Z\x0112:30:30+\x01:00\x0112:30:30-00:\x01";
+fn cf_times(row): i64 {
+    var n = 0;
+    while (n < 100) {
+        cf_new();
+        cf_put("x = 2000-01-01T");
+        cf_putf(CF_TIMES, row * 2); cf_put2(n); cf_putf(CF_TIMES, row * 2 + 1);
+        cf_put("\n");
+        cf_end();
+        n = n + 1;
+    }
+    return 0;
+}
+
+var CF_BYTES = "a\x011\n\x01a\x01 = 1\n\x01a = \x011\n\x01a = 1\x01\n\x01a = \"\x01\"\n\x01a = '\x01'\n\x01a = \"\"\"\x01\"\"\"\n\x01a = '''\x01'''\n\x01# \x01\n\x01a = [\x011]\n\x01a = {\x01b = 1}\n\x01[\x01a]\n\x01a = \"\\\x01\"\n\x01a = \"\"\"\\\x01\"\"\"\n\x01a = 2000-01-01\x0112:30:30\n\x01\"\x01\" = 1\n\x01a = 1e\x015\n\x01a = 0x\x01\n\x01a = 0xA\x01\n\x01a = 0o1\x01\n\x01a = 0b1\x01\n\x01a = [1\x01\n]\n\x01a = [\x01\n1]\n\x01a = \"\\u004\x01\"\n\x01a = 1 \x01\n\x01a = 12\x0130:30\n\x01a = 12:30\x0130\n\x01a = 2000\x0101-01\n\x01a = 2000-01\x0101\n\x01a = 2000-01-01T12:30:30+01\x0100\n";
+fn cf_bytes(row): i64 {
+    var c = 0;
+    while (c < 256) {
+        cf_new();
+        cf_putf(CF_BYTES, row * 2); cf_putb(c); cf_putf(CF_BYTES, row * 2 + 1);
+        cf_end();
+        c = c + 1;
+    }
+    return 0;
+}
+
+# \u and four digits of `078DdEFg`, the row fixing the first; or \U, the row's plane and four
+# digits of `0D8F`.
+var CF_PLANES = "0000\x010001\x01000F\x010010\x010011\x011000\x01FFFF\x01000g";
+fn cf_escapes(row, long): i64 {
+    var set = "078DdEFg";
+    var n = 8;
+    var all = 8 * 8 * 8;
+    if (long == 1) { set = "0D8F"; n = 4; all = 4 * 4 * 4 * 4; }
+    var i = 0;
+    while (i < all) {
+        cf_new();
+        if (long == 1) {
+            cf_put("a = \"\\U");
+            cf_putf(CF_PLANES, row);
+            cf_putb(load8(set + i / (n * n * n)));
+        } else {
+            cf_put("a = \"\\u");
+            cf_putb(load8(set + row));
+        }
+        cf_putb(load8(set + (i / (n * n)) % n));
+        cf_putb(load8(set + (i / n) % n));
+        cf_putb(load8(set + i % n));
+        cf_put("\"\n");
+        cf_end();
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A lead byte of the row's sixteen, then one of nine bytes, then two of five each.
+var CF_B1 = "\x41\x7F\x80\x8F\x90\x9F\xA0\xBF\xC0";
+var CF_B2 = "\x41\x7F\x80\xBF\xC0";
+fn cf_utf8(row): i64 {
+    var i = 0;
+    while (i < 16 * 9 * 5 * 5) {
+        cf_new();
+        cf_put("a = \"");
+        cf_putb(128 + row * 16 + i / 225);
+        cf_putb(load8(CF_B1 + (i / 25) % 9));
+        cf_putb(load8(CF_B2 + (i / 5) % 5));
+        cf_putb(load8(CF_B2 + i % 5));
+        cf_put("\"\n");
+        cf_end();
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Every prefix of a document that ends the input in each state of a scanner.
+var CF_PREFIXES = "a = \"x\\u00e9\\U0001F600\\\"\"\n\x01a = \"\"\"\nx\\\n  y\"\"\"\"\n\x01a = '''x'''''\n\x01a = 1979-05-27T07:32:00.123-07:00\n\x01a = 07:32:00.5\n\x01a = 0x7FFF_FFFF\n\x01a = -1_000.5e-1_0\n\x01a = +inf\n\x01a = -nan\n\x01a = true\n\x01a = false\n\x01a = [1, [2, 3], # c\n]\n\x01a = {b = 1, c.d = {e = 2}}\n\x01[a . \"b\" . 'c']\n\x01[[a.b]]\nc = 1\r\n\x01\"k\\t\" = true # c\r\n";
+fn cf_prefixes(row): i64 {
+    var p[8]; var l[8];
+    cf_field(CF_PREFIXES, row, &p, &l);
+    var n = 0;
+    while (n <= load64(&l)) {
+        cf_new();
+        cf_putn(load64(&p), n);
+        cf_end();
+        n = n + 1;
+    }
+    return 0;
+}
+
+# Nesting by each route a container opens, 120 to 131 deep where each template is split: parts of
+# a dotted key or, in the last, brackets. The cap is 128, the root table counted.
+var CF_DEEPS = "x = {\x01 = 1}\n\x01x = {a.b.c = 1, a.b.\x01 = 1}\n\x01x = {a = {b.\x01 = []}}\n\x01[a.b]\n[a.b.\x01]\n\x01[[a]]\n[a.\x01]\n\x01[[\x01]]\n\x01[[a]]\n[[a.\x01]]\n\x01[[a]]\n[a.b]\n\x01 = {}\n\x01[a]\nb.c = 1\nb.\x01 = 1\n\x01[[a]]\nb = [{c.d = \x01}]\n";
+fn cf_deep(row): i64 {
+    var n = 120;
+    while (n < 132) {
+        cf_new();
+        cf_putf(CF_DEEPS, row * 2);
+        var i = 0;
+        while (i < n) {
+            if (row == 9) { cf_put("["); }
+            elif (i == 0) { cf_put("k"); }
+            else { cf_put(".k"); }
+            i = i + 1;
+        }
+        while (i > 0 && row == 9) { cf_put("]"); i = i - 1; }
+        cf_putf(CF_DEEPS, row * 2 + 1);
+        cf_end();
+        n = n + 1;
+    }
+    return 0;
+}
+
+# One row of the generator's output: family, row, documents, accepted, digest.
+fn cf_row(fam, row, docs, acc, sum): i64 {
+    cf_h = 0xCBF29CE484222325;
+    cf_docs = 0;
+    cf_acc = 0;
+    if (fam == CF_DOC) { cf_product(fam, CF_T_DOC, row, 4); }
+    elif (fam == CF_NUM) { cf_product(fam, CF_T_NUM, row, 4); }
+    elif (fam == CF_MLB) { cf_product(fam, CF_T_MLB, row, 5); }
+    elif (fam == CF_LIT) { cf_product(fam, CF_T_LIT, row, 5); }
+    elif (fam == CF_STMT) { cf_product(fam, CF_T_STMT, row, 3); }
+    elif (fam == CF_INL) { cf_product(fam, CF_T_INL, row, 3); }
+    elif (fam == CF_DATE) { cf_dates(row); }
+    elif (fam == CF_TIME) { cf_times(row); }
+    elif (fam == CF_BYTE) { cf_bytes(row); }
+    elif (fam == CF_U4) { cf_escapes(row, 0); }
+    elif (fam == CF_U8) { cf_escapes(row, 1); }
+    elif (fam == CF_UTF8) { cf_utf8(row); }
+    elif (fam == CF_PRE) { cf_prefixes(row); }
+    else { cf_deep(row); }
+    cf_all = cf_all + cf_docs;
+    if (cf_docs == docs && cf_acc == acc && cf_h == sum) { return 0; }
+    cf_bad = cf_bad + 1;
+    cf_say("    family "); fmt_int(fam); cf_say(" row "); fmt_int(row);
+    cf_say(": "); fmt_int(cf_docs); cf_say(" documents, "); fmt_int(cf_acc);
+    cf_say(" accepted (tomllib: "); fmt_int(acc); cf_say(")\n");
+    return 1;
+}
+
+test_group("toml tree: tomllib's answer to every document of a small grammar (1.11.3)");
+cf_row(CF_DOC, 0, 2380, 12, 0x9436DC110972D752);
+cf_row(CF_DOC, 1, 2380, 0, 0x7A003010B0E0BEED);
+cf_row(CF_DOC, 2, 2380, 12, 0xF81354CA75A5A22E);
+cf_row(CF_DOC, 3, 2380, 0, 0x7A003010B0E0BEED);
+cf_row(CF_DOC, 4, 2380, 17, 0x1B4531F6096A07EA);
+cf_row(CF_DOC, 5, 2380, 0, 0x7A003010B0E0BEED);
+cf_row(CF_DOC, 6, 2380, 0, 0x7A003010B0E0BEED);
+cf_row(CF_DOC, 7, 2380, 0, 0x7A003010B0E0BEED);
+cf_row(CF_DOC, 8, 2380, 0, 0x7A003010B0E0BEED);
+cf_row(CF_DOC, 9, 2380, 1, 0x094AF5231E8DBBEA);
+cf_row(CF_DOC, 10, 2380, 224, 0xF128CA1EEBB7188D);
+cf_row(CF_DOC, 11, 2380, 224, 0xF128CA1EEBB7188D);
+cf_row(CF_DOC, 12, 2380, 2100, 0x91B1E634A512D835);
+assert_eq(cf_bad, 0, "toml tree: every document of one to four tokens");
+cf_bad = 0;
+cf_row(CF_NUM, 0, 1464, 73, 0x19640485CF40BDE8);
+cf_row(CF_NUM, 1, 1464, 109, 0xABDEE789750D9986);
+cf_row(CF_NUM, 2, 1464, 109, 0x023E3D0C7A77E0CB);
+cf_row(CF_NUM, 3, 1464, 0, 0x92C4B357797D7F95);
+cf_row(CF_NUM, 4, 1464, 0, 0x92C4B357797D7F95);
+cf_row(CF_NUM, 5, 1464, 0, 0x92C4B357797D7F95);
+cf_row(CF_NUM, 6, 1464, 51, 0xA16412FE5AE03999);
+cf_row(CF_NUM, 7, 1464, 51, 0xF7EF702E4A4F5D6B);
+cf_row(CF_NUM, 8, 1464, 0, 0x92C4B357797D7F95);
+cf_row(CF_NUM, 9, 1464, 0, 0x92C4B357797D7F95);
+cf_row(CF_NUM, 10, 1464, 0, 0x92C4B357797D7F95);
+assert_eq(cf_bad, 0, "toml tree: every value of one to four number bytes");
+cf_bad = 0;
+cf_row(CF_MLB, 0, 4681, 2177, 0x4997D974676DCD95);
+cf_row(CF_MLB, 1, 4681, 1502, 0xC385DD55EDCAB26C);
+cf_row(CF_MLB, 2, 4681, 2218, 0x9DABD3C21318B9E8);
+cf_row(CF_MLB, 3, 4681, 326, 0x2D31E638A582E7F5);
+cf_row(CF_MLB, 4, 4681, 2218, 0xEFDD7589C18A8240);
+cf_row(CF_MLB, 5, 4681, 2218, 0x159501D5F3900384);
+cf_row(CF_MLB, 6, 4681, 2218, 0x5A5D8824FE203BC8);
+cf_row(CF_MLB, 7, 4681, 2218, 0x6F47603EBF8488F4);
+assert_eq(cf_bad, 0, "toml tree: every multi-line basic body of one to five pieces");
+cf_bad = 0;
+cf_row(CF_LIT, 0, 1555, 137, 0x094935FB2677E8B0);
+cf_row(CF_LIT, 1, 1555, 0, 0x9AD9E205E73CF6A2);
+cf_row(CF_LIT, 2, 1555, 0, 0x9AD9E205E73CF6A2);
+cf_row(CF_LIT, 3, 1555, 177, 0x46A0A4224DE89BD4);
+cf_row(CF_LIT, 4, 1555, 177, 0x7AB826752ED48713);
+cf_row(CF_LIT, 5, 1555, 177, 0xD0748F15DBD598B6);
+assert_eq(cf_bad, 0, "toml tree: every literal string of one to five pieces");
+cf_bad = 0;
+cf_row(CF_STMT, 0, 463, 262, 0x860B9CDF77B1F63F);
+cf_row(CF_STMT, 1, 463, 244, 0xD83EA371A9BF74B6);
+cf_row(CF_STMT, 2, 463, 211, 0xC67818D531A078C1);
+cf_row(CF_STMT, 3, 463, 320, 0x69E009A48C46E083);
+cf_row(CF_STMT, 4, 463, 302, 0x97F834ECBAEAF47A);
+cf_row(CF_STMT, 5, 463, 282, 0xE277BFDE4CBAF395);
+cf_row(CF_STMT, 6, 463, 247, 0x597780B76AF81AAD);
+cf_row(CF_STMT, 7, 463, 36, 0xCD02D03DF0E8CB73);
+cf_row(CF_STMT, 8, 463, 36, 0xF7900D213D8D3823);
+cf_row(CF_STMT, 9, 463, 36, 0x5847AF5CE6E72767);
+cf_row(CF_STMT, 10, 463, 140, 0x253FFF292D7703FE);
+cf_row(CF_STMT, 11, 463, 140, 0xA8FB9672EF7181CC);
+cf_row(CF_STMT, 12, 463, 140, 0x38B35BE950DFC84C);
+cf_row(CF_STMT, 13, 463, 279, 0x8E76E50E9133AFCD);
+cf_row(CF_STMT, 14, 463, 36, 0xE57B170DEBBBAC67);
+cf_row(CF_STMT, 15, 463, 36, 0x401351E8E9F8A427);
+cf_row(CF_STMT, 16, 463, 36, 0xA2FEE66BFA18F2FF);
+cf_row(CF_STMT, 17, 463, 140, 0xD83A06A7520A329A);
+cf_row(CF_STMT, 18, 463, 140, 0xA8FB9672EF7181CC);
+cf_row(CF_STMT, 19, 463, 36, 0x5847AF5CE6E72767);
+cf_row(CF_STMT, 20, 463, 140, 0xFC0B4294A94CB63C);
+assert_eq(cf_bad, 0, "toml tree: every sequence of one to three of 21 statements");
+cf_bad = 0;
+cf_row(CF_INL, 0, 211, 3, 0xE7E89C71BB6C0A8A);
+cf_row(CF_INL, 1, 211, 8, 0x67ABFF2EC206E3E6);
+cf_row(CF_INL, 2, 211, 15, 0x923188900B6CFDA8);
+cf_row(CF_INL, 3, 211, 27, 0x6858F30E9CBE0BD8);
+cf_row(CF_INL, 4, 211, 3, 0xA7DB9123DD7593FC);
+cf_row(CF_INL, 5, 211, 3, 0x646608EC6490E2E2);
+cf_row(CF_INL, 6, 211, 3, 0x0B6D08CA2065C9BC);
+cf_row(CF_INL, 7, 211, 3, 0xAE6B4D3393369177);
+cf_row(CF_INL, 8, 211, 8, 0x3FA7A95B57DCCA52);
+cf_row(CF_INL, 9, 211, 8, 0x1214DB1215241752);
+cf_row(CF_INL, 10, 211, 8, 0x3A55B1424FB66796);
+cf_row(CF_INL, 11, 211, 27, 0x14CED9CF05B8CEB7);
+cf_row(CF_INL, 12, 211, 35, 0xBE1FA5A0D138E39B);
+cf_row(CF_INL, 13, 211, 15, 0x1F79731FE17C645E);
+assert_eq(cf_bad, 0, "toml tree: every inline table of one to three of 14 pairs");
+cf_bad = 0;
+cf_row(CF_DATE, 0, 462, 0, 0x0DF52718B37BECB9);
+cf_row(CF_DATE, 1, 462, 365, 0xE0F3FEF743860911);
+cf_row(CF_DATE, 2, 462, 365, 0x9AB334A8A48AED6E);
+cf_row(CF_DATE, 3, 462, 366, 0xE53BD5DD97A2F924);
+cf_row(CF_DATE, 4, 462, 365, 0x0D6487CD87B5EEFF);
+cf_row(CF_DATE, 5, 462, 366, 0xA77D01CE804DFDD8);
+cf_row(CF_DATE, 6, 462, 365, 0x36A7B0D36258A504);
+cf_row(CF_DATE, 7, 462, 0, 0x0DF52718B37BECB9);
+assert_eq(cf_bad, 0, "toml tree: every month and day of eight years");
+cf_bad = 0;
+cf_row(CF_TIME, 0, 100, 24, 0xEE7F0BEF687DA9ED);
+cf_row(CF_TIME, 1, 100, 60, 0x83997BCEC8A8B4FD);
+cf_row(CF_TIME, 2, 100, 60, 0x8F41B066A01D1B6D);
+cf_row(CF_TIME, 3, 100, 24, 0xE74BA167DF67FA6D);
+cf_row(CF_TIME, 4, 100, 60, 0x4AFC644FAF07C21F);
+assert_eq(cf_bad, 0, "toml tree: every value of each field of a date-time");
+cf_bad = 0;
+cf_row(CF_BYTE, 0, 256, 1, 0xA278CAA7F735213B);
+cf_row(CF_BYTE, 1, 256, 66, 0x397C3ADD1C814A6D);
+cf_row(CF_BYTE, 2, 256, 13, 0xEDD4FA8CE92FBAD1);
+cf_row(CF_BYTE, 3, 256, 15, 0x511E30E9C422B2E2);
+cf_row(CF_BYTE, 4, 256, 94, 0x4E58DF1481DA558B);
+cf_row(CF_BYTE, 5, 256, 95, 0x82421697C3C1C97B);
+cf_row(CF_BYTE, 6, 256, 96, 0x6DD751729B9F9E93);
+cf_row(CF_BYTE, 7, 256, 97, 0x71CD37776F39F082);
+cf_row(CF_BYTE, 8, 256, 98, 0xE185306958FBC811);
+cf_row(CF_BYTE, 9, 256, 14, 0x22EE80AEB0369DBD);
+cf_row(CF_BYTE, 10, 256, 66, 0x13E30D1A01629CBD);
+cf_row(CF_BYTE, 11, 256, 66, 0x0976D507A36446D9);
+cf_row(CF_BYTE, 12, 256, 7, 0x62B6DCF4B00C4403);
+cf_row(CF_BYTE, 13, 256, 8, 0xDE6F26493BAB60AA);
+cf_row(CF_BYTE, 14, 256, 4, 0xE84F2950D6EAC94D);
+cf_row(CF_BYTE, 15, 256, 94, 0x053F4F2D86EA0347);
+cf_row(CF_BYTE, 16, 256, 12, 0x7F15190D32B3AD3D);
+cf_row(CF_BYTE, 17, 256, 22, 0x935FAC15FBC0B964);
+cf_row(CF_BYTE, 18, 256, 27, 0xCDD7F84D5723327E);
+cf_row(CF_BYTE, 19, 256, 13, 0x9492F6107128F37F);
+cf_row(CF_BYTE, 20, 256, 7, 0xA528B78C791BDB7E);
+cf_row(CF_BYTE, 21, 256, 16, 0x84E838FE2326F140);
+cf_row(CF_BYTE, 22, 256, 5, 0xEE8524AF85E2EA1E);
+cf_row(CF_BYTE, 23, 256, 22, 0xC093B42BF2BBC4B4);
+cf_row(CF_BYTE, 24, 256, 5, 0xCC65FFF045593D57);
+cf_row(CF_BYTE, 25, 256, 2, 0x2245A795D0A520DC);
+cf_row(CF_BYTE, 26, 256, 1, 0x2D5E06A03E68EF8A);
+cf_row(CF_BYTE, 27, 256, 2, 0x95DB50406D2CA823);
+cf_row(CF_BYTE, 28, 256, 1, 0xE60679EF786D743E);
+cf_row(CF_BYTE, 29, 256, 1, 0xF2A3259117644B83);
+assert_eq(cf_bad, 0, "toml tree: each of the 256 bytes in each of 30 places");
+cf_bad = 0;
+cf_row(CF_U4, 0, 512, 343, 0xDF3C2ABE9518E290);
+cf_row(CF_U4, 1, 512, 343, 0x48AE66F0E5990E3B);
+cf_row(CF_U4, 2, 512, 343, 0x94FA30BD69552788);
+cf_row(CF_U4, 3, 512, 98, 0x74D29DFAF322A1A7);
+cf_row(CF_U4, 4, 512, 98, 0x74D29DFAF322A1A7);
+cf_row(CF_U4, 5, 512, 343, 0xF2409C9CDA724B69);
+cf_row(CF_U4, 6, 512, 343, 0x0D09C67543EFA29E);
+cf_row(CF_U4, 7, 512, 0, 0x295E9D6DAB346725);
+assert_eq(cf_bad, 0, "toml tree: the four-digit escapes");
+cf_bad = 0;
+cf_row(CF_U8, 0, 256, 208, 0xEDDB9C695D6AF095);
+cf_row(CF_U8, 1, 256, 256, 0xCB90209A69F2ED45);
+cf_row(CF_U8, 2, 256, 256, 0x7D609298B3C50ED5);
+cf_row(CF_U8, 3, 256, 256, 0x1D21574D72B72CC5);
+cf_row(CF_U8, 4, 256, 0, 0x3326BC5871234525);
+cf_row(CF_U8, 5, 256, 0, 0x3326BC5871234525);
+cf_row(CF_U8, 6, 256, 0, 0x3326BC5871234525);
+cf_row(CF_U8, 7, 256, 0, 0x3326BC5871234525);
+assert_eq(cf_bad, 0, "toml tree: the eight-digit escapes");
+cf_bad = 0;
+cf_row(CF_UTF8, 0, 3600, 0, 0x4772AC44F5077945);
+cf_row(CF_UTF8, 1, 3600, 0, 0x4772AC44F5077945);
+cf_row(CF_UTF8, 2, 3600, 0, 0x4772AC44F5077945);
+cf_row(CF_UTF8, 3, 3600, 0, 0x4772AC44F5077945);
+cf_row(CF_UTF8, 4, 3600, 84, 0xAF8B7781717A9609);
+cf_row(CF_UTF8, 5, 3600, 96, 0xE76DFF3E06A3101D);
+cf_row(CF_UTF8, 6, 3600, 180, 0xA7EF33349BE5ABFD);
+cf_row(CF_UTF8, 7, 3600, 96, 0x563B71C96711CC3D);
+assert_eq(cf_bad, 0, "toml tree: the UTF-8 sequences around each bound");
+cf_bad = 0;
+cf_row(CF_PRE, 0, 27, 3, 0xC726754C7F12B831);
+cf_row(CF_PRE, 1, 20, 5, 0x91C32DCD5B117827);
+cf_row(CF_PRE, 2, 15, 6, 0xBBC24B661E0A30E9);
+cf_row(CF_PRE, 3, 35, 12, 0xE5A29D58946DDE46);
+cf_row(CF_PRE, 4, 16, 5, 0xC198692E5836E897);
+cf_row(CF_PRE, 5, 17, 11, 0x75E22931F2FA436C);
+cf_row(CF_PRE, 6, 19, 9, 0xC3A86005303B1168);
+cf_row(CF_PRE, 7, 10, 3, 0xB7746CA3E3A19136);
+cf_row(CF_PRE, 8, 10, 3, 0xE3AB782A9117F44E);
+cf_row(CF_PRE, 9, 10, 3, 0x754286EC529B930A);
+cf_row(CF_PRE, 10, 11, 3, 0x13B5022FE7108447);
+cf_row(CF_PRE, 11, 23, 3, 0x4EE614C6EA3450CD);
+cf_row(CF_PRE, 12, 28, 3, 0xAE64295EBF563D86);
+cf_row(CF_PRE, 13, 17, 3, 0xB7FA100908C018F5);
+cf_row(CF_PRE, 14, 16, 5, 0xA8BD98EA0062D546);
+cf_row(CF_PRE, 15, 19, 7, 0x3FC931CD7B3CF0EF);
+assert_eq(cf_bad, 0, "toml tree: every prefix of 16 documents");
+cf_bad = 0;
+cf_row(CF_DEEP, 0, 12, 8, 0x4DF3C7AA2CDAFC85);
+cf_row(CF_DEEP, 1, 12, 6, 0xDEED83B10F80C173);
+cf_row(CF_DEEP, 2, 12, 5, 0x34E57270EAD1CD38);
+cf_row(CF_DEEP, 3, 12, 6, 0x997F6F41677E8893);
+cf_row(CF_DEEP, 4, 12, 6, 0x4D304ECB88DC0FD9);
+cf_row(CF_DEEP, 5, 12, 7, 0x99FCFA2DD78437EB);
+cf_row(CF_DEEP, 6, 12, 5, 0xF3570851C8612B9D);
+cf_row(CF_DEEP, 7, 12, 5, 0xA17484ADE29B1E9C);
+cf_row(CF_DEEP, 8, 12, 7, 0xA76B59B0A061DBA4);
+cf_row(CF_DEEP, 9, 12, 3, 0xDDD727EDA699B3D4);
+assert_eq(cf_bad, 0, "toml tree: 120 to 131 levels by ten routes");
+cf_bad = 0;
+assert_eq(cf_all, 153732, "toml tree: (153,732 documents in all)");
+
+# The index must find every key the document has, whichever slot it took and however often the table
+# grew: a hundred keys, then each again.
+var ix_bad = 0;
+var ix_i = 0;
+while (ix_i < 400) {
+    cf_new();
+    var ix_k = 0;
+    while (ix_k < ix_i / 100) { cf_put("[t"); cf_put2(ix_k); cf_put("]\n"); ix_k = ix_k + 1; }
+    ix_k = 0;
+    while (ix_k < 100) { cf_put("k"); cf_put2(ix_k); cf_put(" = 1\n"); ix_k = ix_k + 1; }
+    ix_k = cf_len;
+    cf_put("k"); cf_put2(ix_i % 100); cf_put(" = 2\n");
+    reset_via(CF_ARENA);
+    if (bayan_toml_v_parse_buf_a(CF_ARENA, cf_doc, cf_len) != 0) { ix_bad = ix_bad + 1; }
+    elif (bayan_toml_v_last_error_pos() != ix_k) { ix_bad = ix_bad + 1; }
+    ix_i = ix_i + 1;
+}
+assert_eq(ix_bad, 0, "toml tree: each of a table's hundred keys, repeated, is a duplicate, at its line");
+
+# The refusals tests/bayan.tcyr does not name, each with its reason and its byte.
+fn cf_refuses(src: cstring, msg: cstring, pos): i64 {
+    if (bayan_toml_v_parse(str_from(src)) != 0) { return 0; }
+    return streq(bayan_toml_v_last_error(), msg) == 1 && bayan_toml_v_last_error_pos() == pos;
+}
+assert_eq(cf_refuses("[[a]]\n[a]\n", "table defined twice: it is an array", 6), 1, "toml tree: [a] after [[a]]");
+assert_eq(cf_refuses("[a]\nb = 1\nb.c = 2\n", "key exists and is not a table", 10), 1, "toml tree: b.c under an integer");
+assert_eq(cf_refuses("[[x.a]]\n[x]\na.b = 1\n", "cannot extend an array with a dotted key", 12), 1,
+  "toml tree: a dotted key through an array of tables");
+assert_eq(cf_refuses("a = 12:30x30\n", "expected a newline after the statement", 6), 1, "toml tree: a time missing its second colon");
+
+test_group("toml: an array's elements and an inline table's pairs are the tree's (1.11.3)");
+# The flat parser keeps an array and an inline table as their text, which array_parse and
+# inline_parse split. The text's end, the splitter and the trim each had a quote state of their own;
+# only the first knew a triple quote, and the text of an inline table ended at the first newline.
+
+# 1 if the flat parser's text `s` decomposes to the tree parser's value v, all the way down.
+fn cf_same(v, s: Str): i64 {
+    var t = bayan_json_v_tag(v);
+    var i = 0;
+    if (t == JTAG_STR) { return str_eq(bayan_json_v_str(v), s); }
+    if (t == JTAG_INT) {
+        var n = 0;
+        while (i < str_len(s)) { n = n * 10 + load8(str_data(s) + i) - 48; i = i + 1; }
+        return i > 0 && n == bayan_json_v_int(v);
+    }
+    if (t == JTAG_ARR) {
+        var els = bayan_toml_array_parse(s);
+        if (vec_len(els) != bayan_json_v_arr_len(v)) { return 0; }
+        while (i < vec_len(els)) {
+            if (cf_same(bayan_json_v_arr_get(v, i), vec_get(els, i)) == 0) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+    var prs = bayan_toml_inline_parse(s);
+    if (t != JTAG_OBJ || vec_len(prs) != bayan_json_v_obj_len(v)) { return 0; }
+    while (i < vec_len(prs)) {
+        var pr = vec_get(prs, i);
+        if (str_eq(bayan_toml_pair_key(pr), bayan_json_v_obj_key(v, i)) == 0) { return 0; }
+        if (cf_same(bayan_json_v_obj_val(v, i), bayan_toml_pair_value(pr)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The document `x = <value>`, `y = 1` in cf_doc, read by both parsers: -1 when the tree refuses it,
+# else 1 if the flat parser gives x the same value, y after it, and nothing more.
+fn cf_flat(): i64 {
+    var v = bayan_toml_v_parse_buf(cf_doc, cf_len);
+    if (v == 0) { return 0 - 1; }
+    var secs = bayan_toml_parse(str_new(cf_doc, cf_len));
+    if (vec_len(secs) != 1) { return 0; }
+    var prs = bayan_toml_section_pairs(vec_get(secs, 0));
+    if (vec_len(prs) != 2) { return 0; }
+    if (str_eq_cstr(bayan_toml_pair_key(vec_get(prs, 1)), "y") == 0) { return 0; }
+    return cf_same(bayan_json_v_obj_get_by_cstr(v, "x"), bayan_toml_pair_value(vec_get(prs, 0)));
+}
+
+# Values whose quotes, brackets, commas, `#` and newlines sit where a splitter could take them for
+# its own; the last field ends in a comment, so it fits an array and no inline table.
+var CF_ELS = "\"a,b\\\"] # \"\x01'c]\\'\x01\"\"\"d\"e, f]\"\"\"\x01'''g'h # i'''\x01\"\"\"j\"\"\"\"\"\x01''''''\x01\"\"\"\nk\r\n\\\n  l\\u0041\"\"\"\x01{m = [\n1,\n2], n = '''o\np = 3\n[q]'''}\x01[1,\n\"]\", {r = 2}, # ]\n\"\"\"}\"\"\"]\x01{}\x01\"\"\x01''\x01333 # ],\"\n";
+# What may stand before a value, and before the comma after one: in an array a newline or a comment
+# too, in an inline table spaces and tabs.
+var CF_GAP = " \x01\t\x01\x01\r\n\x01# c]\"\n\t\x01\n \n";
+fn cf_gap(inl, k): i64 {
+    if (inl == 1) { return cf_putf(CF_GAP, k % 3); }
+    return cf_putf(CF_GAP, k % 6);
+}
+fn cf_flat_all(inl): i64 {
+    var ix: i64[4];
+    var kept = 0;
+    var n = 1;
+    while (n <= 3) {
+        memset(&ix, 0, 32);
+        loop {
+            cf_new();
+            cf_put("x = ");
+            if (inl == 1) { cf_put("{"); } else { cf_put("["); }
+            var i = 0;
+            while (i < n) {
+                if (i > 0) { cf_put(","); }
+                if (inl == 1) { cf_put("k"); cf_put2(i); cf_put("="); }
+                cf_gap(inl, ix[0] + i);
+                cf_putf(CF_ELS, ix[i]);
+                cf_gap(inl, ix[0] + i + n);
+                i = i + 1;
+            }
+            if (inl == 1) { cf_put("}"); } else { cf_put("]"); }
+            cf_put("\ny = 1\n");
+            var r = cf_flat();
+            if (r >= 0) { kept = kept + 1; }
+            if (r == 0) {
+                cf_bad = cf_bad + 1;
+                if (cf_bad <= 3) { cf_say("    "); print(cf_doc, cf_len); }
+            }
+            i = n - 1;
+            while (i >= 0) {
+                ix[i] = ix[i] + 1;
+                if (ix[i] < 13) { break; }
+                ix[i] = 0;
+                i = i - 1;
+            }
+            if (i < 0) { break; }
+        }
+        n = n + 1;
+    }
+    return kept;
+}
+assert_eq(cf_flat_all(0), 13 + 169 + 2197, "toml: every array of one to three of 13 values parses");
+assert_eq(cf_bad, 0, "toml: and array_parse gives the tree's elements (was: split inside \"\"\"a\"b, c\"\"\")");
+cf_bad = 0;
+assert_eq(cf_flat_all(1), 12 + 144 + 1728, "toml: every inline table of one to three of them parses");
+assert_eq(cf_bad, 0, "toml: and inline_parse gives the tree's pairs (was: cut at the first newline)");
+
+# The shape a Cargo.toml has, spelled out.
+var CF_CARGO = "[dependencies]\nserde = { version = \"1\", features = [\n    \"derive\",\n    \"rc\",\n] }\nlog = \"0.4\"\n";
+var cg_s = bayan_toml_parse(str_from(CF_CARGO));
+assert_eq(vec_len(cg_s), 2, "toml: a features array over four lines adds no section");
+var cg_p = bayan_toml_section_pairs(vec_get(cg_s, 1));
+assert_eq(vec_len(cg_p), 2, "toml: nor a key");
+assert_eq(str_eq_cstr(bayan_toml_get_by_cstr(cg_p, "log"), "0.4"), 1, "toml: and the key after it is there");
+var cg_i = bayan_toml_get_inline_by_cstr(cg_p, "serde");
+assert_eq(vec_len(cg_i), 2, "toml: the table holds version and features (features was `[`)");
+var cg_f = bayan_toml_get_array_by_cstr(cg_i, "features");
+assert_eq(vec_len(cg_f), 2, "toml: and features its two names");
+assert_eq(str_eq_cstr(vec_get(cg_f, 1), "rc"), 1, "toml: (the second is rc)");
+# A string's lines are not the document's: this one put a section [admin] and a key `root` in it.
+var cg_inj = bayan_toml_parse(str_from("x = {note = \"\"\"\n[admin]\nroot = true\n\"\"\"}\n"));
+assert_eq(vec_len(cg_inj), 1, "toml: a multi-line string in an inline table adds no section");
+assert_eq(vec_len(bayan_toml_section_pairs(vec_get(cg_inj, 0))), 1, "toml: and no key");
+
+# 1 if `src`, which TOML refuses, still gives its last line's `y = 2`.
+fn cf_keeps_y(src: cstring): i64 {
+    var secs = bayan_toml_parse(str_from(src));
+    var y = bayan_toml_get_by_cstr(bayan_toml_section_pairs(vec_get(secs, 0)), "y");
+    if (y == 0) { return 0; }
+    return str_eq_cstr(y, "2");
+}
+assert_eq(cf_keeps_y("x = {a = 1\ny = 2\n"), 1, "toml: an unclosed inline table still ends at its line");
+assert_eq(cf_keeps_y("x = {a = 1]\ny = 2\n"), 1, "toml: a stray bracket in it or not");
+assert_eq(cf_keeps_y("x = {a = \"b\ny = 2\n"), 1, "toml: and one holding an unterminated string");
+assert_eq(cf_keeps_y("x = {a = [\"b\ny = 2\n"), 1, "toml: or an array holding one");
+assert_eq(cf_keeps_y("x = {a = [1\n]\ny = 2\n"), 1, "toml: or an array over two lines");
+assert_eq(cf_keeps_y("x = [\"b\\\ny = 2\n"), 1, "toml: a backslash does not carry a string over its line");
+
+# The value Str of x in `src`.
+fn cf_x(src: cstring): i64 {
+    return bayan_toml_get_by_cstr(bayan_toml_section_pairs(vec_get(bayan_toml_parse(str_from(src)), 0)), "x");
+}
+assert_eq(str_eq_cstr(cf_x("x = {a = {b = [{}]}} # c\n"), "{a = {b = [{}]}}"), 1, "toml: an inline table's text ends at its brace");
+assert_eq(str_eq_cstr(cf_x("x = [[1], [[2]]] # c\n"), "[[1], [[2]]]"), 1, "toml: an array's at its bracket");
+assert_eq(str_len(cf_x("x = 'b\ny = 'z'\n")), 0, "toml: an unterminated literal string is empty, not its next line");
+
+# Every value the flat parser hands out, taken apart as far as it goes.
+fn cf_walk(s: Str): i64 {
+    var els = bayan_toml_array_parse(s);
+    var prs = bayan_toml_inline_parse(s);
+    var n = 1;
+    var i = 0;
+    while (i < vec_len(els)) { n = n + cf_walk(vec_get(els, i)); i = i + 1; }
+    i = 0;
+    while (i < vec_len(prs)) { n = n + cf_walk(bayan_toml_pair_value(vec_get(prs, i))); i = i + 1; }
+    return n;
+}
+# Parse every prefix of the document from the guard page, and take its values apart.
+fn cf_edge(p, len): i64 {
+    var n = 0;
+    while (n <= len) {
+        memcpy(CF_MAP + CF_CAP - n, p, n);
+        var secs = bayan_toml_parse(str_new(CF_MAP + CF_CAP - n, n));
+        var i = 0;
+        while (i < vec_len(secs)) {
+            var prs = bayan_toml_section_pairs(vec_get(secs, i));
+            var j = 0;
+            while (j < vec_len(prs)) {
+                cf_walk(bayan_toml_pair_value(vec_get(prs, j)));
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+var ed_p[8]; var ed_l[8];
+var ed_n = 0;
+var ed_i = 0;
+while (cf_field(CF_PREFIXES, ed_i, &ed_p, &ed_l) == 1) {
+    ed_n = ed_n + cf_edge(load64(&ed_p), load64(&ed_l));
+    ed_i = ed_i + 1;
+}
+ed_i = 0;
+while (cf_field(CF_ELS, ed_i, &ed_p, &ed_l) == 1) {
+    cf_new();
+    cf_put("x = [1, "); cf_putf(CF_ELS, ed_i); cf_put(", "); cf_putf(CF_ELS, ed_i); cf_put("]");
+    ed_n = ed_n + cf_edge(cf_doc, cf_len);
+    cf_new();
+    cf_put("x = {a = 1, b = "); cf_putf(CF_ELS, ed_i); cf_put(", c = "); cf_putf(CF_ELS, ed_i); cf_put("}");
+    ed_n = ed_n + cf_edge(cf_doc, cf_len);
+    ed_i = ed_i + 1;
+}
+assert_gt(ed_n, 1300, "toml: the flat parser reads nothing past its input, at over 1,300 prefixes");
+
+test_group("toml: lookups, readers and a null source when refused (1.11.3)");
+var CF_DV = default_alloc();
+var CF_DV_FN = load64(CF_DV);
+var cf_nth = 0;                # the request to refuse; 0 for none
+var cf_calls = 0;
+fn cf_refuse(state, size): i64 {
+    cf_calls = cf_calls + 1;
+    if (cf_calls == cf_nth) { return 0; }
+    return alloc(size);
+}
+# Route the default allocator through the lever, or back.
+fn cf_arm(n): i64 { cf_nth = n; cf_calls = 0; store64(CF_DV, &cf_refuse); return 0; }
+fn cf_disarm(): i64 { store64(CF_DV, CF_DV_FN); return cf_calls; }
+
+cf_new();
+var cf_i = 0;
+while (cf_i < 20) { cf_put("[[s]]\n"); cf_i = cf_i + 1; }
+var gs_secs = bayan_toml_parse(str_new(cf_doc, cf_len));
+cf_arm(0);
+var gs_full = bayan_toml_get_sections_by_cstr(gs_secs, "s");
+var gs_n = cf_disarm();
+assert_eq(vec_len(gs_full), 20, "toml: get_sections finds the twenty");
+assert_eq(gs_n, 3, "toml: (a vec, its buffer and one growth)");
+var gs_zero = 0;
+cf_i = 1;
+while (cf_i <= gs_n) {
+    cf_arm(cf_i);
+    if (bayan_toml_get_sections_by_cstr(gs_secs, "s") == 0) { gs_zero = gs_zero + 1; }
+    cf_disarm();
+    cf_i = cf_i + 1;
+}
+assert_eq(gs_zero, gs_n, "toml: get_sections, each refused alone, is 0 (was a fault, or the process's end)");
+assert_eq(bayan_toml_parse(0), 0, "toml: a null source is 0 (was a fault)");
+
+var pf_tag, pf_v = bayan_toml_parse_file_r("tests/fixtures/toml/empty.toml");
+assert_eq(is_err_result(pf_tag), 0, "toml: an empty file is a document");
+assert_eq(vec_len(pf_v), 1, "toml: with the root section every document has (it had none)");
+assert_eq(vec_len(bayan_toml_parse_file("tests/fixtures/toml/empty.toml")), 1, "toml: parse_file too");
+# open(2) takes a directory and read(2) refuses it: a failed read without a fault injector.
+assert_eq(is_err_result(bayan_toml_parse_file_r("tests")), 1, "toml: parse_file_r: a failed read is an Err");
+assert_eq(vec_len(bayan_toml_parse_file("tests")), 0, "toml: parse_file: no sections, not even the root");
+
+test_group("toml: the _a forms keep to their allocator and give back what they drop (1.11.3)");
+# An allocator that keeps its live blocks, refuses its cf_nth request, and counts a free of
+# anything that is not live.
+var cf_live = alloc(8 * 8192);
+var cf_nlive = 0;
+var cf_wild = 0;
+fn cf_la(state, size): i64 {
+    cf_calls = cf_calls + 1;
+    if (cf_calls == cf_nth || cf_nlive >= 8192) { return 0; }
+    var p = alloc(size);
+    store64(cf_live + cf_nlive * 8, p);
+    cf_nlive = cf_nlive + 1;
+    return p;
+}
+fn cf_lf(state, p): i64 {
+    var i = cf_nlive - 1;
+    while (i >= 0) {
+        if (load64(cf_live + i * 8) == p) {
+            cf_nlive = cf_nlive - 1;
+            store64(cf_live + i * 8, load64(cf_live + cf_nlive * 8));
+            return 0;
+        }
+        i = i - 1;
+    }
+    cf_wild = cf_wild + 1;
+    return 0;
+}
+var CF_LA = allocator_new(&cf_la, &_test_realloc, &cf_lf, &_test_reset, 0);
+fn cf_track(n): i64 { cf_nth = n; cf_calls = 0; cf_nlive = 0; cf_wild = 0; return 0; }
+
+# Every empty string a value can be, and every way a string can fail to close: each came from the
+# default allocator, whatever `a` was.
+var CF_EMPT = str_from("{ a = \"\"\"\"\"\", b = '''''', c = [\"\"\"\"\"\"], d = \"x }");
+var CF_OPEN = "{a = \"x\n\x01{a = \"x\\\x01{a = \"x\\\n\x01{a = 'x\n\x01{a = 'x";
+cf_track(0);
+store64(CF_DV, &cf_refuse);
+var em_r = bayan_toml_inline_parse_a(CF_LA, CF_EMPT);
+var em_own = cf_nlive;
+cf_i = 0;
+while (cf_i < 5) {
+    cf_new();
+    cf_putf(CF_OPEN, cf_i);
+    bayan_toml_inline_parse_a(CF_LA, str_new_a(CF_LA, cf_doc, cf_len));
+    cf_i = cf_i + 1;
+}
+var em_a = bayan_toml_array_parse_a(CF_LA, str_from_a(CF_LA, "['''''']"));
+var em_u = bayan_toml_unescape_a(CF_LA, 0);
+var em_e = bayan_toml_escape_a(CF_LA, 0);
+store64(CF_DV, CF_DV_FN);
+assert_eq(vec_len(em_r), 4, "toml: inline_parse_a reads the four pairs");
+assert_gt(em_own, 4, "toml: (through its allocator)");
+assert_eq(cf_nlive, cf_calls, "toml: and the default allocator was asked for nothing");
+assert_eq(vec_len(em_a) + str_len(em_u) + str_len(em_e), 1, "toml: (array_parse_a, unescape_a, escape_a too)");
+
+# Each request of a split refused alone: 0, never a vec short of the element or the pair.
+fn cf_split(inl, text: Str): i64 {
+    if (inl == 1) { return bayan_toml_inline_parse_a(CF_LA, text); }
+    return bayan_toml_array_parse_a(CF_LA, text);
+}
+var sp_bad = 0;
+cf_i = 0;
+while (cf_i < 2) {
+    var sp_t = str_from("[a, 'b', \"\"\"c\\n\"\"\", '''d\r\n''', \"e\\n\", 1]");
+    if (cf_i == 1) { sp_t = str_from("{a = 1, b = 'b', c = \"\"\"c\\n\"\"\", \"d\\n\" = '''d\r\n''', e.f = 1}"); }
+    cf_track(0);
+    if (vec_len(cf_split(cf_i, sp_t)) != 6 - cf_i) { sp_bad = sp_bad + 1; }
+    var sp_n = cf_calls;
+    var sp_k = 1;
+    while (sp_k <= sp_n) {
+        cf_track(sp_k);
+        if (cf_split(cf_i, sp_t) != 0) { sp_bad = sp_bad + 1; }
+        sp_k = sp_k + 1;
+    }
+    cf_i = cf_i + 1;
+}
+assert_eq(sp_bad, 0, "toml: array_parse_a and inline_parse_a, each request refused alone, are 0");
+
+# The decoded copy goes back when the Str over it is refused; nothing else held it.
+cf_track(2);
+assert_eq(bayan_toml_unescape_a(CF_LA, str_from("a\\n")), 0, "toml: unescape_a, its Str refused, is 0");
+assert_eq(cf_nlive, 0, "toml: and its buffer went back");
+cf_track(2);
+assert_eq(bayan_toml_escape_a(CF_LA, str_from("a\n")), 0, "toml: escape_a, its Str refused, is 0");
+assert_eq(cf_nlive, 0, "toml: and its buffer went back");
+
+test_group("toml tree: the parse's scratch goes back, on every path (1.11.3)");
+# The blocks the tree v is made of: a cell; for a string its Str and bytes; for an array or a
+# table its vec and the vec's buffer; for each pair the pair, the key's Str and the key's bytes.
+fn cf_blocks(v): i64 {
+    var t = bayan_json_v_tag(v);
+    var n = 1;
+    var i = 0;
+    if (t == JTAG_STR) { return 3; }
+    if (t == JTAG_ARR) {
+        n = 3;
+        while (i < bayan_json_v_arr_len(v)) { n = n + cf_blocks(bayan_json_v_arr_get(v, i)); i = i + 1; }
+    }
+    if (t == JTAG_OBJ) {
+        n = 3;
+        while (i < bayan_json_v_obj_len(v)) { n = n + 3 + cf_blocks(bayan_json_v_obj_val(v, i)); i = i + 1; }
+    }
+    return n;
+}
+# A key of 20 parts grows the parts vec and, with 19 tables opened, the pending one; 60 keys grow
+# the index twice. No key names a table twice, so every block the
+# tree does not hold is scratch.
+cf_new();
+cf_i = 0;
+while (cf_i < 19) { cf_put("p."); cf_i = cf_i + 1; }
+cf_put("q = 1.5\n");
+cf_i = 0;
+while (cf_i < 60) {
+    if (cf_i % 10 == 0) { cf_put("[t"); cf_put2(cf_i); cf_put("]\n"); }
+    cf_put("k"); cf_put2(cf_i); cf_put(" = [1e3, 'x', 1979-05-27, {y = true}]\n");
+    cf_i = cf_i + 1;
+}
+var sc_ok = cf_len;
+cf_put("= 1\n");
+cf_track(0);
+var sc_v = bayan_toml_v_parse_buf_a(CF_LA, cf_doc, sc_ok);
+var sc_n = cf_calls;
+assert_neq(sc_v, 0, "toml tree: the document parses");
+assert_eq(cf_nlive, cf_blocks(sc_v), "toml tree: what is left is the tree (the index and two vecs were too)");
+var sc_live = cf_nlive;
+cf_track(0);
+assert_eq(bayan_toml_v_parse_buf_a(CF_LA, cf_doc, cf_len), 0, "toml tree: the same with a bad last line is refused");
+assert_eq(cf_nlive, sc_live, "toml tree: and gives back as much");
+# The arena sweep in tests/bayan.tcyr frees nothing, so it cannot see a block given back twice.
+var sc_bad = 0;
+cf_i = 1;
+while (cf_i <= sc_n) {
+    cf_track(cf_i);
+    if (bayan_toml_v_parse_buf_a(CF_LA, cf_doc, sc_ok) != 0) { sc_bad = sc_bad + 1; }
+    elif (streq(bayan_toml_v_last_error(), "out of memory") == 0) { sc_bad = sc_bad + 1; }
+    elif (cf_wild != 0) { sc_bad = sc_bad + 1; }
+    cf_i = cf_i + 1;
+}
+assert_gt(sc_n, 1000, "toml tree: (over a thousand allocations)");
+assert_eq(sc_bad, 0, "toml tree: each refused alone is 0, out of memory, and no block given back twice");
+
+# The document tests/bayan.tcyr sweeps has no empty array, table, array of tables or document, where
+# a refused cell is written to at once, and no false, inf or nan.
+var CF_SMALL = "\x01a = []\n\x01a = {}\n\x01[[a]]\n\x01[a]\n\x01a = false\n\x01a = inf\n\x01a = -nan\n\x01a = true\n\x01a = 0x1\n\x01a = ''\n\x01a.b = 07:32:00\n\x01a = [{}, []]\n\x01a = {b = {}, c = []}\n";
+var sm_bad = 0;
+var sm_points = 0;
+cf_i = 0;
+while (cf_i < 14) {
+    cf_new();
+    cf_putf(CF_SMALL, cf_i);
+    cf_track(0);
+    if (bayan_toml_v_parse_buf_a(CF_LA, cf_doc, cf_len) == 0) { sm_bad = sm_bad + 1; }
+    var sm_n = cf_calls;
+    var sm_k = 1;
+    while (sm_k <= sm_n) {
+        cf_track(sm_k);
+        if (bayan_toml_v_parse_buf_a(CF_LA, cf_doc, cf_len) != 0) { sm_bad = sm_bad + 1; }
+        elif (streq(bayan_toml_v_last_error(), "out of memory") == 0) { sm_bad = sm_bad + 1; }
+        sm_points = sm_points + 1;
+        sm_k = sm_k + 1;
+    }
+    cf_i = cf_i + 1;
+}
+assert_eq(sm_bad, 0, "toml tree: the smallest documents, each allocation refused alone, are out of memory");
+assert_gt(sm_points, 150, "toml tree: (over a hundred and fifty points)");
+
+test_group("toml tree: a length or a number no parse can answer for is refused (1.11.3)");
+assert_eq(bayan_toml_v_parse_buf("a = 1\n", 0 - 5), 0, "toml tree: a negative length (read as the empty document)");
+assert_eq(streq(bayan_toml_v_last_error(), "negative length"), 1, "toml tree: (says so)");
+assert_neq(bayan_toml_v_parse_buf("", 0), 0, "toml tree: the empty document still parses");
+assert_eq(bayan_toml_v_parse_buf(0, 4), 0, "toml tree: a null buffer with a length is refused");
+assert_eq(streq(bayan_toml_v_last_error(), "null source"), 1, "toml tree: (as a null source)");
+
+# `x = <head><zeros times 0><tail>`, its value's bits, or -1 when refused.
+var cf_big = alloc(1 << 21);
+fn cf_zeros(head: cstring, zeros, tail: cstring): i64 {
+    var n = strlen(head);
+    memcpy(cf_big, head, n);
+    memset(cf_big + n, 48, zeros);
+    memcpy(cf_big + n + zeros, tail, strlen(tail));
+    var v = bayan_toml_v_parse_buf(cf_big, n + zeros + strlen(tail));
+    if (v == 0) { return 0 - 1; }
+    return bayan_json_v_float(bayan_json_v_obj_get_by_cstr(v, "x"));
+}
+const CF_ONE = 0x3FF0000000000000;
+const CF_INF = 0x7FF0000000000000;
+assert_eq(cf_zeros("x = 0.", 1000000, "1e1000001\n"), 0 - 1, "toml tree: 1.0 in a megabyte, read as 0, is refused");
+assert_eq(streq(bayan_toml_v_last_error(), "float out of range"), 1, "toml tree: (as a float out of range)");
+assert_eq(bayan_toml_v_last_error_pos(), 4, "toml tree: (at the number)");
+assert_eq(cf_zeros("x = 1", 1000000, "e-1_000_000\n"), 0 - 1, "toml tree: and the one read as infinity");
+# Up to 65,536 bytes, or to an exponent of 999,999, the stdlib's answer is Python's.
+assert_eq(cf_zeros("x = 0.", 999998, "1e999999\n"), CF_ONE, "toml tree: an exponent of 999,999 is exact");
+assert_eq(cf_zeros("x = 0.", 65523, "1e1000000\n"), CF_INF, "toml tree: 65,534 bytes and 1e1000000 is infinity");
+assert_eq(cf_zeros("x = 1", 65520, "e-1000000\n"), 0, "toml tree: and e-1000000 zero");
+assert_eq(cf_zeros("x = 1.0e", 70000, "5\n"), 0x40F86A0000000000, "toml tree: an exponent's leading zeros do not count");
+assert_eq(cf_zeros("x = 1.0e", 70000, "1_0_0_0\n"), CF_INF, "toml tree: nor do its underscores");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

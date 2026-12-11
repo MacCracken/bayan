@@ -124,9 +124,14 @@ for bundle in dist/bayan.cyr dist/bayan-*.cyr; do
             fi
         done < "$deps"
     fi
-    echo "include \"${bundle}\"" >> "$src"
-    # The deprecation probe below compiles against this exact include preamble.
+    # The deprecation probe below compiles against this include preamble and the bundle as shipped.
     cp "$src" "$OUT/pre_${name}.cyr"
+    echo "include \"${bundle}\"" >> "$OUT/pre_${name}.cyr"
+    # THE SIDECAR MUST SUFFICE ON ITS OWN, so the bundle goes in without its own `# Requires`
+    # includes (1.11.3). From 1.5.12 every bundle opens with one include per leaf, and this build
+    # sees bayan's whole lib/, so the bundle fetched whatever the sidecar left out: the gate was
+    # green with every sidecar empty.
+    sed '/^include "lib\//d' "$bundle" >> "$src"
     cat >> "$src" <<'BODY'
 
 fn main(): i64 { return 0; }

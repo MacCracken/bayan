@@ -25,13 +25,51 @@
 # Requires: alloc.cyr, string.cyr, vec.cyr, str.cyr
 #
 # A REFUSED ALLOCATION IS 0 (1.7.1). Each public function returns 0 when an
-# allocation is refused, and every allocation goes through default_alloc()
-# (the global bump allocator, as before), so tests/bayan.tcyr can refuse each
-# allocation point alone. Until 1.7.1 a refusal gave a different wrong answer
+# allocation is refused, so tests/bayan.tcyr can refuse each allocation point
+# alone. Until 1.7.1 a refusal gave a different wrong answer
 # in each place: bayan_csv_parse_line returned the fields it had so far (a
 # short row), bayan_csv_escape stored through address 0, bayan_csv_write_line
 # passed a refused escape's 0 to strlen, and a refused growth of either
 # function's vec ended the process (the default vec_push does).
+#
+# WHERE THE BYTES GO (1.11.3). Each function has an `_a` form that takes the
+# Allocator first: the answer comes from `a`, the scratch goes back to it, and so
+# does everything taken when the call is refused. (One stdlib exception: vec_new_a
+# keeps its 24-byte header when the vec's own buffer is refused.) The original
+# names are the `_a` forms on default_alloc(), the global bump heap, which keeps
+# every byte for the life of the process: until 1.11.3 there was no other form, so
+# a reader of a million-line file kept every line it had parsed.
+
+# Push x onto v through `a`, giving back the buffer a growth leaves behind (vec_push_a
+# keeps it). -1 when the growth is refused, v as it was.
+fn _csv_push_a(a, v, x): i64 {
+    var old = load64(v);
+    if (vec_push_a(a, v, x) < 0) { return 0 - 1; }
+    if (load64(v) != old) { free_via(a, old); }
+    return 0;
+}
+
+# 1 when bayan_csv_escape_a made `e`, 0 when it returned the caller's field: what it makes begins
+# with a quote, and a field it returns as it is holds none.
+fn _csv_escaped(e): i64 {
+    if (load8(e) == 34) { return 1; }
+    return 0;
+}
+
+# Give back the vec `v` and its C strings: all of them, or with `escapes` 1 the ones that
+# bayan_csv_escape_a made, the others being the caller's.
+fn _csv_drop_a(a, v, escapes): i64 {
+    var n = vec_len(v);
+    var i = 0;
+    while (i < n) {
+        var p = vec_get(v, i);
+        if (escapes == 0 || _csv_escaped(p) == 1) { free_via(a, p); }
+        i = i + 1;
+    }
+    free_via(a, load64(v));
+    free_via(a, v);
+    return 0;
+}
 
 # Parse a CSV line into a vec of field strings (C strings).
 # Handles quoted fields, escaped quotes (""), and commas within quotes.
@@ -49,11 +87,26 @@
 # quadratic in memory for a line of many short fields, trading an overflow for
 # a memory-exhaustion DoS.
 fn bayan_csv_parse_line(line): i64 {
-    var fields = vec_new();
+    return bayan_csv_parse_line_a(default_alloc(), line);
+}
+
+# bayan_csv_parse_line through the Allocator `a` (1.11.3): the vec and each field's C string come
+# from `a`. 0 when `a` refuses a request, what the call took given back.
+fn bayan_csv_parse_line_a(a, line): i64 {
+    var fields = vec_new_a(a);
     if (fields == 0) { return 0; }
+    var scratch = alloc_via(a, strlen(line) + 1);
+    if (scratch == 0) { _csv_drop_a(a, fields, 0); return 0; }
+    var ok = _csv_fields(a, line, fields, scratch);
+    free_via(a, scratch);
+    if (ok < 0) { _csv_drop_a(a, fields, 0); return 0; }
+    return fields;
+}
+
+# Push each field of `line` onto `fields`: 0, or -1 when an allocation is refused. `scratch` holds
+# strlen(line) + 1 bytes.
+fn _csv_fields(a, line, fields, scratch): i64 {
     var len = strlen(line);
-    var scratch = alloc_via(default_alloc(), len + 1);
-    if (scratch == 0) { return 0; }
     # The RFC 4180 grammar as Python's reader runs it (1.7.0). state:
     #   0 at the start of a field   1 in an unquoted field
     #   2 inside quotes             3 just after a quote inside quotes
@@ -68,7 +121,7 @@ fn bayan_csv_parse_line(line): i64 {
             if (c == 34) { state = 3; }
             else { store8(scratch + fi, c); fi = fi + 1; }
         } elif (c == 44) {
-            if (_csv_push_field(fields, scratch, fi) < 0) { return 0; }
+            if (_csv_push_field(a, fields, scratch, fi) < 0) { return 0 - 1; }
             fi = 0;
             state = 0;
         } elif ((c == 13 || c == 10) && _csv_is_terminator(line, len, pos) == 1) {
@@ -87,9 +140,9 @@ fn bayan_csv_parse_line(line): i64 {
     # The last field. A record that ends in a comma ends in an empty field
     # (`a,` is a and ""), and a line with no field at all is a record of none.
     if (state != 0 || vec_len(fields) > 0) {
-        if (_csv_push_field(fields, scratch, fi) < 0) { return 0; }
+        if (_csv_push_field(a, fields, scratch, fi) < 0) { return 0 - 1; }
     }
-    return fields;
+    return 0;
 }
 
 # 1 when the CR or LF at line[pos] is the line's terminator: the last byte, or
@@ -103,12 +156,12 @@ fn _csv_is_terminator(line, len, pos): i64 {
 # Copy scratch[0..n) out at its exact length and push it. -1 when the copy or
 # the vec's growth is refused. `scratch` is shared by every field, so it cannot
 # be pushed directly: the next field would overwrite it.
-fn _csv_push_field(fields, scratch, n): i64 {
-    var out = alloc_via(default_alloc(), n + 1);
+fn _csv_push_field(a, fields, scratch, n): i64 {
+    var out = alloc_via(a, n + 1);
     if (out == 0) { return 0 - 1; }
     memcpy(out, scratch, n);
     store8(out + n, 0);
-    if (vec_push_a(default_alloc(), fields, out) < 0) { return 0 - 1; }
+    if (_csv_push_a(a, fields, out) < 0) { free_via(a, out); return 0 - 1; }
     return 0;
 }
 
@@ -116,6 +169,12 @@ fn _csv_push_field(fields, scratch, n): i64 {
 # comma, a quote, a CR or an LF (QUOTE_MINIMAL). A CR did not trigger quoting
 # until 1.7.0, so a field holding one came back from a reader as a line break.
 fn bayan_csv_escape(field): i64 {
+    return bayan_csv_escape_a(default_alloc(), field);
+}
+
+# bayan_csv_escape through the Allocator `a` (1.11.3). A field that needs no quotes is returned as it
+# is, nothing allocated, so a caller that frees the answer compares it with `field` first.
+fn bayan_csv_escape_a(a, field): i64 {
     var len = strlen(field);
     var needs_quote = 0;
     var i = 0;
@@ -129,7 +188,7 @@ fn bayan_csv_escape(field): i64 {
     }
     if (needs_quote == 0) { return field; }
     # Quote and escape internal quotes
-    var out = alloc_via(default_alloc(), len * 2 + 3);
+    var out = alloc_via(a, len * 2 + 3);
     if (out == 0) { return 0; }
     var oi = 0;
     store8(out + oi, 34); oi = oi + 1;
@@ -151,6 +210,12 @@ fn bayan_csv_escape(field): i64 {
 # writer does: written bare it would be an empty line, which reads back as a
 # record of no fields.
 fn bayan_csv_write_line(fields): i64 {
+    return bayan_csv_write_line_a(default_alloc(), fields);
+}
+
+# bayan_csv_write_line through the Allocator `a` (1.11.3): only the record stays with the caller, the
+# escaped copies go back.
+fn bayan_csv_write_line_a(a, fields): i64 {
     # SIZING (fixed in 1.5.1 — the write side of the same overflow). This used
     # a fixed `alloc(4096)` and memcpy'd every escaped field into it with no
     # bound, so any row totalling more than 4,095 bytes wrote past the block.
@@ -161,27 +226,31 @@ fn bayan_csv_write_line(fields): i64 {
     var n = vec_len(fields);
     if (n == 1) {
         if (strlen(vec_get(fields, 0)) == 0) {
-            var lone = alloc_via(default_alloc(), 5);
+            var lone = alloc_via(a, 5);
             if (lone == 0) { return 0; }
             memcpy(lone, "\"\"\r\n", 4);
             store8(lone + 4, 0);
             return lone;
         }
     }
-    var esc = vec_new();
+    var esc = vec_new_a(a);
     if (esc == 0) { return 0; }
     var total = 0;
     var i = 0;
     while (i < n) {
-        var e = bayan_csv_escape(vec_get(fields, i));
-        if (e == 0) { return 0; }
-        if (vec_push_a(default_alloc(), esc, e) < 0) { return 0; }
+        var e = bayan_csv_escape_a(a, vec_get(fields, i));
+        if (e == 0) { _csv_drop_a(a, esc, 1); return 0; }
+        if (_csv_push_a(a, esc, e) < 0) {
+            if (_csv_escaped(e) == 1) { free_via(a, e); }
+            _csv_drop_a(a, esc, 1);
+            return 0;
+        }
         total = total + strlen(e);
         if (i > 0) { total = total + 1; }        # the separating comma
         i = i + 1;
     }
-    var buf = alloc_via(default_alloc(), total + 3);   # + CRLF + NUL
-    if (buf == 0) { return 0; }
+    var buf = alloc_via(a, total + 3);           # + CRLF + NUL
+    if (buf == 0) { _csv_drop_a(a, esc, 1); return 0; }
     var pos = 0;
     i = 0;
     while (i < n) {
@@ -190,8 +259,11 @@ fn bayan_csv_write_line(fields): i64 {
         var elen = strlen(escaped);
         memcpy(buf + pos, escaped, elen);
         pos = pos + elen;
+        if (load8(escaped) == 34) { free_via(a, escaped); }        # _csv_escaped
         i = i + 1;
     }
+    free_via(a, load64(esc));
+    free_via(a, esc);
     store8(buf + pos, 13); pos = pos + 1;
     store8(buf + pos, 10); pos = pos + 1;
     store8(buf + pos, 0);

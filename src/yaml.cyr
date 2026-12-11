@@ -20,11 +20,15 @@
 #     of 1.8.0 (double quotes take YAML 1.2's escapes, single quotes `''`;
 #     see _yp_unquote; until then the body was verbatim), plain strings
 #   - `#` comments (full-line or trailing, quote-aware) and blank lines.
-#     A quote char opens a quoted region only at a token boundary (content
-#     start, or after space / tab / `[` / `,`) — mid-word quotes (O'Brien,
-#     5" nail) are literal text, in comment stripping and key splitting both
+#     A quote char opens a quoted region only where a value or a key begins
+#     (1.11.3: content start, after a `- ` indicator or the key's `: `, and in
+#     a flow sequence after `[` or `,`; see _yp_scan). Inside a plain scalar it
+#     is text, after a space too: O'Brien, 5" nail, rock 'n roll
 #   - one leading `---` document-start and one `...` document-end marker
-#     (each on its own line)
+#     (each on its own line, at column 0; an indented one is text, 1.11.3)
+#   - lines ending in LF, CR LF or a lone CR, the three breaks of YAML 1.2
+#     section 5.4 (the lone CR from 1.11.3: `a: 1<CR>b: 2` was one entry whose
+#     value held the CR)
 #   - a single-line top-level scalar or flow-sequence document; an empty
 #     document is JTAG_NULL; a leading UTF-8 BOM is skipped
 #
@@ -32,6 +36,10 @@
 #   - anchors/aliases (`&a` / `*a`), tags (`!` / `!!type`) — in value AND
 #     key position
 #   - block scalars (`|` / `>`); plain values led by `- ` or `? ` indicators
+#   - a plain key, value or element that YAML does not allow (1.11.3; each was
+#     read as a string): one led by `,` `[` `]` `}` `%` `@` a backquote or `#`,
+#     or by `-` or `:` alone or before a blank; a value holding `: ` or ending in
+#     `:` (`title: Foo: bar`); `[` `{` or `}` inside a flow element (`[a[b]`)
 #   - flow mappings (`{k: v}`) and implicit flow-mapping entries (`[a: b]`)
 #   - a second `---` (multi-document streams), content ON a `---`/`...`
 #     marker line, content (or a second `...`) after `...`
@@ -39,8 +47,13 @@
 #   - empty flow-sequence elements (`[,]` / `[a,,b]`; trailing comma is ok)
 #   - tabs in indentation; unterminated flow sequences; unterminated or
 #     malformed quoted scalars (content past the close quote)
-#
-# Out of subset entirely (not detected): lone-CR (classic Mac) line endings.
+#   - bytes that are not YAML text (1.11.3; they were copied into the tree, whose
+#     JSON bayan's own parser then refused): invalid UTF-8 and raw control bytes
+#     below 0x20 but TAB, LF and CR, anywhere, comments included; and outside
+#     quotes DEL, U+0080..U+009F but U+0085, U+FFFE and U+FFFF, which YAML 1.2
+#     section 5.1 leaves out of a document but makes a quoted scalar keep, so
+#     that every JSON string is one. A UTF-16 document is refused by this rule
+#   - a negative length
 #
 # Reentrancy + bounds: keys off the json module's per-call parser state
 # (`_JP_STATE_SIZE` = 48 bytes — the same struct, so a caller reserves via
@@ -51,12 +64,20 @@
 #
 # Strings share the source buffer (no copy) like the toml parser — the
 # source must outlive the returned tree. A quoted scalar that decodes (an
-# escape, or `''`) is the exception from 1.8.0: its text is a new allocation. Node allocation flows through
-# default_alloc(), matching the JSON value parser.
+# escape, or `''`) is the exception from 1.8.0: its text is a new allocation.
+#
+# ALLOCATION (1.11.3). The tree comes from the Allocator given to an `_a` entry,
+# or default_alloc(), as json's does; the line records and key sets a parse needs
+# go back to it. Every request is checked: a refused one ends the parse with 0 and
+# "out of memory ..." in the error, and a parse that returns 0, for any reason,
+# gives back the tree it had built. Until 1.11.3 almost no result was looked
+# at: refusing one request could drop a key or turn a number into a string in a tree
+# returned as a success, fault, end the process, or answer 0 with no message.
 #
 # NOTE (single-pass bundle order): this module references json.cyr internals
-# (_jp_state_init / _jp_set_err / _jp_parse_number / constructors), so it
-# must appear AFTER src/json.cyr in `[lib].modules` and in include lists.
+# (_jp_state_init / _jp_set_err / _jp_read_number / constructors / the key
+# set), so it must appear AFTER src/json.cyr in `[lib].modules` and in include
+# lists.
 
 # === Legacy last-error slots (mirror of the json module's convention) ===
 
@@ -64,8 +85,9 @@ var _yaml_err_msg = 0;
 var _yaml_err_pos = 0;
 
 # Return the last yaml parse error message (cstr) — set on bayan_yaml_parse*
-# failure via the globals-compat entries. Concurrent callers use the ctx path
-# and bayan_yaml_state_error() instead.
+# failure via the globals-compat entries, and by a frontmatter split that returns
+# 0 (1.11.3). Concurrent callers use the ctx path and bayan_yaml_state_error()
+# instead.
 fn bayan_yaml_last_error(): i64 {
     if (_yaml_err_msg == 0) { return ""; }
     return _yaml_err_msg;
@@ -113,26 +135,26 @@ fn _yp_trim_end(ptr, len): i64 {
     return n;
 }
 
-# True if a quote char at index j of the content starting at `start` sits at
-# a token boundary — content start, or after space / tab / `[` / `,`. Only
-# there does it OPEN a quoted region; mid-word quotes (O'Brien, 5" nail) are
-# literal text. Shared by the comment stripper and the key splitter so both
-# agree on what is quoted.
-fn _yp_quote_opens_at(ptr, start, j): i64 {
-    if (j == start) { return 1; }
-    var pc = load8(ptr + j - 1);
-    if (pc == 32 || pc == 9 || pc == 91 || pc == 44) { return 1; }
+# 1 for a space or a tab, YAML's two blanks.
+fn _yp_blank(c): i64 {
+    if (c == 32 || c == 9) { return 1; }
     return 0;
+}
+
+# 1 when ptr[i] is a blank or past the end of ptr[0..len).
+fn _yp_blank_at(ptr, len, i): i64 {
+    if (i >= len) { return 1; }
+    return _yp_blank(load8(ptr + i));
 }
 
 # The index of the quote that closes the quoted region opened by the quote at
 # ptr[j], within ptr[0..len), or -1 when the line ends first (1.8.0). In double
 # quotes a backslash escapes the byte after it, so `\"` does not close; in
-# single quotes `''` is one escaped quote. Every scan that tracks quotes (the
-# comment stripper, the key's colon, a scalar, a flow element, a key) follows
-# this rule, so all of them agree on where a quoted region ends. To 1.7.1 each
-# took the first quote character as the close: `"x\" # y"` lost ` # y"` as a
-# comment, and `"say \"hi\""` and `'it''s'` were refused as malformed.
+# single quotes `''` is one escaped quote. Every scan that tracks quotes (_yp_scan,
+# a scalar, a flow element, a key) calls this, so all of them agree on where a
+# quoted region ends. To 1.7.1 each took the first quote character as the close:
+# `"x\" # y"` lost ` # y"` as a comment, and `"say \"hi\""` and `'it''s'` were
+# refused as malformed.
 fn _yp_qend(ptr, len, j): i64 {
     var q = load8(ptr + j);
     var k = j + 1;
@@ -146,6 +168,92 @@ fn _yp_qend(ptr, len, j): i64 {
         else { k = k + 1; }
     }
     return 0 - 1;
+}
+
+# What _yp_scan looks for: the comment that ends a line's content, the colon that
+# ends its key, or a character YAML allows only inside quotes.
+const _YP_COMMENT = 0;
+const _YP_COLON = 1;
+const _YP_RAW = 2;
+
+# Scan a line's content, ptr[0..len), for the first byte outside quotes that is
+#   _YP_COMMENT  a `#` at the start or after a blank
+#   _YP_COLON    a `:` before a blank or the end
+#   _YP_RAW      a character _yp_unprintable refuses
+# and return its index, or -1.
+#
+# WHERE A QUOTE OPENS (1.11.3). Only where a key, a value or a flow element can
+# begin (`tok`): at the start, after a `- ` indicator, after the key's colon, and
+# after the `[` or a `,` of a flow sequence that itself began at such a place. A
+# quote anywhere else is inside a plain scalar, which ends only at `: ` or ` #`
+# (YAML 1.2 section 7.3.3), so it is text. Until 1.11.3 any space, tab, `[` or `,`
+# before it opened a region, so `genre: rock 'n roll # x` kept its comment and
+# `foo 'bar: baz` was a string and not a mapping, both reported as success.
+#
+# One scan answers the three questions, so they cannot disagree on what is quoted,
+# and it goes forward once, so a line of quotes costs its length.
+fn _yp_scan(ptr, len, what): i64 {
+    var tok = 1;
+    var flow = 0;           # 1 once a flow sequence has begun: it is the rest of the line
+    var i = 0;
+    while (i < len) {
+        var c = load8(ptr + i);
+        if (c > 93 || (c > 58 && c < 91) || (c > 45 && c < 58)) {
+            # Most text: a byte no rule below names, so first and cheap.
+            if (c > 126 && what == _YP_RAW) {
+                if (_yp_unprintable(ptr + i) == 1) { return i; }
+            }
+            tok = 0;
+        }
+        elif (c == 32 || c == 9) { }                    # tok stays
+        elif (c == 58) {
+            if (_yp_blank_at(ptr, len, i + 1) == 1) {
+                if (what == _YP_COLON) { return i; }
+                tok = 1;
+            }
+            else { tok = 0; }
+        }
+        elif (c == 34 || c == 39) {
+            if (tok == 1) {
+                i = _yp_qend(ptr, len, i);
+                if (i < 0) { return 0 - 1; }            # unterminated: the rest is inside
+            }
+            tok = 0;
+        }
+        elif (c == 35) {
+            if (what == _YP_COMMENT) {
+                if (i == 0) { return 0; }
+                if (_yp_blank(load8(ptr + i - 1)) == 1) { return i; }
+            }
+            tok = 0;
+        }
+        elif (c == 45) {
+            if (_yp_blank_at(ptr, len, i + 1) == 0) { tok = 0; }
+        }
+        elif (c == 91) {
+            if (tok == 1) { flow = 1; }
+        }
+        elif (c == 44) { tok = flow; }
+        else { tok = 0; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# 1 when the character of valid UTF-8 text at p, no C0 control, is one YAML 1.2
+# leaves out of c-printable: DEL, U+0080..U+009F but U+0085 (NEL), U+FFFE and
+# U+FFFF. 0 for a byte inside a character.
+fn _yp_unprintable(p): i64 {
+    var c = load8(p);
+    if (c == 127) { return 1; }
+    if (c == 0xC2) {
+        var c1 = load8(p + 1);
+        if (c1 < 0xA0 && c1 != 0x85) { return 1; }
+    }
+    if (c == 0xEF) {
+        if (load8(p + 1) == 0xBF && load8(p + 2) >= 0xBE) { return 1; }
+    }
+    return 0;
 }
 
 # The code point a simple double-quoted escape `\c` stands for, or -1 when `c`
@@ -198,7 +306,7 @@ fn _yp_hexd(c): i64 {
 # strings are UTF-8 bytes, so there is nothing faithful to return.
 #
 # A body with nothing to decode keeps sharing the source buffer, as before.
-fn _yp_unquote(ps, ptr, n, q, off): i64 {
+fn _yp_unquote(a, ps, ptr, n, q, off): i64 {
     var dec = 0;
     var i = 0;
     while (i < n) {
@@ -207,18 +315,31 @@ fn _yp_unquote(ps, ptr, n, q, off): i64 {
         else { i = i + 1; }
     }
     if (dec == 0) {
-        var same = str_new(ptr, n);
+        var same = str_new_a(a, ptr, n);
         if (same == 0) { _jp_set_err(ps, "out of memory in quoted scalar", off); }
         return same;
     }
     # \L and \P are two bytes that become three, the largest growth.
-    var out = alloc_via(default_alloc(), n + n / 2 + 4);
+    var out = alloc_via(a, n + n / 2 + 4);
     if (out == 0) {
         _jp_set_err(ps, "out of memory in quoted scalar", off);
         return 0;
     }
+    var o = _yp_decode(ps, ptr, n, q, off, out);
+    if (o < 0) { free_via(a, out); return 0; }
+    var s = str_new_a(a, out, o);
+    if (s == 0) {
+        _jp_set_err(ps, "out of memory in quoted scalar", off);
+        free_via(a, out);
+    }
+    return s;
+}
+
+# Decode the body ptr[0..n) into `out`, as _yp_unquote says: the bytes written, or
+# -1 with the error set.
+fn _yp_decode(ps, ptr, n, q, off, out): i64 {
     var o = 0;
-    i = 0;
+    var i = 0;
     while (i < n) {
         var c = load8(ptr + i);
         if (q == 39) {
@@ -233,7 +354,7 @@ fn _yp_unquote(ps, ptr, n, q, off): i64 {
         } else {
             if (i + 1 >= n) {
                 _jp_set_err(ps, "unterminated escape in double-quoted scalar", off + i);
-                return 0;
+                return 0 - 1;
             }
             var e = load8(ptr + i + 1);
             var cp = _yp_escape_cp(e);
@@ -245,11 +366,11 @@ fn _yp_unquote(ps, ptr, n, q, off): i64 {
                 if (e == 85)  { digits = 8; }  # \U
                 if (digits == 0) {
                     _jp_set_err(ps, "unknown escape in double-quoted scalar", off + i);
-                    return 0;
+                    return 0 - 1;
                 }
                 if (i + 2 + digits > n) {
                     _jp_set_err(ps, "short hex escape in double-quoted scalar", off + i);
-                    return 0;
+                    return 0 - 1;
                 }
                 cp = 0;
                 var d = 0;
@@ -257,18 +378,18 @@ fn _yp_unquote(ps, ptr, n, q, off): i64 {
                     var h = _yp_hexd(load8(ptr + i + 2 + d));
                     if (h < 0) {
                         _jp_set_err(ps, "bad hex escape in double-quoted scalar", off + i);
-                        return 0;
+                        return 0 - 1;
                     }
                     cp = (cp << 4) | h;
                     d = d + 1;
                 }
                 if (cp > 1114111) {
                     _jp_set_err(ps, "escape past U+10FFFF in double-quoted scalar", off + i);
-                    return 0;
+                    return 0 - 1;
                 }
                 if (cp >= 55296 && cp <= 57343) {
                     _jp_set_err(ps, "surrogate escape (no UTF-8 form) in double-quoted scalar", off + i);
-                    return 0;
+                    return 0 - 1;
                 }
                 used = 2 + digits;
             }
@@ -276,9 +397,7 @@ fn _yp_unquote(ps, ptr, n, q, off): i64 {
             i = i + used;
         }
     }
-    var s = str_new(out, o);
-    if (s == 0) { _jp_set_err(ps, "out of memory in quoted scalar", off); }
-    return s;
+    return o;
 }
 
 # === Line records ===
@@ -290,10 +409,113 @@ fn _yp_unquote(ps, ptr, n, q, off): i64 {
 #   +24  indent  i64   leading-space count (the line's column)
 # Blank lines, comment-only lines, and document markers never produce records.
 
+# Push x onto v through `a`, giving back the buffer a growth leaves behind (vec_push_a
+# keeps it). -1 when the growth is refused, v as it was.
+fn _yp_push(a, v, x): i64 {
+    var old = load64(v);
+    if (vec_push_a(a, v, x) < 0) { return 0 - 1; }
+    if (load64(v) != old) { free_via(a, old); }
+    return 0;
+}
+
+# Give a vec of line records back, records included.
+fn _yp_free_lines(a, lines): i64 {
+    var n = vec_len(lines);
+    var i = 0;
+    while (i < n) { free_via(a, vec_get(lines, i)); i = i + 1; }
+    free_via(a, load64(lines));
+    free_via(a, lines);
+    return 0;
+}
+
+# The index of the first byte at or after buf[i] that is below 0x20 or above 0x7E,
+# or len, eight bytes at a time. Once no byte of the word has its top bit, taking
+# 0x20 from each sets one exactly when some byte is below 0x20, and taking 1 from
+# each of w ^ 0x7F..7F exactly when some byte is 0x7F (json's _jp_plain_run has the
+# same arithmetic). The word that stops the loop is finished a byte at a time.
+fn _yp_text_run(buf, len, i): i64 {
+    var ones = 0x0101010101010101;
+    var high = 0x8080808080808080;
+    var lows = ones * 32;
+    var dels = ones * 127;
+    while (i + 8 <= len) {
+        var w = load64(buf + i);
+        if ((w & high) != 0) { break; }
+        if (((w - lows) & high) != 0) { break; }
+        if ((((w ^ dels) - ones) & high) != 0) { break; }
+        i = i + 8;
+    }
+    while (i < len) {
+        var c = load8(buf + i);
+        if (c < 32 || c > 126) { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+# The end of the line that starts at buf[pos]: the index of its LF or CR, or len.
+# The bytes passed over are checked (1.11.3): a raw control byte but TAB, or a byte
+# that is not part of a UTF-8 sequence, is refused at its offset with -1. *raw is
+# set when the line holds a character only a quoted scalar may hold.
+fn _yp_line_end(ps, buf, len, pos, raw): i64 {
+    var i = pos;
+    while (1 == 1) {
+        i = _yp_text_run(buf, len, i);
+        if (i >= len) { return len; }
+        var c = load8(buf + i);
+        # Most characters past ASCII, checked where they stand: a two-byte one from U+00C0, or a
+        # three-byte one led by E1..EC or EE. None of them is unprintable, and each lead takes any
+        # two continuation bytes. A call a character made Cyrillic or CJK text parse at half speed.
+        while (c > 0xC2 && c < 0xEF && c != 0xE0 && c != 0xED && i + 3 < len) {
+            if ((load8(buf + i + 1) & 0xC0) != 0x80) { break; }
+            if (c < 0xE0) { i = i + 2; }
+            else {
+                if ((load8(buf + i + 2) & 0xC0) != 0x80) { break; }
+                i = i + 3;
+            }
+            c = load8(buf + i);
+        }
+        if (c > 31 && c < 127) { continue; }
+        if (c == 10 || c == 13) { return i; }
+        if (c == 9) { i = i + 1; }
+        elif (c < 32) {
+            _jp_set_err(ps, "control character", i);
+            return 0 - 1;
+        }
+        else {
+            var n = 1;
+            if (c > 127) {
+                n = _jp_utf8_len(buf, len, i);
+                if (n == 0) {
+                    _jp_set_err(ps, "invalid UTF-8", i);
+                    return 0 - 1;
+                }
+            }
+            if (_yp_unprintable(buf + i) == 1) { store64(raw, 1); }
+            i = i + n;
+        }
+    }
+    return len;
+}
+
 # Scan (buf,len) into line records. Returns the vec, or 0 with the error set
-# in ps (tab indentation, multi-document, content after `...`).
-fn _yp_scan_lines(ps, buf, len): i64 {
-    var lines = vec_new();
+# in ps (a byte that is not text, tab indentation, multi-document, content after
+# `...`) and what was taken given back.
+fn _yp_scan_lines(a, ps, buf, len): i64 {
+    var lines = _jv_vec_a(a);                  # json's: a refused one keeps nothing
+    if (lines == 0) {
+        _jp_set_err(ps, "out of memory scanning lines", 0);
+        return 0;
+    }
+    if (_yp_read_lines(a, ps, buf, len, lines) != 0) {
+        _yp_free_lines(a, lines);
+        return 0;
+    }
+    return lines;
+}
+
+# Append the line records of (buf,len) to `lines`: 0, or -1 with the error set.
+fn _yp_read_lines(a, ps, buf, len, lines): i64 {
     var pos = 0;
     # skip a leading UTF-8 BOM so it can't be absorbed into the first key
     if (len >= 3 && load8(buf) == 239 && load8(buf + 1) == 187 && load8(buf + 2) == 191) {
@@ -303,84 +525,75 @@ fn _yp_scan_lines(ps, buf, len): i64 {
     var saw_content = 0;
     var ended = 0;
     while (pos < len) {
-        # -- line extent [pos, eol), next line at nxt --
-        var eol = pos;
-        while (eol < len && load8(buf + eol) != 10) { eol = eol + 1; }
+        # -- line extent [pos, eol), next line at nxt. A break is LF, CR LF or CR
+        #    (YAML 1.2 section 5.4; a lone CR was text until 1.11.3) --
+        var raw = 0;
+        var eol = _yp_line_end(ps, buf, len, pos, &raw);
+        if (eol < 0) { return 0 - 1; }
         var nxt = eol + 1;
-        if (eol > pos && load8(buf + eol - 1) == 13) { eol = eol - 1; }   # strip \r
+        if (nxt < len) {
+            if (load8(buf + eol) == 13 && load8(buf + nxt) == 10) { nxt = nxt + 1; }
+        }
         # -- indentation: spaces only --
         var i = pos;
         while (i < eol && load8(buf + i) == 32) { i = i + 1; }
         if (i < eol && load8(buf + i) == 9) {
             _jp_set_err(ps, "tab in yaml indentation", i);
-            return 0;
+            return 0 - 1;
         }
         var indent = i - pos;
-        # -- quote-aware comment strip: a `#` at content start, or preceded
-        #    by space/tab, outside quotes, cuts the line --
-        var q = 0;
-        var cend = eol;
-        var j = i;
-        while (j < eol) {
-            var c = load8(buf + j);
-            if (q == 0) {
-                if (c == 35) {
-                    var at_start = 0;
-                    if (j == i) { at_start = 1; }
-                    else {
-                        var pc = load8(buf + j - 1);
-                        if (pc == 32 || pc == 9) { at_start = 1; }
-                    }
-                    if (at_start == 1) { cend = j; j = eol; }
-                }
-                if (j < eol) {
-                    var c1 = load8(buf + j);
-                    if (c1 == 34 || c1 == 39) {
-                        if (_yp_quote_opens_at(buf, i, j) == 1) { q = c1; }
-                    }
-                }
-            }
-            else {
-                # _yp_qend's rule: `\x` in double quotes and `''` in single
-                # quotes do not close (1.8.0).
-                if (q == 34 && c == 92) { j = j + 1; }
-                elif (c == q) {
-                    if (q == 39 && j + 1 < eol && load8(buf + j + 1) == 39) { j = j + 1; }
-                    else { q = 0; }
-                }
-            }
-            j = j + 1;
+        # -- comment strip: a `#` at content start, or preceded by a blank,
+        #    outside quotes, cuts the line --
+        var clen = eol - i;
+        if (clen > 0) {
+            var cut = _yp_scan(buf + i, clen, _YP_COMMENT);
+            if (cut >= 0) { clen = cut; }
         }
-        var clen = _yp_trim_end(buf + i, cend - i);
+        if (raw == 1) {
+            # Outside quotes, the comment included, a character YAML's
+            # c-printable leaves out is refused.
+            var at = _yp_scan(buf + i, clen, _YP_RAW);
+            if (at < 0) {
+                at = clen;
+                while (i + at < eol && _yp_unprintable(buf + i + at) == 0) { at = at + 1; }
+            }
+            if (i + at < eol) {
+                _jp_set_err(ps, "character not allowed outside quotes", i + at);
+                return 0 - 1;
+            }
+        }
+        clen = _yp_trim_end(buf + i, clen);
         if (clen > 0) {
             # -- document markers (a marker line must carry NOTHING else:
-            #    "--- foo" would otherwise be silently folded into the tree) --
+            #    "--- foo" would otherwise be silently folded into the tree).
+            #    Only at column 0 (YAML 1.2 section 9.1.2): an indented one is
+            #    content, and dropping it lost `a:\n  ...`'s value (1.11.3) --
             var handled = 0;
-            if (clen >= 4) {
+            if (clen >= 4 && indent == 0) {
                 var m3 = load8(buf + i + 3);
                 if (m3 == 32 || m3 == 9) {
                     if (_yp_tok_is(buf + i, 3, "---") == 1) {
                         _jp_set_err(ps, "content on '---' marker line not supported", i);
-                        return 0;
+                        return 0 - 1;
                     }
                     if (_yp_tok_is(buf + i, 3, "...") == 1) {
                         _jp_set_err(ps, "content on '...' marker line not supported", i);
-                        return 0;
+                        return 0 - 1;
                     }
                 }
             }
-            if (_yp_tok_is(buf + i, clen, "---") == 1) {
-                if (saw_content == 0 && saw_doc_start == 0) { saw_doc_start = 1; handled = 1; }
-                else {
-                    _jp_set_err(ps, "multi-document yaml not supported", i);
-                    return 0;
+            if (clen == 3 && indent == 0) {
+                if (_yp_tok_is(buf + i, clen, "---") == 1) {
+                    if (saw_content == 0 && saw_doc_start == 0) { saw_doc_start = 1; handled = 1; }
+                    else {
+                        _jp_set_err(ps, "multi-document yaml not supported", i);
+                        return 0 - 1;
+                    }
                 }
-            }
-            if (handled == 0) {
-                if (_yp_tok_is(buf + i, clen, "...") == 1) {
+                elif (_yp_tok_is(buf + i, clen, "...") == 1) {
                     if (ended == 1) {
                         _jp_set_err(ps, "content after '...' document end", i);
-                        return 0;
+                        return 0 - 1;
                     }
                     ended = 1;
                     handled = 1;
@@ -389,28 +602,36 @@ fn _yp_scan_lines(ps, buf, len): i64 {
             if (handled == 0) {
                 if (ended == 1) {
                     _jp_set_err(ps, "content after '...' document end", i);
-                    return 0;
+                    return 0 - 1;
                 }
                 saw_content = 1;
-                var rec = alloc(32);
+                var rec = alloc_via(a, 32);
+                if (rec == 0) {
+                    _jp_set_err(ps, "out of memory scanning lines", i);
+                    return 0 - 1;
+                }
                 store64(rec,      i);
                 store64(rec + 8,  buf + i);
                 store64(rec + 16, clen);
                 store64(rec + 24, indent);
-                vec_push(lines, rec);
+                if (_yp_push(a, lines, rec) != 0) {
+                    free_via(a, rec);
+                    _jp_set_err(ps, "out of memory scanning lines", i);
+                    return 0 - 1;
+                }
             }
         }
         pos = nxt;
     }
-    return lines;
+    return 0;
 }
 
 # === Scalar typing ===
 
 # True if (ptr,len) is EXACTLY a strict-JSON-grammar number:
 #   -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
-# The shared _jp_parse_number scanner is laxer (digitless exponents, leading
-# zeros), so this gate keeps the module's "JSON-syntax numbers" contract:
+# The shared scanner was laxer (digitless exponents, leading zeros) when yaml
+# first used it, so this gate keeps the module's "JSON-syntax numbers" contract:
 # "01", "1.", "1e", "1e+" all fall back to plain strings.
 fn _yp_is_json_number(ptr, len): i64 {
     var i = 0;
@@ -459,25 +680,31 @@ fn _yp_is_json_number(ptr, len): i64 {
     return 0;
 }
 
-# Try (ptr,len) as a number. Returns an INT/FLOAT node, or 0 if the token is
-# not entirely a strict-JSON number (caller falls through to string). The
-# actual conversion reuses the json module's scanner so YAML and JSON type
-# accepted numbers identically.
-fn _yp_try_number(ptr, len): i64 {
+# Read (ptr,len) as a number: 1 with out+0 the JTAG_INT or JTAG_FLOAT and out+8 its
+# value, or 0 if the token is not entirely a strict-JSON number or is an integer
+# outside i64 (the caller makes it a string). The actual conversion reuses the json
+# module's scanner so YAML and JSON type accepted numbers identically.
+#
+# It builds no cell (1.11.3): it returned the node, so a refused cell's 0 read as
+# "not a number" and `port: 8080` came back as the string "8080".
+fn _yp_try_number(ptr, len, out): i64 {
     if (_yp_is_json_number(ptr, len) == 0) { return 0; }
     var nps[_JP_STATE_SIZE];
     _jp_state_init(&nps, ptr, len);
     # yaml keeps 1.11.1's number answers (json's are serde_json's from 1.11.2): an integer outside
     # i64 falls through to a string, `-0` is the integer 0, and no span is kept.
     store64(&nps + 40, _JP_OPT_YAML_NUMBERS << 48);
-    var v = _jp_parse_number(&nps);
-    if (v == 0) { return 0; }
+    if (_jp_read_number(&nps, out) == 0) { return 0; }
     if (load64(&nps + 16) != len) { return 0; }   # cannot happen post-gate; belt+braces
-    return v;
+    return 1;
 }
 
-# Reject out-of-subset value forms by leading byte: anchors/aliases, tags,
-# block scalars, flow mappings. Returns -1 with the error set, else 0.
+# Reject by leading byte what cannot be a plain scalar: out-of-subset forms
+# (anchors/aliases, tags, block scalars, flow mappings, `? ` keys), and from 1.11.3
+# every other indicator YAML does not let one start with (1.2 sections 5.3 and
+# 7.3.3). `len` runs past the token to the end of the line, so that the byte after a
+# one-byte token is seen: the `-` of `-: 1` is a key. Returns -1 with the error set,
+# else 0.
 fn _yp_reject_check(ps, ptr, len, off): i64 {
     if (len == 0) { return 0; }
     var c = load8(ptr);
@@ -516,26 +743,67 @@ fn _yp_reject_check(ps, ptr, len, off): i64 {
             return 0 - 1;
         }
     }
+    # , # ] } % @ and the backquote never start one (nor `[`, which no caller brings
+    # here); `-`, `:` and, above, `?` do before a character that is not a blank.
+    var bad = 0;
+    if (c == 44 || c == 35 || c == 93 || c == 125) { bad = 1; }
+    if (c == 37 || c == 64 || c == 96) { bad = 1; }
+    if (c == 45 && len == 1) { bad = 1; }
+    if (c == 58) {
+        if (len == 1) { bad = 1; }
+        elif (_yp_blank(load8(ptr + 1)) == 1) { bad = 1; }
+    }
+    if (bad == 1) {
+        _jp_set_err(ps, "a plain scalar cannot start with this character", off);
+        return 0 - 1;
+    }
     return 0;
 }
 
+# A cell a constructor returned, or the refusal recorded when it is 0.
+fn _yp_cell(ps, v, off): i64 {
+    if (v == 0) { _jp_set_err(ps, "out of memory building a value", off); }
+    return v;
+}
+
+# The string cell for the Str `s`, which goes back when the cell is refused.
+fn _yp_str_cell(a, ps, s, off): i64 {
+    var v = bayan_json_v_str_new_a(a, s);
+    if (v == 0) { _yp_drop_str(a, ps, s); }
+    return _yp_cell(ps, v, off);
+}
+
 # Type a PLAIN (unquoted, non-flow) scalar token: null/~/true/false, number,
-# else a string sharing the source buffer. (ptr,len) is already trimmed.
-fn _yp_plain_scalar(ptr, len): i64 {
-    if (len == 0)                          { return bayan_json_v_null(); }
-    if (_yp_tok_is(ptr, len, "null") == 1) { return bayan_json_v_null(); }
-    if (_yp_tok_is(ptr, len, "~") == 1)    { return bayan_json_v_null(); }
-    if (_yp_tok_is(ptr, len, "true") == 1) { return bayan_json_v_bool_new(1); }
-    if (_yp_tok_is(ptr, len, "false") == 1){ return bayan_json_v_bool_new(0); }
-    var num = _yp_try_number(ptr, len);
-    if (num != 0) { return num; }
-    return bayan_json_v_str_new(str_new(ptr, len));
+# else a string sharing the source buffer. (ptr,len) is already trimmed. 0 with
+# the error set when an allocation is refused.
+fn _yp_plain_scalar(a, ps, ptr, len, off): i64 {
+    if (len < 6) {              # no word below is longer
+        if (len == 0 || _yp_tok_is(ptr, len, "null") == 1 || _yp_tok_is(ptr, len, "~") == 1) {
+            return _yp_cell(ps, bayan_json_v_null_a(a), off);
+        }
+        if (_yp_tok_is(ptr, len, "true") == 1) {
+            return _yp_cell(ps, bayan_json_v_bool_new_a(a, 1), off);
+        }
+        if (_yp_tok_is(ptr, len, "false") == 1) {
+            return _yp_cell(ps, bayan_json_v_bool_new_a(a, 0), off);
+        }
+    }
+    var num: i64[2];
+    if (_yp_try_number(ptr, len, &num) == 1) {
+        if (load64(&num) == JTAG_INT) {
+            return _yp_cell(ps, bayan_json_v_int_new_a(a, load64(&num + 8)), off);
+        }
+        return _yp_cell(ps, bayan_json_v_float_new_a(a, load64(&num + 8)), off);
+    }
+    var s = str_new_a(a, ptr, len);
+    if (s == 0) { return _yp_cell(ps, 0, off); }
+    return _yp_str_cell(a, ps, s, off);
 }
 
 # Parse a quoted scalar: (ptr,len) starts with `"` or `'`. Single-line; the
 # last byte must be the matching close quote. The body is decoded
 # (_yp_unquote; until 1.8.0 it was kept verbatim).
-fn _yp_quoted(ps, ptr, len, off): i64 {
+fn _yp_quoted(a, ps, ptr, len, off): i64 {
     var q = load8(ptr);
     # the close quote must be the last byte — `"a" "b"` and `"a"b"` are
     # malformed, not silently glued strings
@@ -548,9 +816,47 @@ fn _yp_quoted(ps, ptr, len, off): i64 {
         _jp_set_err(ps, "malformed quoted scalar", off);
         return 0;
     }
-    var body = _yp_unquote(ps, ptr + 1, len - 2, q, off + 1);
+    var body = _yp_unquote(a, ps, ptr + 1, len - 2, q, off + 1);
     if (body == 0) { return 0; }
-    return bayan_json_v_str_new(body);
+    return _yp_str_cell(a, ps, body, off);
+}
+
+# === Giving a partial tree back (1.11.3) ===
+
+# Give back a Str a parse made, and its text when that is a decoded copy: a Str that
+# was not decoded points into the source.
+fn _yp_drop_str(a, ps, s): i64 {
+    var d = str_data(s);
+    var buf = load64(ps);
+    if (d < buf || d >= buf + load64(ps + 8)) { free_via(a, d); }
+    free_via(a, s);
+    return 0;
+}
+
+# Give back the tree v that a parse ending in a refusal had built. As deep as the
+# parse went, so no deeper than its cap.
+fn _yp_drop(a, ps, v): i64 {
+    var tag = load64(v);
+    if (tag == JTAG_STR) { _yp_drop_str(a, ps, load64(v + 8)); }
+    if (tag == JTAG_ARR || tag == JTAG_OBJ) {
+        var inner = load64(v + 8);
+        var n = vec_len(inner);
+        var i = 0;
+        while (i < n) {
+            var e = vec_get(inner, i);
+            if (tag == JTAG_OBJ) {
+                _yp_drop_str(a, ps, load64(e));
+                _yp_drop(a, ps, load64(e + 8));
+                free_via(a, e);
+            }
+            else { _yp_drop(a, ps, e); }
+            i = i + 1;
+        }
+        free_via(a, load64(inner));
+        free_via(a, inner);
+    }
+    free_via(a, v);
+    return 0;
 }
 
 # === Flow sequences ===
@@ -558,14 +864,26 @@ fn _yp_quoted(ps, ptr, len, off): i64 {
 # Parse a flow sequence from (ptr,len) starting at *cur (which must index a
 # `[`). Advances *cur past the closing `]`. Depth-capped via ps. Elements:
 # nested flow sequences, quoted scalars, plain scalars (up to `,` / `]`).
-fn _yp_parse_flow_seq(ps, ptr, len, cur, off): i64 {
+fn _yp_parse_flow_seq(a, ps, ptr, len, cur, off): i64 {
     var depth = load64(ps + 40);
     if (depth >= _JP_MAX_DEPTH) {
         _jp_set_err(ps, "nesting too deep", off + load64(cur));
         return 0;
     }
     store64(ps + 40, depth + 1);
-    var arr = bayan_json_v_arr_new();
+    var arr = bayan_json_v_arr_new_a(a);
+    if (arr == 0) { return _yp_cell(ps, 0, off + load64(cur)); }
+    if (_yp_flow_items(a, ps, ptr, len, cur, off, arr) != 0) {
+        _yp_drop(a, ps, arr);
+        return 0;
+    }
+    store64(ps + 40, depth);
+    return arr;
+}
+
+# The elements and the closing `]` of the flow sequence at *cur, onto `arr`: 0, or -1
+# with the error set.
+fn _yp_flow_items(a, ps, ptr, len, cur, off, arr): i64 {
     var ix = load64(cur) + 1;   # past '['
     while (1 == 1) {
         while (ix < len) {      # skip inter-element whitespace
@@ -575,57 +893,46 @@ fn _yp_parse_flow_seq(ps, ptr, len, cur, off): i64 {
         }
         if (ix >= len) {
             _jp_set_err(ps, "unterminated flow sequence", off + ix);
-            return 0;
+            return 0 - 1;
         }
         var c = load8(ptr + ix);
         if (c == 93) {          # ]
             store64(cur, ix + 1);
-            store64(ps + 40, load64(ps + 40) - 1);
-            return arr;
+            return 0;
         }
         # -- element --
         var item = 0;
+        var ioff = off + ix;
         if (c == 91) {          # [ nested
             store64(cur, ix);
-            item = _yp_parse_flow_seq(ps, ptr, len, cur, off);
-            if (item == 0) { return 0; }
+            item = _yp_parse_flow_seq(a, ps, ptr, len, cur, off);
             ix = load64(cur);
         }
-        else {
-            if (c == 34 || c == 39) {   # quoted element
-                var close = _yp_qend(ptr, len, ix);
-                if (close < 0) {
-                    _jp_set_err(ps, "unterminated quoted scalar", off + ix);
-                    return 0;
-                }
-                var ebody = _yp_unquote(ps, ptr + ix + 1, close - ix - 1, c, off + ix + 1);
-                if (ebody == 0) { return 0; }
-                item = bayan_json_v_str_new(ebody);
-                ix = close + 1;
+        elif (c == 34 || c == 39) {     # quoted element
+            var close = _yp_qend(ptr, len, ix);
+            if (close < 0) {
+                _jp_set_err(ps, "unterminated quoted scalar", ioff);
+                return 0 - 1;
             }
-            else {
-                if (_yp_reject_check(ps, ptr + ix, len - ix, off + ix) != 0) { return 0; }
-                var e = ix;     # plain element: up to , or ]
-                while (e < len) {
-                    var ec = load8(ptr + e);
-                    if (ec == 44 || ec == 93) { break; }
-                    e = e + 1;
-                }
-                var tlen = _yp_trim_end(ptr + ix, e - ix);
-                if (tlen == 0) {    # `[,]` / `[a,,b]` — no phantom nulls
-                    _jp_set_err(ps, "empty flow-sequence element", off + ix);
-                    return 0;
-                }
-                # `[a: b]` is an implicit flow-mapping entry, not a string
-                if (_yp_find_colon(ptr + ix, tlen) >= 0) {
-                    _jp_set_err(ps, "yaml flow mappings not supported", off + ix);
-                    return 0;
-                }
-                item = _yp_plain_scalar(ptr + ix, tlen);
-                ix = e;
-            }
+            item = _yp_quoted(a, ps, ptr + ix, close + 1 - ix, ioff);
+            ix = close + 1;
         }
-        bayan_json_v_arr_push(arr, item);
+        else {
+            var e = ix;         # plain element: up to , or ]
+            while (e < len) {
+                var ec = load8(ptr + e);
+                if (ec == 44 || ec == 93) { break; }
+                e = e + 1;
+            }
+            item = _yp_flow_plain(a, ps, ptr + ix, _yp_trim_end(ptr + ix, e - ix), len - ix, ioff);
+            ix = e;
+        }
+        if (item == 0) { return 0 - 1; }
+        if (_yp_push(a, load64(arr + 8), item) != 0) {
+            _yp_drop(a, ps, item);
+            _jp_set_err(ps, "out of memory in sequence", ioff);
+            return 0 - 1;
+        }
         while (ix < len) {      # skip ws to separator/close
             var sc = load8(ptr + ix);
             if (sc == 32 || sc == 9) { ix = ix + 1; }
@@ -633,31 +940,68 @@ fn _yp_parse_flow_seq(ps, ptr, len, cur, off): i64 {
         }
         if (ix >= len) {
             _jp_set_err(ps, "unterminated flow sequence", off + ix);
-            return 0;
+            return 0 - 1;
         }
         var sep = load8(ptr + ix);
         if (sep == 44) { ix = ix + 1; }     # , (trailing comma ok — loop re-checks ])
-        else {
-            if (sep != 93) {
-                _jp_set_err(ps, "expected ',' or ']' in flow sequence", off + ix);
-                return 0;
-            }
+        elif (sep != 93) {
+            _jp_set_err(ps, "expected ',' or ']' in flow sequence", off + ix);
+            return 0 - 1;
         }
     }
     return 0;
+}
+
+# The plain flow element (ptr,len), trimmed; the line goes on to ptr + rest.
+fn _yp_flow_plain(a, ps, ptr, len, rest, off): i64 {
+    if (len == 0) {             # `[,]` / `[a,,b]` — no phantom nulls
+        _jp_set_err(ps, "empty flow-sequence element", off);
+        return 0;
+    }
+    if (_yp_reject_check(ps, ptr, rest, off) != 0) { return 0; }
+    # A lone `?` is the key indicator of a flow mapping (a lone `-` is the string "-" to
+    # every reader that takes it, so it stays one).
+    if (len == 1 && load8(ptr) == 63) {
+        _jp_set_err(ps, "yaml complex keys ('?') not supported", off);
+        return 0;
+    }
+    # The two checks below are about `:` `[` `{` `}`, and most elements hold none of them.
+    var i = 0;
+    while (i < len) {
+        var b = load8(ptr + i);
+        if (b == 58 || b == 91 || b == 123 || b == 125) { break; }
+        i = i + 1;
+    }
+    if (i == len) { return _yp_plain_scalar(a, ps, ptr, len, off); }
+    # `[a: b]` is an implicit flow-mapping entry, not a string
+    if (_yp_scan(ptr, len, _YP_COLON) >= 0) {
+        _jp_set_err(ps, "yaml flow mappings not supported", off);
+        return 0;
+    }
+    # In a flow sequence these end a plain scalar, and what they would open or close
+    # there is nothing YAML has a reading for (1.11.3: `[a[b]` was ["a[b"]).
+    while (i < len) {
+        var c = load8(ptr + i);
+        if (c == 91 || c == 123 || c == 125) {
+            _jp_set_err(ps, "'[', '{' or '}' inside a flow-sequence element", off + i);
+            return 0;
+        }
+        i = i + 1;
+    }
+    return _yp_plain_scalar(a, ps, ptr, len, off);
 }
 
 # === Line-value dispatch ===
 
 # Parse a whole-line value token (ptr,len) at source offset `off`: flow
 # sequence, quoted scalar, or (reject-checked) plain scalar.
-fn _yp_line_value(ps, ptr, len, off): i64 {
-    if (len == 0) { return bayan_json_v_null(); }
+fn _yp_line_value(a, ps, ptr, len, off): i64 {
+    if (len == 0) { return _yp_plain_scalar(a, ps, ptr, len, off); }
     var c = load8(ptr);
     if (c == 91) {              # [ flow sequence — must consume the token
         var cx[8];
         store64(&cx, 0);
-        var v = _yp_parse_flow_seq(ps, ptr, len, &cx, off);
+        var v = _yp_parse_flow_seq(a, ps, ptr, len, &cx, off);
         if (v == 0) { return 0; }
         var ix = load64(&cx);
         while (ix < len) {
@@ -667,13 +1011,21 @@ fn _yp_line_value(ps, ptr, len, off): i64 {
         }
         if (ix != len) {
             _jp_set_err(ps, "content after flow sequence", off + ix);
+            _yp_drop(a, ps, v);
             return 0;
         }
         return v;
     }
-    if (c == 34 || c == 39) { return _yp_quoted(ps, ptr, len, off); }
+    if (c == 34 || c == 39) { return _yp_quoted(a, ps, ptr, len, off); }
     if (_yp_reject_check(ps, ptr, len, off) != 0) { return 0; }
-    return _yp_plain_scalar(ptr, len);
+    # A `: ` ends a plain scalar, and a key's value cannot be a mapping on the same
+    # line (1.11.3: `title: Foo: bar` was {"title":"Foo: bar"}).
+    var colon = _yp_scan(ptr, len, _YP_COLON);
+    if (colon >= 0) {
+        _jp_set_err(ps, "a plain value cannot hold ': ' (quote it)", off + colon);
+        return 0;
+    }
+    return _yp_plain_scalar(a, ps, ptr, len, off);
 }
 
 # === Block structure ===
@@ -681,34 +1033,7 @@ fn _yp_line_value(ps, ptr, len, off): i64 {
 # Find the mapping colon in (ptr,len): a `:` outside quotes whose successor
 # is space/tab or end-of-line. Returns its index or -1. (A plain `url:
 # http://x` value is safe — the FIRST qualifying colon ends the key.)
-fn _yp_find_colon(ptr, len): i64 {
-    var q = 0;
-    var i = 0;
-    while (i < len) {
-        var c = load8(ptr + i);
-        if (q == 0) {
-            var opens = 0;
-            if (c == 34 || c == 39) { opens = _yp_quote_opens_at(ptr, 0, i); }
-            if (opens == 1) { q = c; }
-            else {
-                if (c == 58) {
-                    if (i + 1 >= len) { return i; }
-                    var nc = load8(ptr + i + 1);
-                    if (nc == 32 || nc == 9) { return i; }
-                }
-            }
-        }
-        else {
-            if (q == 34 && c == 92) { i = i + 1; }          # _yp_qend's rule (1.8.0)
-            elif (c == q) {
-                if (q == 39 && i + 1 < len && load8(ptr + i + 1) == 39) { i = i + 1; }
-                else { q = 0; }
-            }
-        }
-        i = i + 1;
-    }
-    return 0 - 1;
-}
+fn _yp_find_colon(ptr, len): i64 { return _yp_scan(ptr, len, _YP_COLON); }
 
 # True if line content (ptr,len) is a block-sequence entry: `-` alone or `- x`.
 fn _yp_is_seq_line(ptr, len): i64 {
@@ -736,10 +1061,10 @@ fn _yc_advance(yc): i64 {
 
 # Parse the block starting at the current line, which must sit at exactly
 # `indent`. Dispatches sequence vs mapping; depth-capped via ps (+40).
-fn _yp_parse_block(ps, yc, indent): i64 {
+fn _yp_parse_block(a, ps, yc, indent): i64 {
     var depth = load64(ps + 40);
     var rec = _yc_cur(yc);
-    if (rec == 0) { return bayan_json_v_null(); }
+    if (rec == 0) { return _yp_cell(ps, bayan_json_v_null_a(a), 0); }
     if (depth >= _JP_MAX_DEPTH) {
         _jp_set_err(ps, "nesting too deep", load64(rec));
         return 0;
@@ -747,10 +1072,10 @@ fn _yp_parse_block(ps, yc, indent): i64 {
     store64(ps + 40, depth + 1);
     var v = 0;
     if (_yp_is_seq_line(load64(rec + 8), load64(rec + 16)) == 1) {
-        v = _yp_parse_sequence(ps, yc, indent);
+        v = _yp_parse_sequence(a, ps, yc, indent);
     }
     else {
-        v = _yp_parse_mapping(ps, yc, indent);
+        v = _yp_parse_mapping(a, ps, yc, indent);
     }
     store64(ps + 40, load64(ps + 40) - 1);
     return v;
@@ -759,124 +1084,136 @@ fn _yp_parse_block(ps, yc, indent): i64 {
 # Parse consecutive mapping entries at exactly `indent` into a JTAG_OBJ.
 # A dedented line ends the mapping (parent's problem); a deeper line is an
 # error; a `- ` entry at this indent inside a mapping is an error.
-fn _yp_parse_mapping(ps, yc, indent): i64 {
-    var obj = bayan_json_v_obj_new();
-    # The mapping's keys so far, for the duplicate check below: json.cyr's key set
+fn _yp_parse_mapping(a, ps, yc, indent): i64 {
+    var obj = bayan_json_v_obj_new_a(a);
+    if (obj == 0) { return _yp_cell(ps, 0, load64(_yc_cur(yc))); }
+    # The mapping's keys so far, for the duplicate check: json.cyr's key set
     # (1.11.1), O(1) a key where the walk of the object it replaces was O(n).
     var ks[_JK_SIZE];
-    _jk_init(&ks, default_alloc());
-    while (1 == 1) {
-        var rec = _yc_cur(yc);
-        if (rec == 0) { _jk_free(&ks); return obj; }
-        var ri = load64(rec + 24);
-        if (ri < indent) { _jk_free(&ks); return obj; }
-        var roff = load64(rec);
-        var rptr = load64(rec + 8);
-        var rlen = load64(rec + 16);
-        if (ri > indent) {
-            _jp_set_err(ps, "unexpected indentation", roff);
-            return 0;
-        }
-        if (_yp_is_seq_line(rptr, rlen) == 1) {
-            _jp_set_err(ps, "unexpected sequence entry in mapping", roff);
-            return 0;
-        }
-        if (load8(rptr) == 91) {    # a bare `[...]` line can't open a mapping
-            _jp_set_err(ps, "flow sequence must follow its key on the same line", roff);
-            return 0;
-        }
-        var ci = _yp_find_colon(rptr, rlen);
-        if (ci < 0) {
-            _jp_set_err(ps, "expected ':' in mapping entry", roff);
-            return 0;
-        }
-        # -- key: trimmed; one quote layer stripped if fully quoted --
-        var klen = _yp_trim_end(rptr, ci);
-        var kptr = rptr;
-        if (klen == 0) {
-            _jp_set_err(ps, "empty mapping key", roff);
-            return 0;
-        }
-        # A quoted key is decoded like a quoted value (1.8.0; it kept its
-        # escapes, and `'it''s'` its doubled quote). One that opens a quote
-        # must be that one quoted scalar: `"a"b": 1` is malformed.
-        var kstr = 0;
-        var kq = load8(kptr);
-        if (kq == 34 || kq == 39) {
-            if (_yp_qend(kptr, klen, 0) != klen - 1) {
-                _jp_set_err(ps, "malformed quoted key", roff);
-                return 0;
-            }
-            kstr = _yp_unquote(ps, kptr + 1, klen - 2, kq, roff + 1);
-            if (kstr == 0) { return 0; }
-            kptr = kptr + 1;
-            klen = klen - 2;
-        }
-        else {
-            # anchors/tags/indicators are as out-of-subset in KEY position
-            # as in value position — reject, don't stringify
-            if (_yp_reject_check(ps, kptr, klen, roff) != 0) { return 0; }
-        }
-        # -- rest of line after the colon --
-        var vstart = ci + 1;
-        var voff = _yp_trim_start(rptr + vstart, rlen - vstart);
-        var vptr = rptr + vstart + voff;
-        var vlen = _yp_trim_end(vptr, rlen - vstart - voff);
-        _yc_advance(yc);
-        var val = 0;
-        if (vlen > 0) {
-            val = _yp_line_value(ps, vptr, vlen, roff + (vptr - rptr));
-        }
-        else {
-            # `key:` with nothing after — nested block (deeper, or a sequence
-            # at the same indent), else null
-            var nrec = _yc_cur(yc);
-            if (nrec == 0) { val = bayan_json_v_null(); }
-            else {
-                var nin = load64(nrec + 24);
-                if (nin > indent) { val = _yp_parse_block(ps, yc, nin); }
-                else {
-                    if (nin == indent && _yp_is_seq_line(load64(nrec + 8), load64(nrec + 16)) == 1) {
-                        val = _yp_parse_block(ps, yc, indent);
-                    }
-                    else { val = bayan_json_v_null(); }
-                }
-            }
-        }
-        if (val == 0) { return 0; }
-        # DUPLICATE KEYS are rejected (1.5.1). YAML 1.2 makes them an error,
-        # and accepting them here produced a genuine divergence rather than a
-        # cosmetic one: obj_set APPENDS, so `role: admin` / `role: guest` built
-        # a two-entry object where bayan_json_v_obj_get_by_* returns the FIRST
-        # ("admin") while the serialiser emits {"role":"admin","role":"guest"}
-        # — and every downstream JSON reader takes the LAST. Two components
-        # reading the same document disagreeing about a role is exactly the
-        # shape a policy file must not have.
-        #
-        # 1.11.1: the check was bayan_json_v_obj_get_by_str, a walk of every key
-        # before this one, so a mapping of n keys cost O(n^2): 40,000 keys (480
-        # KB) took 14.4 s. The key set answers in O(1).
-        var dupk = kstr;
-        if (dupk == 0) { dupk = str_new(kptr, klen); }
-        var fresh = _jk_add(&ks, str_data(dupk), str_len(dupk));
-        if (fresh == 0) {
-            _jp_set_err(ps, "duplicate mapping key", kptr - load64(ps));
-            return 0;
-        }
-        if (fresh < 0) {
-            _jp_set_err(ps, "out of memory in mapping", kptr - load64(ps));
-            return 0;
-        }
-        bayan_json_v_obj_set(obj, dupk, val);
+    _jk_init(&ks, a);
+    var rc = 1;
+    while (rc == 1) { rc = _yp_mapping_entry(a, ps, yc, indent, obj, &ks); }
+    _jk_free(&ks);
+    if (rc < 0) { _yp_drop(a, ps, obj); return 0; }
+    return obj;
+}
+
+# Parse the mapping entry on the current line into `obj`, its key into the key set
+# `ks`: 1, 0 when the mapping has ended, -1 with the error set.
+fn _yp_mapping_entry(a, ps, yc, indent, obj, ks): i64 {
+    var rec = _yc_cur(yc);
+    if (rec == 0) { return 0; }
+    var ri = load64(rec + 24);
+    if (ri < indent) { return 0; }
+    var roff = load64(rec);
+    var rptr = load64(rec + 8);
+    var rlen = load64(rec + 16);
+    if (ri > indent) {
+        _jp_set_err(ps, "unexpected indentation", roff);
+        return 0 - 1;
     }
-    return 0;
+    if (_yp_is_seq_line(rptr, rlen) == 1) {
+        _jp_set_err(ps, "unexpected sequence entry in mapping", roff);
+        return 0 - 1;
+    }
+    if (load8(rptr) == 91) {    # a bare `[...]` line can't open a mapping
+        _jp_set_err(ps, "flow sequence must follow its key on the same line", roff);
+        return 0 - 1;
+    }
+    var ci = _yp_find_colon(rptr, rlen);
+    if (ci < 0) {
+        _jp_set_err(ps, "expected ':' in mapping entry", roff);
+        return 0 - 1;
+    }
+    # -- key: trimmed; one quote layer stripped if fully quoted --
+    var klen = _yp_trim_end(rptr, ci);
+    if (klen == 0) {
+        _jp_set_err(ps, "empty mapping key", roff);
+        return 0 - 1;
+    }
+    # A quoted key is decoded like a quoted value (1.8.0; it kept its
+    # escapes, and `'it''s'` its doubled quote). One that opens a quote
+    # must be that one quoted scalar: `"a"b": 1` is malformed.
+    var key = 0;
+    var koff = roff;
+    var kq = load8(rptr);
+    if (kq == 34 || kq == 39) {
+        if (_yp_qend(rptr, klen, 0) != klen - 1) {
+            _jp_set_err(ps, "malformed quoted key", roff);
+            return 0 - 1;
+        }
+        koff = roff + 1;
+        key = _yp_unquote(a, ps, rptr + 1, klen - 2, kq, koff);
+        if (key == 0) { return 0 - 1; }
+    }
+    else {
+        # anchors/tags/indicators are as out-of-subset in KEY position
+        # as in value position — reject, don't stringify
+        if (_yp_reject_check(ps, rptr, rlen, roff) != 0) { return 0 - 1; }
+        key = str_new_a(a, rptr, klen);
+        if (key == 0) {
+            _jp_set_err(ps, "out of memory in mapping", roff);
+            return 0 - 1;
+        }
+    }
+    # -- rest of line after the colon --
+    var vstart = ci + 1;
+    var voff = _yp_trim_start(rptr + vstart, rlen - vstart);
+    var vptr = rptr + vstart + voff;
+    var vlen = _yp_trim_end(vptr, rlen - vstart - voff);
+    _yc_advance(yc);
+    var val = 0;
+    if (vlen > 0) {
+        val = _yp_line_value(a, ps, vptr, vlen, roff + (vptr - rptr));
+    }
+    else {
+        # `key:` with nothing after — nested block (deeper, or a sequence
+        # at the same indent), else null
+        var nrec = _yc_cur(yc);
+        var nin = 0 - 1;
+        if (nrec != 0) {
+            nin = load64(nrec + 24);
+            if (nin == indent && _yp_is_seq_line(load64(nrec + 8), load64(nrec + 16)) == 0) { nin = 0 - 1; }
+        }
+        if (nin >= indent) { val = _yp_parse_block(a, ps, yc, nin); }
+        else { val = _yp_cell(ps, bayan_json_v_null_a(a), roff); }
+    }
+    if (val == 0) { _yp_drop_str(a, ps, key); return 0 - 1; }
+    # DUPLICATE KEYS are rejected (1.5.1). YAML 1.2 makes them an error,
+    # and accepting them here produced a genuine divergence rather than a
+    # cosmetic one: obj_set APPENDS, so `role: admin` / `role: guest` built
+    # a two-entry object where bayan_json_v_obj_get_by_* returns the FIRST
+    # ("admin") while the serialiser emits {"role":"admin","role":"guest"}
+    # — and every downstream JSON reader takes the LAST. Two components
+    # reading the same document disagreeing about a role is exactly the
+    # shape a policy file must not have.
+    #
+    # 1.11.1: the check was bayan_json_v_obj_get_by_str, a walk of every key
+    # before this one, so a mapping of n keys cost O(n^2): 40,000 keys (480
+    # KB) took 14.4 s. The key set answers in O(1).
+    var fresh = _jk_add(ks, str_data(key), str_len(key));
+    if (fresh == 0) { _jp_set_err(ps, "duplicate mapping key", koff); }
+    if (fresh < 0) { _jp_set_err(ps, "out of memory in mapping", koff); }
+    var pair = 0;
+    if (fresh == 1) {
+        pair = _jv_pair_new_a(a, key, val);
+        if (pair != 0) {
+            if (_yp_push(a, load64(obj + 8), pair) == 0) { return 1; }
+            free_via(a, pair);
+        }
+        _jp_set_err(ps, "out of memory in mapping", koff);
+    }
+    _yp_drop(a, ps, val);
+    _yp_drop_str(a, ps, key);
+    return 0 - 1;
 }
 
 # Parse consecutive `- ` entries at exactly `indent` into a JTAG_ARR.
 # Supports scalar/flow items, `-` alone + deeper block, and compact
 # `- key: value` / `- - x` items (the item re-anchors at the rest column).
-fn _yp_parse_sequence(ps, yc, indent): i64 {
-    var arr = bayan_json_v_arr_new();
+fn _yp_parse_sequence(a, ps, yc, indent): i64 {
+    var arr = bayan_json_v_arr_new_a(a);
+    if (arr == 0) { return _yp_cell(ps, 0, load64(_yc_cur(yc))); }
     while (1 == 1) {
         var rec = _yc_cur(yc);
         if (rec == 0) { return arr; }
@@ -887,6 +1224,7 @@ fn _yp_parse_sequence(ps, yc, indent): i64 {
         var rlen = load64(rec + 16);
         if (ri > indent) {
             _jp_set_err(ps, "unexpected indentation", roff);
+            _yp_drop(a, ps, arr);
             return 0;
         }
         if (_yp_is_seq_line(rptr, rlen) == 0) { return arr; }   # back to parent mapping
@@ -895,12 +1233,10 @@ fn _yp_parse_sequence(ps, yc, indent): i64 {
             # bare `-` — item is a deeper block, else null
             _yc_advance(yc);
             var nrec = _yc_cur(yc);
-            item = bayan_json_v_null();
-            if (nrec != 0) {
-                if (load64(nrec + 24) > indent) {
-                    item = _yp_parse_block(ps, yc, load64(nrec + 24));
-                }
-            }
+            var nin = 0 - 1;
+            if (nrec != 0) { nin = load64(nrec + 24); }
+            if (nin > indent) { item = _yp_parse_block(a, ps, yc, nin); }
+            else { item = _yp_cell(ps, bayan_json_v_null_a(a), roff); }
         }
         else {
             # `- rest` — rest starts past the dash + spaces
@@ -923,15 +1259,20 @@ fn _yp_parse_sequence(ps, yc, indent): i64 {
                 store64(rec + 8,  restp);
                 store64(rec + 16, restl);
                 store64(rec + 24, restcol);
-                item = _yp_parse_block(ps, yc, restcol);
+                item = _yp_parse_block(a, ps, yc, restcol);
             }
             else {
                 _yc_advance(yc);
-                item = _yp_line_value(ps, restp, restl, restoff);
+                item = _yp_line_value(a, ps, restp, restl, restoff);
             }
         }
-        if (item == 0) { return 0; }
-        bayan_json_v_arr_push(arr, item);
+        if (item == 0) { _yp_drop(a, ps, arr); return 0; }
+        if (_yp_push(a, load64(arr + 8), item) != 0) {
+            _jp_set_err(ps, "out of memory in sequence", roff);
+            _yp_drop(a, ps, item);
+            _yp_drop(a, ps, arr);
+            return 0;
+        }
     }
     return 0;
 }
@@ -942,11 +1283,31 @@ fn _yp_parse_sequence(ps, yc, indent): i64 {
 # yaml parser shares the json parser-state struct). Returns json_v* or 0 with
 # the error in bayan_yaml_state_error(ps)/_pos(ps). Touches no globals.
 fn bayan_yaml_parse_ctx(ps, buf, len): i64 {
+    return bayan_yaml_parse_ctx_a(default_alloc(), ps, buf, len);
+}
+
+# bayan_yaml_parse_ctx through the Allocator `a` (1.11.3): the whole tree comes from `a`, as in
+# bayan_json_v_parse_ctx_a, so an arena and reset_via make a parse cost nothing once its request is
+# done. A refusal gives back what the parse took (the header has the exception).
+fn bayan_yaml_parse_ctx_a(a, ps, buf, len): i64 {
     _jp_state_init(ps, buf, len);
-    var lines = _yp_scan_lines(ps, buf, len);
+    # file_read answers a failed read with a negative length, and no lines at all is the empty
+    # document: unchecked, a policy that could not be read was null (1.11.3).
+    if (len < 0) {
+        _jp_set_err(ps, "a negative length", 0);
+        return 0;
+    }
+    var lines = _yp_scan_lines(a, ps, buf, len);
     if (lines == 0) { return 0; }
+    var v = _yp_parse_doc(a, ps, lines);
+    _yp_free_lines(a, lines);
+    return v;
+}
+
+# The document the line records hold.
+fn _yp_parse_doc(a, ps, lines): i64 {
     var n = vec_len(lines);
-    if (n == 0) { return bayan_json_v_null(); }   # empty document
+    if (n == 0) { return _yp_cell(ps, bayan_json_v_null_a(a), 0); }   # empty document
     var yc[24];
     store64(&yc,      lines);
     store64(&yc + 8,  0);
@@ -958,7 +1319,7 @@ fn bayan_yaml_parse_ctx(ps, buf, len): i64 {
     # top-level flow-sequence document: `[...]` on the first line is a value
     # line, never a mapping (a ': ' inside the brackets must not key-split it)
     if (load8(fptr) == 91) {
-        if (n == 1) { return _yp_line_value(ps, fptr, flen, load64(first)); }
+        if (n == 1) { return _yp_line_value(a, ps, fptr, flen, load64(first)); }
         _jp_set_err(ps, "unexpected line", load64(vec_get(lines, 1)));
         return 0;
     }
@@ -966,16 +1327,17 @@ fn bayan_yaml_parse_ctx(ps, buf, len): i64 {
     # entry nor a sequence entry
     if (_yp_is_seq_line(fptr, flen) == 0) {
         if (_yp_find_colon(fptr, flen) < 0) {
-            if (n == 1) { return _yp_line_value(ps, fptr, flen, load64(first)); }
+            if (n == 1) { return _yp_line_value(a, ps, fptr, flen, load64(first)); }
             _jp_set_err(ps, "expected mapping or sequence entry", load64(first));
             return 0;
         }
     }
-    var v = _yp_parse_block(ps, &yc, base);
+    var v = _yp_parse_block(a, ps, &yc, base);
     if (v == 0) { return 0; }
     if (load64(&yc + 8) < n) {
         var left = _yc_cur(&yc);
         _jp_set_err(ps, "unexpected line", load64(left));
+        _yp_drop(a, ps, v);
         return 0;
     }
     return v;
@@ -999,8 +1361,14 @@ fn bayan_yaml_parse_ctx_str(ps, src): i64 {
 # Cyrius routes `X(<Str>, ...)` to `X_str` when that name exists, so a cstr+len
 # form may never occupy it. See CHANGELOG [1.3.0].
 fn bayan_yaml_parse_buf(buf, len): i64 {
+    return bayan_yaml_parse_buf_a(default_alloc(), buf, len);
+}
+
+# bayan_yaml_parse_buf through the Allocator `a` (1.11.3; see bayan_yaml_parse_ctx_a), the error in
+# the same bayan_yaml_last_error()/_pos() slots.
+fn bayan_yaml_parse_buf_a(a, buf, len): i64 {
     var ps[_JP_STATE_SIZE];
-    var v = bayan_yaml_parse_ctx(&ps, buf, len);
+    var v = bayan_yaml_parse_ctx_a(a, &ps, buf, len);
     _yaml_err_msg = load64(&ps + 24);
     _yaml_err_pos = load64(&ps + 32);
     return v;
@@ -1008,8 +1376,13 @@ fn bayan_yaml_parse_buf(buf, len): i64 {
 
 # Public parse entry — Str. Returns json_v* or 0.
 fn bayan_yaml_parse(src): i64 {
+    return bayan_yaml_parse_a(default_alloc(), src);
+}
+
+# bayan_yaml_parse through the Allocator `a` (1.11.3; see bayan_yaml_parse_ctx_a).
+fn bayan_yaml_parse_a(a, src): i64 {
     if (src == 0) { _yaml_err_msg = "null source"; _yaml_err_pos = 0; return 0; }
-    return bayan_yaml_parse_buf(str_data(src), str_len(src));
+    return bayan_yaml_parse_buf_a(a, str_data(src), str_len(src));
 }
 
 # === Frontmatter split ===
@@ -1022,7 +1395,8 @@ fn bayan_yaml_parse(src): i64 {
 # Returns a 16-byte pair { yaml: Str|0 @ +0, body: Str @ +8 }. Without a
 # well-formed frontmatter block (no leading `---`, or no closing fence),
 # yaml is 0 and body is the whole input — mirroring the mneme interim
-# parser's behavior. Both Strs share the source buffer (no copy).
+# parser's behavior. Both Strs share the source buffer (no copy). 0, the reason
+# in bayan_yaml_last_error(), when src is 0 or an allocation is refused.
 
 # True if line [ls, le) (exclusive, \r already excluded) is exactly `---`
 # or `...`.
@@ -1035,6 +1409,31 @@ fn _yfm_is_fence(buf, ls, le): i64 {
     return 1;
 }
 
+# Record why a split was refused, and return 0.
+fn _yfm_refuse(msg): i64 {
+    _yaml_err_msg = msg;
+    _yaml_err_pos = 0;
+    return 0;
+}
+
+# Where the line at buf[i] ends: its LF, its CR, or len. A lone CR ends a line here as it does in the
+# parser (1.11.3; a file of CR lines read as having no frontmatter).
+fn _yfm_eol(buf, len, i): i64 {
+    while (i < len) {
+        var c = load8(buf + i);
+        if (c == 10 || c == 13) { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+# Where the line after the one that ends at buf[e] starts, CR LF being one line end; len + 1 when
+# there is none.
+fn _yfm_next(buf, len, e): i64 {
+    if (e + 1 < len && load8(buf + e) == 13 && load8(buf + e + 1) == 10) { return e + 2; }
+    return e + 1;
+}
+
 # Allocator-threading variant of bayan_yaml_frontmatter_split.
 fn bayan_yaml_frontmatter_split_a(a, src): i64 {
     # CHECK THE ALLOCATION (1.5.1). `a` may be a caller's arena, and an
@@ -1043,36 +1442,41 @@ fn bayan_yaml_frontmatter_split_a(a, src): i64 {
     # SIGSEGV here, and so did a 64 KiB per-request arena on a document large
     # enough to fill it. Every other allocating entry in this module already
     # checks; this one did not.
+    if (src == 0) { return _yfm_refuse("null source"); }
     var p = alloc_via(a, 16);
-    if (p == 0) { return 0; }
-    if (src == 0) { return 0; }
+    if (p == 0) { return _yfm_refuse("out of memory"); }
     var buf = str_data(src);
     var len = str_len(src);
     store64(p, 0);
     store64(p + 8, src);
     # -- first line must be exactly --- --
-    var e0 = 0;
-    while (e0 < len && load8(buf + e0) != 10) { e0 = e0 + 1; }
-    var t0 = e0;
-    if (t0 > 0 && load8(buf + t0 - 1) == 13) { t0 = t0 - 1; }
-    if (_yfm_is_fence(buf, 0, t0) == 0) { return p; }
+    var e0 = _yfm_eol(buf, len, 0);
+    if (_yfm_is_fence(buf, 0, e0) == 0) { return p; }
     if (load8(buf) != 45) { return p; }            # `...` can't OPEN a block
     if (e0 >= len) { return p; }                   # `---` with no newline: no block
     # -- find the closing fence line --
-    var ls = e0 + 1;
+    var ys = _yfm_next(buf, len, e0);
+    var ls = ys;
     while (ls <= len) {
-        var le = ls;
-        while (le < len && load8(buf + le) != 10) { le = le + 1; }
-        var te = le;
-        if (te > ls && load8(buf + te - 1) == 13) { te = te - 1; }
-        if (_yfm_is_fence(buf, ls, te) == 1) {
-            var bstart = le + 1;
+        var le = _yfm_eol(buf, len, ls);
+        if (_yfm_is_fence(buf, ls, le) == 1) {
+            var bstart = _yfm_next(buf, len, le);
             if (bstart > len) { bstart = len; }
-            store64(p, str_new_a(a, buf + e0 + 1, ls - e0 - 1));
-            store64(p + 8, str_new_a(a, buf + bstart, len - bstart));
+            # A refused Str is 0, and a pair with a 0 in it has an answer of its
+            # own: "no frontmatter", but with the body cut, or a null body (1.11.3).
+            var y = str_new_a(a, buf + ys, ls - ys);
+            var b = str_new_a(a, buf + bstart, len - bstart);
+            if (y == 0 || b == 0) {
+                if (y != 0) { free_via(a, y); }
+                if (b != 0) { free_via(a, b); }
+                free_via(a, p);
+                return _yfm_refuse("out of memory");
+            }
+            store64(p, y);
+            store64(p + 8, b);
             return p;
         }
-        ls = le + 1;
+        ls = _yfm_next(buf, len, le);
     }
     return p;                                      # no closing fence
 }

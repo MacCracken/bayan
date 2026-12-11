@@ -18,22 +18,59 @@ var _b64u_enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-
 # consumer that decoded a payload per request (selah's MCP server: screenshots, several MB a call)
 # kept every one for the life of the process, with no way to free it or scope it to an arena.
 # The answers are the same in all three; a refusal is the same refusal, its reason in
-# bayan_base64_last_error(), and an `_a` decode gives its buffer back (free_via) when it refuses.
+# bayan_base64_last_error() (the encoders' too from 1.11.3; they recorded nothing, so the slot
+# answered with an older decode's reason or with ""), and an `_a` decode gives its buffer back
+# (free_via) when it refuses.
 
-# The length of base64's encoding of n bytes: 4 per group of 3, the last padded (no NUL).
+# The most bytes the encoders take (1.11.3): the largest n whose padded encoding, ((n + 2) / 3) * 4,
+# is below 2^63. Past it the multiply wrapped: the length of 0x6000000000000001 bytes came out
+# negative, which passed bayan_base64_encode_into's `n > cap` test, and the encoder wrote past dst.
+# No buffer is that long; a length read from a peer and not checked can be. (A `var`: this module
+# declares no `const`, so a second copy in one program still builds, architecture note 002.)
+var _B64_MAX_IN = 0x5FFFFFFFFFFFFFFD;
+
+# The length of base64's encoding of n bytes: 4 per group of 3, the last padded (no NUL). 0 for a
+# negative n, and -1 (1.11.3) for one past _B64_MAX_IN, whose encoding no length can count.
 fn bayan_base64_encode_len(n): i64 {
     if (n <= 0) { return 0; }
+    if (n > _B64_MAX_IN) { return 0 - 1; }
     return ((n + 2) / 3) * 4;
 }
 
-# The length of base64url's encoding of n bytes: ceil(4n / 3), no padding (no NUL).
+# The length of base64url's encoding of n bytes: ceil(4n / 3), no padding (no NUL). 0 and -1 as
+# bayan_base64_encode_len answers them.
 fn bayan_base64url_encode_len(n): i64 {
     if (n <= 0) { return 0; }
+    if (n > _B64_MAX_IN) { return 0 - 1; }
     var out = (n / 3) * 4;
     var rem = n % 3;
     if (rem == 1) { out = out + 2; }
     if (rem == 2) { out = out + 3; }
     return out;
+}
+
+var _b64_err = 0;
+
+# Why the last call here that refused did (a cstring): a decode's reason (1.11.1) or an encode's
+# (1.11.3). "" before the first refusal and after a decode that succeeded; an encode that succeeds
+# leaves the slot as it was.
+fn bayan_base64_last_error(): i64 {
+    if (_b64_err == 0) { return ""; }
+    return _b64_err;
+}
+
+# Record a refusal and return 0, the refused answer.
+fn _b64_refuse(msg): i64 {
+    _b64_err = msg;
+    return 0;
+}
+
+# 0 when an encoder can take `len` bytes, whose encoding is `n` long; else the reason recorded and
+# -1: a negative length, or one past _B64_MAX_IN.
+fn _b64_enc_check(len, n): i64 {
+    if (len < 0) { _b64_refuse("base64: a negative length"); return 0 - 1; }
+    if (n < 0) { _b64_refuse("base64: too long to encode"); return 0 - 1; }
+    return 0;
 }
 
 # Write the encoding of buf[0, len) in alphabet `tab` to out, padded with '=' when pad is 1; the
@@ -72,35 +109,46 @@ fn _b64_encode_to(buf, len, out, tab, pad): i64 {
     return di;
 }
 
-# Encode through `a` into a fresh NUL-terminated buffer of n + 1 bytes, or 0 when it is refused.
+# Encode through `a` into a fresh NUL-terminated buffer of n + 1 bytes, or 0 when it is refused,
+# the reason recorded.
 fn _b64_encode_a(a, buf, len, tab, pad, n): i64 {
-    if (len < 0) { return 0; }
+    if (_b64_enc_check(len, n) != 0) { return 0; }
     var out = alloc_via(a, n + 1);
-    if (out == 0) { return 0; }
+    if (out == 0) { return _b64_refuse("base64: out of memory"); }
     _b64_encode_to(buf, len, out, tab, pad);
     store8(out + n, 0);
     return out;
 }
 
-# Encode buf[0..len] to base64. Returns a null-terminated string, or 0 when the
-# allocator refuses the output buffer (1.5.9: it used to store through the refused
-# 0 and die of SIGSEGV; lib/ws.cyr and lib/ws_server.cyr already test for 0).
+# Encode into dst[0, cap): the count, or -1 with the reason recorded and dst untouched.
+fn _b64_encode_into(buf, len, dst, cap, tab, pad, n): i64 {
+    if (_b64_enc_check(len, n) != 0) { return 0 - 1; }
+    if (n > cap) {
+        _b64_refuse("base64: the encoding does not fit the buffer");
+        return 0 - 1;
+    }
+    return _b64_encode_to(buf, len, dst, tab, pad);
+}
+
+# Encode buf[0..len] to base64. Returns a null-terminated string, or 0, the reason in
+# bayan_base64_last_error(), when the allocator refuses the output buffer (1.5.9: it used
+# to store through the refused 0 and die of SIGSEGV; lib/ws.cyr and lib/ws_server.cyr
+# already test for 0) or the length cannot be encoded.
 fn bayan_base64_encode(buf, len): i64 {
     return bayan_base64_encode_a(default_alloc(), buf, len);
 }
 
-# bayan_base64_encode through the Allocator `a` (1.11.2): the NUL-terminated encoding, or 0 when
-# `a` refuses its buffer.
+# bayan_base64_encode through the Allocator `a` (1.11.2): the NUL-terminated encoding, or 0 as
+# bayan_base64_encode answers it.
 fn bayan_base64_encode_a(a, buf, len): i64 {
     return _b64_encode_a(a, buf, len, _b64_enc, 1, bayan_base64_encode_len(len));
 }
 
 # Encode buf[0, len) to base64 into dst[0, cap) (1.11.2), allocating nothing: the count written
-# (bayan_base64_encode_len(len); no NUL is written), or -1 when it does not fit, dst untouched.
+# (bayan_base64_encode_len(len); no NUL is written), or -1 when it does not fit, dst untouched and
+# the reason in bayan_base64_last_error().
 fn bayan_base64_encode_into(buf, len, dst, cap): i64 {
-    var n = bayan_base64_encode_len(len);
-    if (len < 0 || n > cap) { return 0 - 1; }
-    return _b64_encode_to(buf, len, dst, _b64_enc, 1);
+    return _b64_encode_into(buf, len, dst, cap, _b64_enc, 1, bayan_base64_encode_len(len));
 }
 
 # --- Decoding: what is refused, and why (1.11.1) -----------------------------
@@ -124,35 +172,24 @@ fn bayan_base64_encode_into(buf, len, dst, cap): i64 {
 # The decoders no longer build a 256-byte table per call (an allocation nothing
 # checked, never freed on the bump allocator); every allocation is checked.
 
-var _b64_err = 0;
+# Both alphabets read backwards, one entry for each byte value (1.11.3). The low six bits are
+# the byte's sextet; 0x40 says base64url does not have the byte and 0x80 that base64 does not, so
+# '+' and '/' carry 0x40, '-' and '_' 0x80, and a byte in neither alphabet, '=' included, both.
+var _b64_dec = "\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\x7E\xC0\xBE\xC0\x7F\x34\x35\x36\x37\x38\x39\x3A\x3B\x3C\x3D\xC0\xC0\xC0\xC0\xC0\xC0\xC0\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\xC0\xC0\xC0\xC0\xBF\xC0\x1A\x1B\x1C\x1D\x1E\x1F\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2A\x2B\x2C\x2D\x2E\x2F\x30\x31\x32\x33\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0\xC0";  #skip-lint: generated data table, one literal, not wrappable
 
-# Why the last bayan_base64_decode / bayan_base64url_decode refused its input
-# (cstring), or "" when it decoded (1.11.1).
-fn bayan_base64_last_error(): i64 {
-    if (_b64_err == 0) { return ""; }
-    return _b64_err;
-}
-
-# Record a refusal and return 0, the refused answer.
-fn _b64_refuse(msg): i64 {
-    _b64_err = msg;
-    return 0;
+# The bit of a _b64_dec entry that bars it from the standard (url == 0) or URL-safe (url == 1)
+# alphabet.
+fn _b64_bar(url): i64 {
+    if (url == 0) { return 0x80; }
+    return 0x40;
 }
 
 # The sextet byte `ch` stands for in the standard (url == 0) or URL-safe (url ==
 # 1) alphabet, or 0 - 1. '=' is not in either; the caller handles padding.
 fn _b64_val(ch, url): i64 {
-    if (ch >= 65 && ch <= 90) { return ch - 65; }
-    if (ch >= 97 && ch <= 122) { return ch - 71; }
-    if (ch >= 48 && ch <= 57) { return ch + 4; }
-    if (url == 0) {
-        if (ch == 43) { return 62; }
-        if (ch == 47) { return 63; }
-    } else {
-        if (ch == 45) { return 62; }
-        if (ch == 95) { return 63; }
-    }
-    return 0 - 1;
+    var e = load8(_b64_dec + ch);
+    if ((e & _b64_bar(url)) != 0) { return 0 - 1; }
+    return e & 63;
 }
 
 # The message for a byte that is not in the alphabet: the other alphabet's two
@@ -184,11 +221,31 @@ fn _b64_out_len(n): i64 {
 
 # Decode the `n` data characters at encoded[0, n) (no padding) in alphabet `url` into out, which
 # holds _b64_out_len(n) bytes, refusing what is not canonical: 0, or -1 with the reason recorded.
+#
+# Whole groups of four go through the table together (1.11.3; a call and up to ten comparisons a
+# character until then, most of the cost of a payload of several MB). A group holding a byte that
+# is not in the alphabet ends that loop, so the one below meets every bad byte and the short last
+# group, and names the refusal.
 fn _b64_decode_to(encoded, n, url, out): i64 {
     var acc = 0;
     var bits = 0;
     var di = 0;
     var i = 0;
+    var dec = _b64_dec;
+    var bar = _b64_bar(url);
+    while (i + 4 <= n) {
+        var v0 = load8(dec + load8(encoded + i));
+        var v1 = load8(dec + load8(encoded + i + 1));
+        var v2 = load8(dec + load8(encoded + i + 2));
+        var v3 = load8(dec + load8(encoded + i + 3));
+        if (((v0 | v1 | v2 | v3) & bar) != 0) { break; }
+        var g = ((v0 & 63) << 18) | ((v1 & 63) << 12) | ((v2 & 63) << 6) | (v3 & 63);
+        store8(out + di, g >> 16);
+        store8(out + di + 1, g >> 8);
+        store8(out + di + 2, g);
+        i = i + 4;
+        di = di + 3;
+    }
     while (i < n) {
         var ch = load8(encoded + i);
         var v = _b64_val(ch, url);
@@ -312,24 +369,23 @@ fn bayan_base64_decode_into(encoded, enc_len, dst, cap): i64 {
 # ================================================================
 
 # Encode buf[0..len] to base64url (no padding). Returns null-terminated
-# cstr. Output length is exactly ceil(len*4/3) bytes plus the NUL. 0 when the
-# allocator refuses the output buffer (1.11.1: it stored through the refused 0,
-# the defect bayan_base64_encode lost at 1.5.9).
+# cstr. Output length is exactly ceil(len*4/3) bytes plus the NUL. 0, as
+# bayan_base64_encode, when the allocator refuses the output buffer (1.11.1: it
+# stored through the refused 0, the defect bayan_base64_encode lost at 1.5.9).
 fn bayan_base64url_encode(buf, len): i64 {
     return bayan_base64url_encode_a(default_alloc(), buf, len);
 }
 
-# bayan_base64url_encode through the Allocator `a` (1.11.2), or 0 when `a` refuses the buffer.
+# bayan_base64url_encode through the Allocator `a` (1.11.2), or 0 as it answers it.
 fn bayan_base64url_encode_a(a, buf, len): i64 {
     return _b64_encode_a(a, buf, len, _b64u_enc, 0, bayan_base64url_encode_len(len));
 }
 
 # Encode buf[0, len) to base64url (no padding) into dst[0, cap) (1.11.2), allocating nothing: the
-# count written (bayan_base64url_encode_len(len); no NUL), or -1 when it does not fit.
+# count written (bayan_base64url_encode_len(len); no NUL), or -1 when it does not fit, as
+# bayan_base64_encode_into.
 fn bayan_base64url_encode_into(buf, len, dst, cap): i64 {
-    var n = bayan_base64url_encode_len(len);
-    if (len < 0 || n > cap) { return 0 - 1; }
-    return _b64_encode_to(buf, len, dst, _b64u_enc, 0);
+    return _b64_encode_into(buf, len, dst, cap, _b64u_enc, 0, bayan_base64url_encode_len(len));
 }
 
 # Decode base64url cstr (with or without `=` padding) of length enc_len.

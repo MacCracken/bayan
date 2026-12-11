@@ -178,7 +178,11 @@ fn _u128_lshr64(x, n): i64 {
     return ((x >> 1) & 0x7FFFFFFFFFFFFFFF) >> (n - 1);
 }
 
-# dst = src << n  (u128 wraps at 2^128; n >= 128 yields 0)
+# dst = src << n  (u128 wraps at 2^128; a count outside 0..127 yields 0)
+#
+# Outside on BOTH sides (1.11.3). The comparisons are signed, so a negative count (a `k - 64` that
+# went below 0) passed `n >= 128`, reached the 0 < n < 64 arm, and the hardware took it mod 64: a
+# plausible wrong value.
 fn bayan_u128_shl(dst, src, n): i64 {
     var lo = load64(src);
     var hi = load64(src + 8);
@@ -187,7 +191,7 @@ fn bayan_u128_shl(dst, src, n): i64 {
         store64(dst + 8, hi);
         return 0;
     }
-    if (n >= 128) {
+    if (n < 0 || n >= 128) {
         store64(dst, 0);
         store64(dst + 8, 0);
         return 0;
@@ -206,7 +210,7 @@ fn bayan_u128_shl(dst, src, n): i64 {
     return 0;
 }
 
-# dst = src >> n  (logical right — always fills with 0)
+# dst = src >> n  (logical right — always fills with 0; a count outside 0..127 yields 0, as in shl)
 fn bayan_u128_shr(dst, src, n): i64 {
     var lo = load64(src);
     var hi = load64(src + 8);
@@ -215,7 +219,7 @@ fn bayan_u128_shr(dst, src, n): i64 {
         store64(dst + 8, hi);
         return 0;
     }
-    if (n >= 128) {
+    if (n < 0 || n >= 128) {
         store64(dst, 0);
         store64(dst + 8, 0);
         return 0;
@@ -591,6 +595,24 @@ fn bayan_u128_modeq(dst, src): i64 { return bayan_u128_mod(dst, dst, src); }
 # envelope). The abaco bench in benches/bench_mulmod.bcyr shows
 # the concrete win versus a pure-Cyrius double-and-add reference.
 
+# The wide fallback: full 128-bit product, then a 128-bit
+# remainder by shift-subtract. Correct for every input including
+# unreduced operands and a modulus at or above 2^63. Kept in its
+# own function so its locals cannot disturb the fixed frame
+# offsets the x86 asm block below depends on.
+fn _u64_mulmod_wide(a, b, m): i64 {
+    var pa: u128 = 0;
+    var pb: u128 = 0;
+    var pr: u128 = 0;
+    var pm: u128 = 0;
+    bayan_u128_from_u64(&pa, a);
+    bayan_u128_from_u64(&pb, b);
+    bayan_u128_from_u64(&pm, m);
+    bayan_u128_mul(&pr, &pa, &pb);
+    bayan_u128_mod(&pr, &pr, &pm);
+    return bayan_u128_lo(&pr);
+}
+
 # Return (a * b) mod m, all u64. Collapses to three hardware
 # instructions: `mul b ; div m ; mov result, rdx` — no u128
 # intermediate, no shift-subtract loop, no Cyrius-level function
@@ -619,24 +641,6 @@ fn bayan_u128_modeq(dst, src): i64 { return bayan_u128_mod(dst, dst, src); }
 # takes neither: its asm block reduces with the unsigned `udiv`.
 # Callers that already reduce — Miller-Rabin, Pollard rho, RSA —
 # pay only the two extra divisions.
-# The wide fallback: full 128-bit product, then a 128-bit
-# remainder by shift-subtract. Correct for every input including
-# unreduced operands and a modulus at or above 2^63. Kept in its
-# own function so its locals cannot disturb the fixed frame
-# offsets the x86 asm block below depends on.
-fn _u64_mulmod_wide(a, b, m): i64 {
-    var pa: u128 = 0;
-    var pb: u128 = 0;
-    var pr: u128 = 0;
-    var pm: u128 = 0;
-    bayan_u128_from_u64(&pa, a);
-    bayan_u128_from_u64(&pb, b);
-    bayan_u128_from_u64(&pm, m);
-    bayan_u128_mul(&pr, &pa, &pb);
-    bayan_u128_mod(&pr, &pr, &pm);
-    return bayan_u128_lo(&pr);
-}
-
 fn bayan_u64_mulmod(a, b, m): i64 {
     var result = 0;
     var done = 0;

@@ -30,10 +30,10 @@
 # best-effort vec return — no clean -1 surface to migrate.
 
 # v5.8.30 — JsonError variants. `JsonIoErr` covers any underlying
-# IoError raised while reading the source file; `JsonParseErr` is
-# reserved for a future slot when the parser tracks structural
-# errors instead of best-effort recovery; `JsonOther` is the
-# catch-all. Keep variant-name prefix `Json` to avoid colliding
+# IoError raised while reading the source file, or a refused
+# allocation; `JsonParseErr` is a document the parse refuses, which
+# is one with a repeated key (1.11.3; nothing returned it before);
+# `JsonOther` is the catch-all. Keep variant-name prefix `Json` to avoid colliding
 # with IoError's `Io*` variants in the global enum-variant
 # namespace.
 enum JsonError {
@@ -288,28 +288,37 @@ fn _json_flat_skip_ws(data, slen, i): i64 {
 #
 # The value bytes are still captured VERBATIM (this flat API does
 # not decode escapes — the tagged-tree parser does); the backslash
-# only has to stop the quote from terminating the scan. A backslash in the
-# LAST byte steps i past slen; the loop test fails before anything is read
-# there, so the -1 costs no out-of-bounds load.
+# only has to stop the quote from terminating the scan. It steps over the byte
+# it escapes only when that byte is a quote or a backslash, the two that would
+# end or escape the string: any other stays in front of the loop and is checked
+# like the rest (1.11.3; a raw control byte or a byte that is not UTF-8 was
+# accepted behind a backslash, and bayan_json_build then rewrote it).
 #
 # A raw control byte or bytes that are not UTF-8 end the string too, as -1 (1.11.2): JSON forbids
 # both inside a string (RFC 8259 sections 7 and 8.1), and the tree parser refuses them, so the flat
-# parse stops there, the defect's member and every one after it absent. A plain ASCII run is
-# skipped a word at a time (_jp_plain_run).
+# parse stops there, the defect's member and every one after it absent. A run of text is found a
+# word at a time (_jp_text_run) and its UTF-8 checked once (_jp_utf8_bad, 1.11.3).
 fn _json_flat_str_end(data, slen, i): i64 {
     var bs: [u8] = 0;
     slice_set(&bs, data, slen);
     while (i < slen) {
         var c = bs[i];
         if (c == 34) { return i; }
-        if (c == 92) { i = i + 2; }
-        elif (c < 32) { return 0 - 1; }
-        elif (c >= 128) {
-            var n = _jp_utf8_len(data, slen, i);
-            if (n == 0) { return 0 - 1; }
-            i = i + n;
+        if (c == 92) {
+            i = i + 1;
+            if (i < slen && (bs[i] == 34 || bs[i] == 92)) { i = i + 1; }
         }
-        else { i = _jp_plain_run(data, slen, i); }
+        elif (c < 32) { return 0 - 1; }
+        else {
+            # ASCII first: most runs end there, and then nothing is scanned a second time.
+            var e = _jp_plain_run(data, slen, i);
+            if (e < slen && bs[e] >= 128) {
+                i = e;
+                e = _jp_text_run(data, slen, i);
+                if (_jp_utf8_bad(data, i, e) < e) { return 0 - 1; }
+            }
+            i = e;
+        }
     }
     return 0 - 1;
 }
@@ -488,16 +497,29 @@ fn _json_flat_key_dec(a, data, slen, kq, ke): i64 {
     return 0;
 }
 
+# The flat parse's refused allocation at the member that starts at `pos`: the key set given back,
+# the reason recorded. Returns 0, the parse's own answer.
+fn _json_flat_oom(ks, pos): i64 {
+    _jk_free(ks);
+    _json_err_msg = "out of memory";
+    _json_err_pos = pos;
+    return 0;
+}
+
 # 1.5.10 — Allocator-as-first-arg variant of bayan_json_parse: every allocation
 # (the vec, each key and value Str, each pair, each growth of the vec) goes
 # through `a`. Returns 0 when `a` refuses any of them, never a partial vec.
 #
+# Every 0 says why in bayan_json_last_error() (1.11.3): "duplicate key", or "out of memory". The
+# slots are cleared first, so a refusal no longer keeps an earlier call's "duplicate key". What a
+# refused parse had already taken stays with `a`: give it an arena, or the default heap.
+#
 # Parse like bayan_json_parse, allocating through `a`; 0 if `a` refuses any allocation.
 fn bayan_json_parse_a(a, src): i64 {
-    var pairs = vec_new_a(a);
-    if (pairs == 0) { return 0; }
     _json_err_msg = 0;
     _json_err_pos = 0;
+    var pairs = vec_new_a(a);
+    if (pairs == 0) { _json_err_msg = "out of memory"; return 0; }
     if (src == 0) { return pairs; }
     var data = str_data(src);
     var slen = str_len(src);
@@ -565,23 +587,24 @@ fn bayan_json_parse_a(a, src): i64 {
             ji = _json_flat_skip_ws(data, slen, ji);
             if (ji < slen && bs[ji] == 58) { break; }
             var kd = _json_flat_key_dec(a, data, slen, ks - 1, ke);
-            if (kd < 0) { return 0; }
+            if (kd < 0) { return _json_flat_oom(&kset, ks - 1); }
             var fresh = 0;
             if (kd == 0) { fresh = _jk_add(&kset, data + ks, ke - ks); }
             else { fresh = _jk_add(&kset, str_data(kd), str_len(kd)); }
-            if (fresh < 0) { return 0; }
+            if (fresh < 0) { return _json_flat_oom(&kset, ks - 1); }
             if (fresh == 0) {
+                _jk_free(&kset);
                 _json_err_msg = "duplicate key";
                 _json_err_pos = ks - 1;
                 return 0;
             }
             var k = str_new_a(a, data + ks, ke - ks);
-            if (k == 0) { return 0; }
+            if (k == 0) { return _json_flat_oom(&kset, ks - 1); }
             var v = str_new_a(a, data + vs, ve - vs);
-            if (v == 0) { return 0; }
+            if (v == 0) { return _json_flat_oom(&kset, ks - 1); }
             var p = bayan_json_pair_new_kind_a(a, k, v, vk);
-            if (p == 0) { return 0; }
-            if (vec_push_a(a, pairs, p) < 0) { return 0; }
+            if (p == 0) { return _json_flat_oom(&kset, ks - 1); }
+            if (vec_push_a(a, pairs, p) < 0) { return _json_flat_oom(&kset, ks - 1); }
         } else {
             # Where a key belongs. A stray `{` or `[` here used to be stepped
             # over byte by byte, so {"a":1, {"b":2}} surfaced the nested b.
@@ -679,21 +702,31 @@ fn bayan_json_get_int(pairs, key): i64 { return bayan_json_get_int_by_str(pairs,
 # A raw byte below 0x20 inside a string, which JSON forbids (the flat parser stops on one from
 # 1.11.2, so only a pair built by hand holds one), is written as \u00XX, which keeps the value and
 # the output valid. A refused allocation is 0 (1.11.2: a refused builder faulted and a refused
-# grow ended the process). Other bytes the flat parser tolerates in a document that is not JSON
+# grow ended the process), and so is a null vec, which is what bayan_json_parse gives for a
+# document it refuses, a null pair, and a pair whose key or value is null (1.11.3: each was a read
+# of address 0). Other bytes the flat parser tolerates in a document that is not JSON
 # (an unvalidated bare value such as `abc`, an escape JSON does not define) come
 # out as they went in.
 fn bayan_json_build(pairs): i64 {
+    if (pairs == 0) { return 0; }
     var a = default_alloc();
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0; }
-    if (_jb_add_a(a, sb, "{", 1) != 0) { return 0; }
+    return _jb_finish_a(a, sb, _json_build_pairs_a(a, sb, pairs));
+}
+
+# bayan_json_build's object into sb: 0, or -1 when a pair is null in part or an append is refused.
+fn _json_build_pairs_a(a, sb, pairs): i64 {
+    if (_jb_add_a(a, sb, "{", 1) != 0) { return 0 - 1; }
     var len = vec_len(pairs);
     var bi = 0;
     while (bi < len) {
         if (bi > 0) {
-            if (_jb_add_a(a, sb, ", ", 2) != 0) { return 0; }
+            if (_jb_add_a(a, sb, ", ", 2) != 0) { return 0 - 1; }
         }
         var p = vec_get(pairs, bi);
+        if (p == 0) { return 0 - 1; }
+        if (bayan_json_key(p) == 0 || bayan_json_value(p) == 0) { return 0 - 1; }
         var kind = bayan_json_pair_kind(p);
         var rc = 0;
         if (kind == JSON_K_TEXT) {
@@ -709,11 +742,10 @@ fn bayan_json_build(pairs): i64 {
                 else { rc = _jb_add_a(a, sb, str_data(v), str_len(v)); }
             }
         }
-        if (rc != 0) { return 0; }
+        if (rc != 0) { return 0 - 1; }
         bi = bi + 1;
     }
-    if (_jb_add_a(a, sb, "}", 1) != 0) { return 0; }
-    return str_builder_build_a(a, sb);
+    return _jb_add_a(a, sb, "}", 1);
 }
 
 # A raw string body from the flat parser, between quotes, through `a` (-1 when a grow is refused).
@@ -753,7 +785,9 @@ fn _json_flat_raw_string_a(a, sb, s): i64 {
 # is no cap left to exceed and no cliff to fall off.
 #
 # A refused allocation is 0, as an open failure is (1.11.2: a refused builder faulted on the first
-# append, and a refused grow ended the process).
+# append, and a refused grow ended the process). So is a read that fails part way (1.11.3): it was
+# taken for the end of the file, and the pairs read so far came back as the document. toml's reader
+# was corrected in 1.5.3; this copy of it was not.
 fn _json_slurp(path): Str {
     var fd = file_open(path, 0, 0);
     if (fd < 0) { return 0; }
@@ -763,19 +797,24 @@ fn _json_slurp(path): Str {
     if (sb == 0 || chunk == 0) { file_close(fd); return 0; }
     loop {
         var n = file_read(fd, chunk, 65536);
-        if (n <= 0) { break; }
-        if (_jb_add_a(a, sb, chunk, n) != 0) { file_close(fd); return 0; }
+        if (n == 0) { break; }
+        if (n < 0 || _jb_add_a(a, sb, chunk, n) != 0) { file_close(fd); return 0; }
     }
     file_close(fd);
     return str_builder_build_a(a, sb);
 }
 
-# An empty vec when the file cannot be opened or is empty, and also when the read
-# buffer's allocation is refused (_json_slurp gives 0 for both). 0 when an
-# allocation INSIDE the parse is refused, as bayan_json_parse returns (1.5.10).
+# An empty vec when the file cannot be opened or read to its end, or is empty, and
+# also when the read buffer's allocation is refused (_json_slurp gives 0 for all
+# but the empty file). 0 when the parse refuses: a duplicate key, or a refused
+# allocation inside it, as bayan_json_parse returns, with the reason in
+# bayan_json_last_error(), which is clear otherwise (1.11.3: it kept an earlier
+# call's).
 #
 # Parse a JSON file into the flat key/value pairs bayan_json_parse returns.
 fn bayan_json_parse_file(path): i64 {
+    _json_err_msg = 0;
+    _json_err_pos = 0;
     var src = _json_slurp(path);
     if (src == 0) { return vec_new(); }
     if (str_len(src) == 0) { return vec_new(); }
@@ -786,8 +825,10 @@ fn bayan_json_parse_file(path): i64 {
 # pushed through file_open_r / file_read_r so an underlying
 # IoError surfaces as Err(JsonIoErr) instead of being silently
 # converted to an empty vec (the back-compat behavior of
-# `bayan_json_parse_file`). A refused allocation inside the parse comes back as
-# Ok(0), bayan_json_parse's own 0 (1.5.10), not as an Err.
+# `bayan_json_parse_file`). Ok always holds a vec: a document the parse refuses for
+# a duplicate key is Err(JsonParseErr), and a refused allocation, reading or
+# parsing, Err(JsonIoErr) (1.11.3). Both were Ok(0), so a file a peer wrote came
+# back as a success whose first vec_len read address 0.
 fn bayan_json_parse_file_r(path): i64 {
     var fd_r_tag, fd_r = file_open_r(path, 0, 0);
     if (is_err_result(fd_r_tag) == 1) { return Err(JsonIoErr); }
@@ -807,11 +848,16 @@ fn bayan_json_parse_file_r(path): i64 {
     }
     sys_close(fd);
     if (total == 0) { return Err(JsonIoErr); }
-    # A refused allocation reading the file is Err (1.11.2), as a refused chunk was; one inside the
-    # parse is still Ok(0).
+    # A refused allocation reading the file is Err (1.11.2), as a refused chunk was, and so is one
+    # inside the parse (1.11.3).
     var src = str_builder_build_a(a, sb);
     if (src == 0) { return Err(JsonIoErr); }
-    return Ok(bayan_json_parse(src));
+    var pairs = bayan_json_parse(src);
+    if (pairs == 0) {
+        if (streq(_json_err_msg, "duplicate key") == 1) { return Err(JsonParseErr); }
+        return Err(JsonIoErr);
+    }
+    return Ok(pairs);
 }
 
 # ======================================================================
@@ -958,15 +1004,55 @@ fn bayan_json_v_str_new(s): i64 {
     return bayan_json_v_str_new_a(default_alloc(), s);
 }
 
+# A container's vec, with room for _JV_VEC_CAP elements where vec_new_a takes room for 16 (1.11.3).
+# An array costs a document two bytes, and its cell, vec header and 128-byte buffer took 176, so
+# nested empty arrays cost 84 bytes of heap for each byte of input; most containers are small. The
+# record is lib/vec.cyr's {data, len, cap}, and vec_push_a doubles it as it does any other. 0 when
+# refused, nothing kept.
+const _JV_VEC_CAP = 4;
+fn _jv_vec_a(a): i64 {
+    var v = alloc_via(a, 24);
+    if (v == 0) { return 0; }
+    var data = alloc_via(a, _JV_VEC_CAP * 8);
+    if (data == 0) { free_via(a, v); return 0; }
+    store64(v, data);
+    store64(v + 8, 0);
+    store64(v + 16, _JV_VEC_CAP);
+    return v;
+}
+
+# Push x onto the vec of a container THE PARSER BUILT through `a`, giving the buffer it outgrows back
+# to `a`: 0, or -1 when the growth is refused. vec_push_a leaves that buffer, and from 1.11.3 the
+# first growth comes at the fifth element. Only for a vec known to be `a`'s: the public _a pushes
+# take a container that may have been made through another allocator, and leave the buffer.
+fn _jv_grow_a(a, v, x): i64 {
+    var old = load64(v);
+    if (vec_push_a(a, v, x) < 0) { return 0 - 1; }
+    if (load64(v) != old) { free_via(a, old); }
+    return 0;
+}
+
+# bayan_json_v_obj_set_a for an object the parser built through `a` (_jv_grow_a). 0, or -1.
+fn _jv_obj_put_a(a, obj, key, val): i64 {
+    var p = _jv_pair_new_a(a, key, val);
+    if (p == 0) { return 0 - 1; }
+    return _jv_grow_a(a, load64(obj + 8), p);
+}
+
+# A container cell of `tag` with its empty vec, or 0 when refused, nothing kept.
+fn _jv_container_a(a, tag): i64 {
+    var v = _jv_alloc_a(a, tag);
+    if (v == 0) { return 0; }
+    var inner = _jv_vec_a(a);
+    if (inner == 0) { free_via(a, v); return 0; }
+    store64(v + 8, inner);
+    return v;
+}
+
 # v5.8.36 — Allocator-as-first-arg variant of bayan_json_v_arr_new.
 # Allocates BOTH the jv-cell AND the inner vec via `a`.
 fn bayan_json_v_arr_new_a(a): i64 {
-    var v = _jv_alloc_a(a, JTAG_ARR);
-    if (v == 0) { return 0; }
-    var inner = vec_new_a(a);
-    if (inner == 0) { return 0; }
-    store64(v + 8, inner);
-    return v;
+    return _jv_container_a(a, JTAG_ARR);
 }
 
 # Create an empty JTAG_ARR value. v5.8.36 wrapper. Append via
@@ -979,12 +1065,7 @@ fn bayan_json_v_arr_new(): i64 {
 # v5.8.36 — Allocator-as-first-arg variant of bayan_json_v_obj_new.
 # Allocates BOTH the jv-cell AND the inner pairs vec via `a`.
 fn bayan_json_v_obj_new_a(a): i64 {
-    var v = _jv_alloc_a(a, JTAG_OBJ);
-    if (v == 0) { return 0; }
-    var inner = vec_new_a(a);
-    if (inner == 0) { return 0; }
-    store64(v + 8, inner);
-    return v;
+    return _jv_container_a(a, JTAG_OBJ);
 }
 
 # Create an empty JTAG_OBJ value. v5.8.36 wrapper.
@@ -1034,8 +1115,13 @@ fn bayan_json_v_arr_push(arr, val): i64 {
 # a caller could build every cell of a tree through an arena and still leak the
 # pair cells onto the global bump, which is the shape that makes an arena look
 # like it is working while the per-request cost stays flat.
+#
+# A NULL KEY IS REFUSED, -1 and nothing stored (1.11.3), as a refused pair cell is. It is what a
+# refused str_from hands over, and every lookup and the builder read a key's bytes: one stored pair
+# with none was a fault at the next bayan_json_v_obj_get_by_cstr or bayan_json_v_build.
 fn bayan_json_v_obj_set_a(a, obj, key, val): i64 {
     if (obj == 0) { return 0 - 1; }
+    if (key == 0) { return 0 - 1; }
     if (load64(obj) != JTAG_OBJ) { return 0 - 1; }
     var p = _jv_pair_new_a(a, key, val);
     if (p == 0) { return 0 - 1; }
@@ -1051,10 +1137,12 @@ fn bayan_json_v_obj_set_a(a, obj, key, val): i64 {
 # Returns 0, as before, on success and for a null or non-object `obj`; -1 when the 16-byte pair
 # cell is refused, and nothing is stored (1.11.2). Until 1.11.2 it pushed the refused 0 as a pair
 # and reported success, and the next bayan_json_v_build of the object faulted on it (garjan
-# 2.6.3's audit). A refused growth of the pairs vec still ends the process, as vec_push does.
+# 2.6.3's audit). A null key is -1 too, as in bayan_json_v_obj_set_a (1.11.3). A refused growth of
+# the pairs vec still ends the process, as vec_push does.
 fn bayan_json_v_obj_set(obj, key, val): i64 {
     if (obj == 0) { return 0; }
     if (load64(obj) != JTAG_OBJ) { return 0; }
+    if (key == 0) { return 0 - 1; }
     var p = _jv_pair_new(key, val);
     if (p == 0) { return 0 - 1; }
     vec_push(load64(obj + 8), p);
@@ -1434,6 +1522,18 @@ const _JP_STATE_SIZE = 48;
 # refuses every duplicate, at any depth (1.11.1): opting in makes duplicates the caller's to judge.
 const JSON_OPT_KEEP_DUPLICATES = 1;
 
+# JSON_OPT_KEEP_OUT_OF_RANGE (1.11.3): a number past the largest double (`1e400`, a 401-digit
+# integer) is JTAG_FLOAT +inf or -inf with its span, and the stream passes the infinity's bits to
+# on_float, where the default refuses the document ("number out of range"). serde_json refuses such
+# a number only where a reader takes it, so one in a member the reader skips does not stop it. JSON
+# cannot spell an infinity, so a non-finite number from a parse is always an overflowed token: a
+# caller that takes the field refuses it, naming bayan_json_v_num_pos, and one that skips the member
+# never looks. bayan_json_v_build writes such a node as `null`, as any non-finite float.
+const JSON_OPT_KEEP_OUT_OF_RANGE = 2;
+
+# Every public option: what the parse entries keep of a caller's flags.
+const _JSON_OPT_ALL = 3;
+
 # Private: yaml's plain scalars keep 1.11.1's number answers (see _jp_read_number).
 const _JP_OPT_YAML_NUMBERS = 0x4000;
 
@@ -1458,8 +1558,10 @@ fn _jp_depth_cap(w): i64 {
     return m;
 }
 
-# Recursion-depth cap shared by both descents (value + streaming). 128 matches
-# serde_json's default, so Rust→Cyrius ports keep wire parity: a deeper
+# Recursion-depth cap shared by both descents (value + streaming): 128 containers
+# open at once. serde_json's limit is named 128 and opens 127 (it refuses when its
+# count-down reaches 0), so a document of exactly 128 levels parses here and not
+# there; a port that needs serde_json's answer on it passes a max_depth of 127. A deeper
 # document fails the parse with "nesting too deep" through the normal per-call
 # error path instead of overflowing the caller's stack (a hostile `[[[[…` body
 # costs 2 bytes per level, so any untrusted input can otherwise out-recurse any
@@ -1594,6 +1696,67 @@ fn _jp_plain_run(buf, len, i): i64 {
     return i;
 }
 
+# The index of the first byte at or after buf[i] that is `"`, `\` or below 0x20, or len: a run of
+# string text, its non-ASCII bytes included (1.11.3), which _jp_utf8_bad then checks in one pass.
+# _jp_plain_run's word test without its top-bit one, as _jb_escape_run's is, and read through the
+# slice the same way. Until 1.11.3 a string stopped at every byte from 0x80, and each character then
+# cost a call, a slice and a bounds-checked read per byte: Cyrillic or CJK text parsed at 13 to 18
+# times ASCII's cost a byte.
+fn _jp_text_run(buf, len, i): i64 {
+    var bs: [u8] = 0;
+    slice_set(&bs, buf, len);
+    var ones = 0x0101010101010101;
+    var high = 0x8080808080808080;
+    while (i + 8 <= len) {
+        var w = load64(buf + i);
+        if (bs[i + 7] != ((w >> 56) & 255)) { break; }
+        if (((w - ones * 32) & ~w & high) != 0) { break; }
+        var xq = w ^ (ones * 34);
+        if (((xq - ones) & ~xq & high) != 0) { break; }
+        var xb = w ^ (ones * 92);
+        if (((xb - ones) & ~xb & high) != 0) { break; }
+        i = i + 8;
+    }
+    while (i < len) {
+        var c = bs[i];
+        if (c == 34 || c == 92 || c < 32) { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+# The index of the first byte of buf[i, e) that starts no well-formed UTF-8 sequence ending by e, or
+# e (1.11.3). _jp_utf8_len's ranges, over a whole run. The caller's e is inside the document (a run
+# _jp_text_run found), and every read here is below it.
+fn _jp_utf8_bad(buf, i, e): i64 {
+    while (i < e) {
+        var c = load8(buf + i);
+        if (c < 128) {
+            i = i + 1;
+            while (i + 8 <= e && (load64(buf + i) & 0x8080808080808080) == 0) { i = i + 8; }
+        } else {
+            var n = 0;
+            var lo = 128;
+            var hi = 191;
+            if (c >= 0xC2 && c <= 0xDF) { n = 2; }
+            elif (c == 0xE0) { n = 3; lo = 0xA0; }
+            elif (c == 0xED) { n = 3; hi = 0x9F; }
+            elif (c >= 0xE1 && c <= 0xEF) { n = 3; }
+            elif (c == 0xF0) { n = 4; lo = 0x90; }
+            elif (c == 0xF4) { n = 4; hi = 0x8F; }
+            elif (c >= 0xF1 && c <= 0xF3) { n = 4; }
+            else { return i; }
+            if (n > e - i) { return i; }
+            var c1 = load8(buf + i + 1);
+            if (c1 < lo || c1 > hi) { return i; }
+            if (n > 2 && (load8(buf + i + 2) & 0xC0) != 0x80) { return i; }
+            if (n > 3 && (load8(buf + i + 3) & 0xC0) != 0x80) { return i; }
+            i = i + n;
+        }
+    }
+    return e;
+}
+
 # Copy n bytes from src to dst a word at a time (the stdlib's memcpy goes a byte at a time).
 fn _jp_copy(dst, src, n): i64 {
     var i = 0;
@@ -1691,8 +1854,8 @@ fn _jp_parse_string_a(a, ps): i64 {
         # does not end the scan. A trailing lone backslash pushes scan past
         # len and is caught by the check below.
         if (sc == 92) { scan = scan + 2; }
-        elif (sc < 32 || sc >= 128) { scan = scan + 1; }
-        else { scan = _jp_plain_run(buf, len, scan); }
+        elif (sc < 32) { scan = scan + 1; }
+        else { scan = _jp_text_run(buf, len, scan); }
     }
     if (scan >= len) { _jp_set_err(ps, "unterminated string", pos); return 0; }
     var cap = scan - pos + 1;
@@ -1766,16 +1929,11 @@ fn _jp_parse_string_a(a, ps): i64 {
             else { _jp_set_err(ps, "unknown escape sequence", pos); return 0; }
         }
         elif (c < 32) { _jp_set_err(ps, "control character in string", pos); return 0; }
-        elif (c >= 128) {
-            var un = _jp_utf8_len(buf, len, pos);
-            if (un == 0) { _jp_set_err(ps, "invalid UTF-8 in string", pos); return 0; }
-            _jp_copy(out + oi, buf + pos, un);
-            oi = oi + un;
-            pos = pos + un;
-        }
         else {
-            # A plain run, to the next byte that needs a decision.
-            var re = _jp_plain_run(buf, len, pos);
+            # A run of text, to the next byte that needs a decision, its UTF-8 checked once.
+            var re = _jp_text_run(buf, len, pos);
+            var ub = _jp_utf8_bad(buf, pos, re);
+            if (ub < re) { _jp_set_err(ps, "invalid UTF-8 in string", ub); return 0; }
             _jp_copy(out + oi, buf + pos, re - pos);
             oi = oi + re - pos;
             pos = re;
@@ -1951,7 +2109,8 @@ fn _jp_read_number(ps, out): i64 {
     var nb: i64[2];
     var pos = _jp_scan_number(ps, &nb);
     if (pos < 0) { return 0; }
-    var yaml = (load64(ps + 40) >> 48) & _JP_OPT_YAML_NUMBERS;
+    var opts = load64(ps + 40) >> 48;
+    var yaml = opts & _JP_OPT_YAML_NUMBERS;
     if (load64(&nb) == 0) {
         var iend = load64(&nb + 8);
         if (_jp_int_fits(buf + start, iend - start) == 1) {
@@ -1984,7 +2143,7 @@ fn _jp_read_number(ps, out): i64 {
         }
     }
     var fbits = _jp_atof(buf + start, pos - start);
-    if (yaml == 0 && _jp_f64_finite(fbits) == 0) {
+    if ((opts & (_JP_OPT_YAML_NUMBERS | JSON_OPT_KEEP_OUT_OF_RANGE)) == 0 && _jp_f64_finite(fbits) == 0) {
         _jp_set_err(ps, "number out of range", start);
         return 0;
     }
@@ -2166,7 +2325,7 @@ fn _jp_parse_array_a(a, ps): i64 {
     while (1 == 1) {
         var v = _jp_parse_value_a(a, ps);
         if (v == 0) { return 0; }
-        if (bayan_json_v_arr_push_a(a, arr, v) != 0) {
+        if (_jv_grow_a(a, load64(arr + 8), v) != 0) {
             _jp_set_err(ps, "out of memory in array", load64(ps + 16)); return 0;
         }
         _jp_skip_ws(ps);
@@ -2182,6 +2341,14 @@ fn _jp_parse_array_a(a, ps): i64 {
 # Back-compat wrapper over the allocator-threaded form.
 fn _jp_parse_array(ps): i64 {
     return _jp_parse_array_a(default_alloc(), ps);
+}
+
+# An object's refusal: the reason recorded, its key set given back (1.11.3: only a whole object gave
+# it back). Returns 0.
+fn _jp_obj_refuse(ps, ks, msg, pos): i64 {
+    _jp_set_err(ps, msg, pos);
+    _jk_free(ks);
+    return 0;
 }
 
 # Allocator-as-first-arg variant of _jp_parse_object.
@@ -2208,30 +2375,30 @@ fn _jp_parse_object_a(a, ps): i64 {
         _jp_skip_ws(ps);
         var kpos = load64(ps + 16);
         var k = _jp_parse_string_a(a, ps);
-        if (k == 0) { return 0; }
+        if (k == 0) { _jk_free(&ks); return 0; }
         if (keep == 0) {
             var fresh = _jk_add(&ks, str_data(k), str_len(k));
-            if (fresh == 0) { _jp_set_err(ps, "duplicate key", kpos); return 0; }
-            if (fresh < 0) { _jp_set_err(ps, "out of memory in object", kpos); return 0; }
+            if (fresh == 0) { return _jp_obj_refuse(ps, &ks, "duplicate key", kpos); }
+            if (fresh < 0) { return _jp_obj_refuse(ps, &ks, "out of memory in object", kpos); }
         }
         _jp_skip_ws(ps);
-        if (load64(ps + 16) >= len) { _jp_set_err(ps, "unterminated object", load64(ps + 16)); return 0; }
+        if (load64(ps + 16) >= len) { return _jp_obj_refuse(ps, &ks, "unterminated object", load64(ps + 16)); }
         if (bs[load64(ps + 16)] != 58) {
-            _jp_set_err(ps, "expected ':' after key", load64(ps + 16)); return 0;
+            return _jp_obj_refuse(ps, &ks, "expected ':' after key", load64(ps + 16));
         }
         store64(ps + 16, load64(ps + 16) + 1);
         _jp_skip_ws(ps);
         var val = _jp_parse_value_a(a, ps);
-        if (val == 0) { return 0; }
-        if (bayan_json_v_obj_set_a(a, obj, k, val) != 0) {
-            _jp_set_err(ps, "out of memory in object", load64(ps + 16)); return 0;
+        if (val == 0) { _jk_free(&ks); return 0; }
+        if (_jv_obj_put_a(a, obj, k, val) != 0) {
+            return _jp_obj_refuse(ps, &ks, "out of memory in object", load64(ps + 16));
         }
         _jp_skip_ws(ps);
-        if (load64(ps + 16) >= len) { _jp_set_err(ps, "unterminated object", load64(ps + 16)); return 0; }
+        if (load64(ps + 16) >= len) { return _jp_obj_refuse(ps, &ks, "unterminated object", load64(ps + 16)); }
         var c = bs[load64(ps + 16)];
         if (c == 44) { store64(ps + 16, load64(ps + 16) + 1); }
         elif (c == 125) { store64(ps + 16, load64(ps + 16) + 1); _jk_free(&ks); return obj; }
-        else { _jp_set_err(ps, "expected ',' or '}'", load64(ps + 16)); return 0; }
+        else { return _jp_obj_refuse(ps, &ks, "expected ',' or '}'", load64(ps + 16)); }
     }
     return 0;
 }
@@ -2266,7 +2433,9 @@ fn bayan_json_state_error_pos(ps): i64 { return load64(ps + 32); }
 # Allocator-as-first-arg variant of bayan_json_v_parse_ctx — the whole value
 # tree (cells, pair cells, decoded key/value strings, and any vec growth) lands
 # on `a`. Pair it with an arena + reset_via to make a parse cost nothing after
-# the request that needed it. Returns json_v* or 0; on 0 the error lives in `ps`
+# the request that needed it. A refused document leaves what was built of its tree
+# with `a` (the key sets are given back), so an allocator that frees wants an arena
+# in front of it here. Returns json_v* or 0; on 0 the error lives in `ps`
 # and an exhausted arena reports as a normal "out of memory in ..." parse error.
 fn bayan_json_v_parse_ctx_a(a, ps, buf, len): i64 {
     _jp_state_init(ps, buf, len);
@@ -2299,7 +2468,7 @@ fn bayan_json_v_parse_ctx(ps, buf, len): i64 {
 # Returns the tree on `a`, or 0 with the error in ps.
 fn bayan_json_v_parse_opts_a(a, ps, buf, len, flags, max_depth): i64 {
     _jp_state_init(ps, buf, len);
-    store64(ps + 40, _jp_opts_word(flags & JSON_OPT_KEEP_DUPLICATES, max_depth));
+    store64(ps + 40, _jp_opts_word(flags & _JSON_OPT_ALL, max_depth));
     return _jp_parse_doc_a(a, ps);
 }
 
@@ -2371,13 +2540,26 @@ fn bayan_json_v_parse_buf_a(a, buf, len): i64 {
 
 # === Serializer ===
 
+# Room for n more bytes in sb, or -1 when `a` refuses it. The buffer a grow replaces goes back to
+# `a` (1.11.3); the stdlib's grow leaves it, which an allocator that frees never recovers. The first
+# one is inside the builder's own record.
+fn _jb_room_a(a, sb, n): i64 {
+    var old = load64(sb);
+    if (_sb_grow_a(a, sb, n) != 0) { return 0 - 1; }
+    if (load64(sb) != old && old != sb + 24) { free_via(a, old); }
+    return 0;
+}
+
 # Append buf[0, n) to the builder through `a`: -1 when a grow is refused, else 0. The length is
 # the caller's, so no strlen (1.11.2: every `,` `:` `{` `}` and number went through
 # str_builder_add_cstr_a, a strlen each), and the bytes go a word at a time.
 fn _jb_add_a(a, sb, p, n): i64 {
     if (n <= 0) { return 0; }
-    if (_sb_grow_a(a, sb, n) != 0) { return 0 - 1; }
     var len = load64(sb + 8);
+    # Tested here and not by a call: this runs for every bracket and comma.
+    if (len + n > load64(sb + 16)) {
+        if (_jb_room_a(a, sb, n) != 0) { return 0 - 1; }
+    }
     _jp_copy(load64(sb) + len, p, n);
     store64(sb + 8, len + n);
     return 0;
@@ -2402,12 +2584,16 @@ fn _jb_u64_dec(n, dst): i64 {
 # 147.7 µs to build, 36 ns a byte (agnosai's measurement, cyrius 6.7.18). The bytes before the
 # next one that needs an escape now go in one append, found a word at a time; a byte from 0x80 is
 # never escaped, so UTF-8 passes through whole.
+#
+# A null Str is -1 too (1.11.3), as a null pair is: a refused str_from handed to
+# bayan_json_v_str_new is stored as it came, and was read here.
 fn _jb_append_string_a(a, sb, s): i64 {
+    if (s == 0) { return 0 - 1; }
     var data = str_data(s);
     var slen = str_len(s);
     # Room for the whole string and its quotes at once: the builder grows (and copies what it
     # holds, through the stdlib's byte-at-a-time memcpy) once, not once per doubling.
-    if (_sb_grow_a(a, sb, slen + 2) != 0) { return 0 - 1; }
+    if (_jb_room_a(a, sb, slen + 2) != 0) { return 0 - 1; }
     if (_jb_add_a(a, sb, "\"", 1) != 0) { return 0 - 1; }
     var i = 0;
     while (i < slen) {
@@ -2584,8 +2770,18 @@ fn _jb_walk_a(a, sb, v, indent, level): i64 {
 fn bayan_json_v_build_a(a, v): i64 {
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0; }
-    if (_jb_walk_a(a, sb, v, 0, 0) != 0) { return 0; }
-    return _jb_build_a(a, sb);
+    return _jb_finish_a(a, sb, _jb_walk_a(a, sb, v, 0, 0));
+}
+
+# The end of every build: sb's bytes as a Str when rc is 0, and 0 when it is not, with the builder
+# and its buffer given back either way (1.11.3: both stayed with `a`, so a response an allocator
+# could free cost several times its size in what it could not).
+fn _jb_finish_a(a, sb, rc): i64 {
+    var out = 0;
+    if (rc == 0) { out = _jb_build_a(a, sb); }
+    if (load64(sb) != sb + 24) { free_via(a, load64(sb)); }
+    free_via(a, sb);
+    return out;
 }
 
 # The builder's bytes as a fresh NUL-terminated Str through `a`, or 0 when refused:
@@ -2596,7 +2792,9 @@ fn _jb_build_a(a, sb): i64 {
     if (out == 0) { return 0; }
     _jp_copy(out, load64(sb), total);
     store8(out + total, 0);
-    return str_new_a(a, out, total);
+    var s = str_new_a(a, out, total);
+    if (s == 0) { free_via(a, out); }
+    return s;
 }
 
 # bayan_json_v_build — serialize a tagged value tree to a Str (compact), or 0 when an allocation
@@ -2620,8 +2818,7 @@ fn bayan_json_v_build_pretty_a(a, v, indent): i64 {
     if (indent <= 0) { return bayan_json_v_build_a(a, v); }
     var sb = str_builder_new_a(a);
     if (sb == 0) { return 0; }
-    if (_jb_walk_a(a, sb, v, indent, 0) != 0) { return 0; }
-    return _jb_build_a(a, sb);
+    return _jb_finish_a(a, sb, _jb_walk_a(a, sb, v, indent, 0));
 }
 
 # ======================================================================
@@ -2675,7 +2872,8 @@ var _JS_HANDLER_SIZE = 104;
 # Allocate a handler with all callback slots 0 (no-op). `ctx` is the
 # user pointer threaded through every callback as its first argument.
 fn bayan_json_stream_handler_new(ctx): i64 {
-    var h = alloc(_JS_HANDLER_SIZE);
+    var h = alloc_via(default_alloc(), _JS_HANDLER_SIZE);
+    if (h == 0) { return 0; }
     var i = 0;
     while (i < _JS_HANDLER_SIZE) { store64(h + i, 0); i = i + 8; }
     store64(h, ctx);
@@ -2726,7 +2924,7 @@ fn _js_parse_number(ps, h): i64 {
     return 0;
 }
 
-fn _js_parse_array(ps, h): i64 {
+fn _js_parse_array(a, ps, h): i64 {
     var buf = load64(ps);
     var len = load64(ps + 8);
     var bs: [u8] = 0;
@@ -2743,7 +2941,7 @@ fn _js_parse_array(ps, h): i64 {
         return 0;
     }
     while (1 == 1) {
-        if (_js_parse_value(ps, h) != 0) { return 0 - 1; }
+        if (_js_parse_value(a, ps, h) != 0) { return 0 - 1; }
         _jp_skip_ws(ps);
         if (load64(ps + 16) >= len) { _js_emit_error(ps, h, "unterminated array"); return 0 - 1; }
         var c = bs[load64(ps + 16)];
@@ -2758,7 +2956,14 @@ fn _js_parse_array(ps, h): i64 {
     return 0;
 }
 
-fn _js_parse_object(ps, h): i64 {
+# An object's refusal in the stream: its key set given back, the error emitted. Returns -1.
+fn _js_obj_refuse(ps, h, ks, msg): i64 {
+    _jk_free(ks);
+    _js_emit_error(ps, h, msg);
+    return 0 - 1;
+}
+
+fn _js_parse_object(a, ps, h): i64 {
     var buf = load64(ps);
     var len = load64(ps + 8);
     var bs: [u8] = 0;
@@ -2778,29 +2983,30 @@ fn _js_parse_object(ps, h): i64 {
     # them (JSON_OPT_KEEP_DUPLICATES, 1.11.2): then each fires, in document order.
     var keep = (load64(ps + 40) >> 48) & JSON_OPT_KEEP_DUPLICATES;
     var ks[_JK_SIZE];
-    _jk_init(&ks, default_alloc());
+    _jk_init(&ks, a);
     while (1 == 1) {
         _jp_skip_ws(ps);
         var kpos = load64(ps + 16);
-        var k = _jp_parse_string(ps);
-        if (k == 0) { _js_relay_err(ps, h); return 0 - 1; }
+        var k = _jp_parse_string_a(a, ps);
+        if (k == 0) { _jk_free(&ks); _js_relay_err(ps, h); return 0 - 1; }
         var fresh = 1;
         if (keep == 0) { fresh = _jk_add(&ks, str_data(k), str_len(k)); }
         if (fresh <= 0) {
             if (fresh == 0) { _jp_set_err(ps, "duplicate key", kpos); }
             else { _jp_set_err(ps, "out of memory in object", kpos); }
+            _jk_free(&ks);
             _js_relay_err(ps, h);
             return 0 - 1;
         }
         var fp_k = _js_cb(h, JS_EV_KEY);
         if (fp_k != 0) { fncall2(fp_k, _js_ctx(h), k); }
         _jp_skip_ws(ps);
-        if (load64(ps + 16) >= len) { _js_emit_error(ps, h, "unterminated object"); return 0 - 1; }
-        if (bs[load64(ps + 16)] != 58) { _js_emit_error(ps, h, "expected ':' after key"); return 0 - 1; }
+        if (load64(ps + 16) >= len) { return _js_obj_refuse(ps, h, &ks, "unterminated object"); }
+        if (bs[load64(ps + 16)] != 58) { return _js_obj_refuse(ps, h, &ks, "expected ':' after key"); }
         store64(ps + 16, load64(ps + 16) + 1);
-        if (_js_parse_value(ps, h) != 0) { return 0 - 1; }
+        if (_js_parse_value(a, ps, h) != 0) { _jk_free(&ks); return 0 - 1; }
         _jp_skip_ws(ps);
-        if (load64(ps + 16) >= len) { _js_emit_error(ps, h, "unterminated object"); return 0 - 1; }
+        if (load64(ps + 16) >= len) { return _js_obj_refuse(ps, h, &ks, "unterminated object"); }
         var c = bs[load64(ps + 16)];
         if (c == 44) { store64(ps + 16, load64(ps + 16) + 1); }
         elif (c == 125) {
@@ -2809,12 +3015,12 @@ fn _js_parse_object(ps, h): i64 {
             var fp_e2 = _js_cb(h, JS_EV_OBJECT_END);
             if (fp_e2 != 0) { fncall1(fp_e2, _js_ctx(h)); }
             return 0;
-        } else { _js_emit_error(ps, h, "expected ',' or '}'"); return 0 - 1; }
+        } else { return _js_obj_refuse(ps, h, &ks, "expected ',' or '}'"); }
     }
     return 0;
 }
 
-fn _js_parse_value(ps, h): i64 {
+fn _js_parse_value(a, ps, h): i64 {
     _jp_skip_ws(ps);
     var buf = load64(ps);
     var len = load64(ps + 8);
@@ -2830,13 +3036,13 @@ fn _js_parse_value(ps, h): i64 {
         if ((depth & 0xFFFFFF) >= _jp_depth_cap(depth)) { _js_emit_error(ps, h, "nesting too deep"); return 0 - 1; }
         store64(ps + 40, depth + 1);
         var rc = 0;
-        if (c == 123) { rc = _js_parse_object(ps, h); }
-        else          { rc = _js_parse_array(ps, h); }
+        if (c == 123) { rc = _js_parse_object(a, ps, h); }
+        else          { rc = _js_parse_array(a, ps, h); }
         store64(ps + 40, depth);
         return rc;
     }
     if (c == 34)  {
-        var s = _jp_parse_string(ps);
+        var s = _jp_parse_string_a(a, ps);
         if (s == 0) { _js_relay_err(ps, h); return 0 - 1; }
         var fp_s = _js_cb(h, JS_EV_STRING);
         if (fp_s != 0) { fncall2(fp_s, _js_ctx(h), s); }
@@ -2889,13 +3095,21 @@ fn bayan_json_stream_parse(buf, len, h): i64 {
 
 # bayan_json_stream_parse with options (1.11.2): `flags` and `max_depth` as
 # bayan_json_v_parse_opts_a takes them. JSON_OPT_KEEP_DUPLICATES fires on_key for every key, a
-# repeated one included, in document order.
+# repeated one included, in document order; JSON_OPT_KEEP_OUT_OF_RANGE passes +-inf's bits to on_float.
 fn bayan_json_stream_parse_opts(buf, len, h, flags, max_depth): i64 {
+    return bayan_json_stream_parse_opts_a(default_alloc(), buf, len, h, flags, max_depth);
+}
+
+# bayan_json_stream_parse_opts allocating through `a` (1.11.3): each key and string a callback is
+# handed, and the key sets. They live until `a` is reset, so a callback that keeps one past that
+# copies it. The other entries allocate on default_alloc(), which never frees: every string of every
+# document streamed stayed in the heap for the life of the process.
+fn bayan_json_stream_parse_opts_a(a, buf, len, h, flags, max_depth): i64 {
     var ps[_JP_STATE_SIZE];
     _jp_state_init(&ps, buf, len);
-    store64(&ps + 40, _jp_opts_word(flags & JSON_OPT_KEEP_DUPLICATES, max_depth));
+    store64(&ps + 40, _jp_opts_word(flags & _JSON_OPT_ALL, max_depth));
     var rc = 0;
-    if (_js_parse_value(&ps, h) != 0) {
+    if (_js_parse_value(a, &ps, h) != 0) {
         rc = 0 - 1;
     } else {
         _jp_skip_ws(&ps);
@@ -2960,6 +3174,60 @@ fn _jp_obj_lookup(v, buf, len): i64 {
     return 0;
 }
 
+# Look up the reference token tok[0, n) as a key of the OBJ value `v`, or 0. `keylen` is the key it
+# spells, in bytes (_jp_token_len). Compared in place, the escapes decoded as they are met (1.11.3):
+# each token of each lookup used to be copied into 48 bytes or more of heap that nothing freed.
+# Length-explicit, so a key with an interior NUL (through `\u0000`) still matches.  #skip-lint: \u-escape notation, not a deferral
+fn _jp_token_lookup(v, tok, n, keylen): i64 {
+    if (load64(v) != JTAG_OBJ) { return 0; }
+    var pairs = load64(v + 8);
+    var cnt = vec_len(pairs);
+    var i = 0;
+    while (i < cnt) {
+        var p = vec_get(pairs, i);
+        var ks = load64(p);
+        if (str_len(ks) == keylen && _jp_token_eq(tok, n, str_data(ks)) == 1) { return load64(p + 8); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The bytes the key spelled by tok[0, n) takes: each escape, `~0` or `~1`, is one. -1 when a `~` is
+# followed by anything else or ends the token, which no pointer may hold.
+fn _jp_token_len(tok, n): i64 {
+    var out = 0;
+    var i = 0;
+    while (i < n) {
+        if (load8(tok + i) == 126) {
+            i = i + 1;
+            if (i >= n) { return 0 - 1; }
+            var e = load8(tok + i);
+            if (e != 48 && e != 49) { return 0 - 1; }
+        }
+        out = out + 1;
+        i = i + 1;
+    }
+    return out;
+}
+
+# 1 when the key spelled by tok[0, n), whose escapes are valid, is the bytes at `key`, which are as
+# many as it spells.
+fn _jp_token_eq(tok, n, key): i64 {
+    var k = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(tok + i);
+        if (c == 126) {
+            i = i + 1;
+            if (load8(tok + i) == 49) { c = 47; }
+        }
+        if (load8(key + k) != c) { return 0; }
+        k = k + 1;
+        i = i + 1;
+    }
+    return 1;
+}
+
 # Parse (buf, len) as a strict array index per RFC 6901 §4. Returns
 # index >= 0, or -1 on invalid (leading zero, non-digit, empty,
 # the "-" next-element token, etc.).
@@ -2978,45 +3246,18 @@ fn _jp_parse_idx(buf, len): i64 {
         # a 3-element array, "/1" followed by 64 zeros selected element 0 and
         # "/18446744073709551618" selected element 2. An out-of-range pointer
         # must resolve to nothing, not to a neighbouring element chosen by
-        # arithmetic wraparound. No array can hold 10^18 elements, so anything
-        # past that is out of range by construction.
-        if (n > 999999999999999999) { return 0 - 1; }
+        # arithmetic wraparound. No array can hold 10^17 elements, so anything
+        # past that is out of range by construction. The test stops a digit before
+        # i64's edge (1.11.3): at 10^18 the next digit could still pass 2^63, where n is
+        # negative, the test false, and "/92233720368547758080" (5 * 2^64) element 0.
+        if (n >= 100000000000000000) { return 0 - 1; }
         n = n * 10 + (c - 48);
         i = i + 1;
     }
     return n;
 }
 
-# Unescape one reference token from (src, src_len) into a freshly
-# allocated buffer. Layout: u64 length prefix at offset 0, decoded
-# bytes from offset 8, NUL byte at offset 8+len. Returns the alloc
-# pointer, or 0 on bad escape (lone "~" or "~X" where X != 0/1).
-fn _jp_token_unescape(src, src_len): i64 {
-    var out = alloc(src_len + 8 + 1);
-    var oi = 0;
-    var i = 0;
-    while (i < src_len) {
-        var c = load8(src + i);
-        if (c == 126) {
-            i = i + 1;
-            if (i >= src_len) { return 0; }
-            var e = load8(src + i);
-            if      (e == 48) { store8(out + 8 + oi, 126); oi = oi + 1; }
-            elif    (e == 49) { store8(out + 8 + oi,  47); oi = oi + 1; }
-            else { return 0; }
-            i = i + 1;
-        } else {
-            store8(out + 8 + oi, c);
-            oi = oi + 1;
-            i = i + 1;
-        }
-    }
-    store8(out + 8 + oi, 0);
-    store64(out, oi);
-    return out;
-}
-
-# Public entry — explicit buf+len pointer string.
+# Public entry — explicit buf+len pointer string. Takes no heap.
 fn bayan_json_v_pointer_cstr(v, ptr, plen): i64 {
     if (v == 0) { return 0; }
     if (plen == 0) { return v; }
@@ -3030,16 +3271,14 @@ fn bayan_json_v_pointer_cstr(v, ptr, plen): i64 {
             pos = pos + 1;
         }
         var tok_len = pos - start;
-        var ub = _jp_token_unescape(ptr + start, tok_len);
-        if (ub == 0) { return 0; }
-        var ulen = load64(ub);
-        var ubuf = ub + 8;
-        if (cur == 0) { return 0; }
+        var klen = _jp_token_len(ptr + start, tok_len);
+        if (klen < 0) { return 0; }
         var t = load64(cur);
         if (t == JTAG_OBJ) {
-            cur = _jp_obj_lookup(cur, ubuf, ulen);
+            cur = _jp_token_lookup(cur, ptr + start, tok_len, klen);
         } elif (t == JTAG_ARR) {
-            var idx = _jp_parse_idx(ubuf, ulen);
+            # An index is digits, so a token with an escape in it is none, unescaped or not.
+            var idx = _jp_parse_idx(ptr + start, tok_len);
             if (idx < 0) { return 0; }
             cur = bayan_json_v_arr_get(cur, idx);
         } else {

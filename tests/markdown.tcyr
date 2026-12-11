@@ -1,0 +1,330 @@
+# tests/markdown.tcyr — bayan 1.11.3's Markdown repairs, each against the answer it replaced.
+#
+# An audit of src/markdown.cyr against micromark, md4c and commonmark-java found two ways to make a
+# small document into a very large one (a long URL referenced many times, and many small tables of
+# short rows), four readings of the grammar that differed from CommonMark 0.31.2, two costs that
+# grew with what was open or with a table's size rather than with the text, and a table row or cell
+# that rendered as nothing. The upstream examples in tests/vectors.tcyr passed throughout: none of
+# them is long, deep, or holds a control character. What these repairs cost in time is measured by
+# tests/markdown_scaling.cyr; here it is bytes and counts.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+
+include "src/markdown_entities.cyr"
+include "src/markdown_unicode.cyr"
+include "src/markdown.cyr"
+
+alloc_init();
+
+# The HTML of C string src parsed with `flags`, compared with `want`; prints what it got when it
+# differs.
+fn _mh_is(src, flags, want, name): i64 {
+    var d = bayan_markdown_parse_ext(str_from(src), flags);
+    if (d == 0) { return assert_eq(0, 1, name); }
+    var h = bayan_markdown_to_html(d);
+    if (str_eq_cstr(h, want) == 0) {
+        print("  got: ", 7);
+        print(str_data(h), str_len(h));
+    }
+    return assert_eq(str_eq_cstr(h, want), 1, name);
+}
+
+fn _rep(sb, unit, k): i64 {
+    while (k > 0) { str_builder_add_cstr(sb, unit); k = k - 1; }
+    return 0;
+}
+
+# The children of n that are of `kind`.
+fn _count(n, kind): i64 {
+    var k = 0;
+    var c = bayan_markdown_first_child(n);
+    while (c != 0) {
+        if (bayan_markdown_kind(c) == kind) { k = k + 1; }
+        c = bayan_markdown_next(c);
+    }
+    return k;
+}
+
+# The length of a TEXT node's literal; -1 for a node without one.
+fn _textlen(n): i64 {
+    var t = bayan_markdown_text(n);
+    if (t == 0) { return 0 - 1; }
+    return str_len(t);
+}
+
+test_group("markdown: last_error is a C string from the start");
+# Before anything else here parses. It was documented as 0 for none, and has always been "".
+assert_eq(streq(bayan_markdown_last_error(), ""), 1, "\"\" before the first failure");
+
+test_group("markdown: what references may repeat is bounded");
+# One definition of 5,000 bytes (half of them its url, half its title), then `refs` references to
+# it, after `pad` bytes of other text. 100,000 / 5,000 = 20 may be links in a short document.
+fn _refdoc(pad, ref, refs): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[a]: /");
+    _rep(sb, "u", 2499);
+    str_builder_add_cstr(sb, " '");
+    _rep(sb, "t", 2500);
+    str_builder_add_cstr(sb, "'\n\n");
+    if (pad > 0) { _rep(sb, "x", pad); str_builder_add_cstr(sb, "\n\n"); }
+    _rep(sb, ref, refs);
+    return str_builder_build(sb);
+}
+var rd = _refdoc(0, "[a] ", 1000);
+var rt = bayan_markdown_parse(rd);
+var rp = bayan_markdown_first_child(rt);
+assert_eq(_count(rp, MD_K_LINK), 20, "a short document's references repeat 100,000 bytes, 20 of 5,000");
+assert_eq(_textlen(bayan_markdown_last_child(rp)), 980 * 4, "(and the other 980 are their source text)");
+assert_lt(str_len(bayan_markdown_to_html(rt)), 110000, "(9 KB in, under 110 KB of HTML; it was 5 MB)");
+rp = bayan_markdown_first_child(bayan_markdown_parse(_refdoc(0, "![a] ", 1000)));
+assert_eq(_count(rp, MD_K_IMAGE), 20, "images spend the same bytes");
+rp = bayan_markdown_first_child(bayan_markdown_parse(_refdoc(0, "[a][]", 10)));
+assert_eq(_count(rp, MD_K_LINK), 10, "(and within them every reference is a link)");
+# Past 100,000 bytes the bound is the document's own length.
+var rl = _refdoc(200000, "[a] ", 1000);
+rp = bayan_markdown_last_child(bayan_markdown_parse(rl));
+assert_eq(_count(rp, MD_K_LINK), str_len(rl) / 5000, "a longer document's references repeat its own length");
+assert_gt(str_len(rl) / 5000, 40, "(which is over 200,000 bytes, 41 of 5,000)");
+# What is refused is the one reference: a smaller one that fits, and an inline link, still link.
+var rb = str_builder_new();
+str_builder_add_cstr(rb, "[b]: /v\n[a]: /");
+_rep(rb, "u", 5000);
+str_builder_add_cstr(rb, "\n\n");
+_rep(rb, "[a] ", 20);
+str_builder_add_cstr(rb, "[b] [c](/w)");
+rp = bayan_markdown_first_child(bayan_markdown_parse(str_builder_build(rb)));
+assert_eq(_count(rp, MD_K_LINK), 21, "past the bound a shorter reference that fits is a link, and so is an inline link");
+assert_streq(str_cstr(bayan_markdown_url(bayan_markdown_last_child(rp))), "/w", "(the inline one)");
+
+test_group("markdown: one document, one budget of filled cells");
+# A table of 1,024 columns and `rows` one-cell rows fills in 1,023 cells a row.
+fn _wide(sb, rows): i64 {
+    _rep(sb, "|a", 1024);
+    str_builder_add_cstr(sb, "\n");
+    _rep(sb, "|-", 1024);
+    str_builder_add_cstr(sb, "\n");
+    _rep(sb, "a\n", rows);
+    str_builder_add_cstr(sb, "\n");
+    return 0;
+}
+var tw = str_builder_new();
+_wide(tw, 300);
+_wide(tw, 300);
+str_builder_add_cstr(tw, "|a|b|\n|-|-|\n|c|d|\n");
+var tu0 = alloc_used();
+var td = bayan_markdown_parse_ext(str_builder_build(tw), MD_EXT_TABLES);
+var tu = alloc_used() - tu0;
+assert_neq(td, 0, "a document that spends the budget still parses");
+assert_eq(_count(td, MD_K_TABLE), 2, "its first two tables are tables");
+var t1 = bayan_markdown_first_child(td);
+var t2 = bayan_markdown_next(t1);
+assert_eq(bayan_markdown_child_count(t1), 301, "the first has every row");
+assert_eq(bayan_markdown_child_count(t2), 214, "the second the rows left of 524,288 filled cells (it had all 300)");
+assert_eq(bayan_markdown_kind(bayan_markdown_next(t2)), MD_K_PARAGRAPH, "(and the lines after them are a paragraph)");
+assert_eq(bayan_markdown_kind(bayan_markdown_last_child(td)), MD_K_PARAGRAPH, "a table after the budget is spent is not begun, and is text");
+assert_eq(streq(bayan_markdown_last_error(), ""), 1, "(not a failure with no reason)");
+# An empty cell is its node and nothing else: it had two content buffers of 72 bytes between them.
+assert_lt(tu / 524288, 136, "a filled cell costs its 128-byte node (200 bytes until 1.11.3)");
+_mh_is("|a|b|c|\n|-|:-:|-|\n||x|\n| |\n", MD_EXT_TABLES, "<table>\n<thead>\n<tr>\n<th>a</th>\n<th align=\"center\">b</th>\n<th>c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td></td>\n<td align=\"center\">x</td>\n<td></td>\n</tr>\n<tr>\n<td></td>\n<td align=\"center\"></td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+  "empty cells, written and filled in, render as empty cells");
+
+test_group("markdown: a link label holds 999 characters, not bytes");
+# 1 when a label of `pre` and then k of `unit` is defined and a reference to it, written with
+# `after` behind it, links.
+fn _label(pre, unit, k, after): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[");
+    str_builder_add_cstr(sb, pre);
+    _rep(sb, unit, k);
+    str_builder_add_cstr(sb, "]: /u\n\n[");
+    str_builder_add_cstr(sb, pre);
+    _rep(sb, unit, k);
+    str_builder_add_cstr(sb, "]");
+    str_builder_add_cstr(sb, after);
+    var p = bayan_markdown_first_child(bayan_markdown_parse(str_builder_build(sb)));
+    return _count(p, MD_K_LINK);
+}
+# The reference as `[text][label]`: its label is read by the scanner a definition's is, where the
+# shortcut above is the text between two brackets already matched.
+fn _full(pre, unit, k): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[");
+    str_builder_add_cstr(sb, pre);
+    _rep(sb, unit, k);
+    str_builder_add_cstr(sb, "]: /u\n\n[t][");
+    str_builder_add_cstr(sb, pre);
+    _rep(sb, unit, k);
+    str_builder_add_cstr(sb, "]");
+    var p = bayan_markdown_first_child(bayan_markdown_parse(str_builder_build(sb)));
+    return _count(p, MD_K_LINK);
+}
+assert_eq(_label("", "\xe6\xbc\xa2", 334, ""), 1, "334 three-byte characters (1,002 bytes) link");
+assert_eq(_label("", "\xe6\xbc\xa2", 999, ""), 1, "999 do");
+assert_eq(_label("", "\xe6\xbc\xa2", 999, "[]"), 1, "(and as a collapsed reference)");
+assert_eq(_full("", "\xe6\xbc\xa2", 999), 1, "(and as a full one)");
+assert_eq(_label("", "\xe6\xbc\xa2", 1000, ""), 0, "1,000 do not");
+assert_eq(_label("", "\xe6\xbc\xa2", 1000, "[]"), 0, "(nor as a collapsed reference)");
+assert_eq(_full("", "\xe6\xbc\xa2", 1000), 0, "(nor as a full one)");
+assert_eq(_label("", "\xf0\x9f\x98\x80", 999, ""), 1, "999 four-byte characters link");
+assert_eq(_label("", "a", 999, ""), 1, "999 ASCII characters link, as before");
+assert_eq(_label("", "a", 1000, ""), 0, "and 1,000 do not");
+assert_eq(_label("\\]", "a", 997, "") + _full("\\]", "a", 997), 2, "an escape is two characters: 997 more link");
+assert_eq(_label("\\]", "a", 998, "") + _full("\\]", "a", 998), 0, "(998 do not)");
+assert_eq(_label("\\\xc3\xa9", "a", 997, "") + _full("\\\xc3\xa9", "a", 997), 2, "a backslash and a two-byte character are two too");
+assert_eq(_label("\\\xc3\xa9", "a", 998, "") + _full("\\\xc3\xa9", "a", 998), 0, "(998 more do not)");
+assert_eq(_label("", "\x80", 999, ""), 1, "a byte that is not UTF-8 is a character");
+assert_eq(_label("", "\x80", 1000, ""), 0, "(so a run of them does not escape the limit)");
+# What the limit refuses is text: the definition, and a reference whose label only collapses to one.
+fn _defs_left(pre, k): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[");
+    str_builder_add_cstr(sb, pre);
+    _rep(sb, "a", k);
+    str_builder_add_cstr(sb, "]: /u");
+    return bayan_markdown_child_count(bayan_markdown_parse(str_builder_build(sb)));
+}
+assert_eq(_defs_left("", 999) + _defs_left("\\]", 997), 0, "a definition with a label of 999 is one, and leaves nothing");
+assert_eq(_defs_left("", 1000) + _defs_left("\\]", 998), 2, "with one of 1,000 it is a paragraph");
+fn _spaced(k): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[a b]: /u\n\n[a");
+    _rep(sb, " ", k);
+    str_builder_add_cstr(sb, "b]");
+    return _count(bayan_markdown_first_child(bayan_markdown_parse(str_builder_build(sb))), MD_K_LINK);
+}
+assert_eq(_spaced(997), 1, "a label is measured as written: `a`, 997 spaces and `b` link to `a b`");
+assert_eq(_spaced(998), 0, "(998 do not)");
+
+test_group("markdown: VT and FF are content");
+_mh_is("\x0c", 0, "<p>\x0c</p>\n", "a paragraph of one form feed (it disappeared)");
+_mh_is("a\x0b", 0, "<p>a\x0b</p>\n", "a trailing vertical tab");
+_mh_is("\x0ca", 0, "<p>\x0ca</p>\n", "a leading form feed");
+_mh_is("# \x0ca\x0b", 0, "<h1>\x0ca\x0b</h1>\n", "in an ATX heading");
+_mh_is("\x0c\n===", 0, "<h1>\x0c</h1>\n", "a setext heading of one (its underline was a paragraph)");
+_mh_is("[a]: /u\n\x0c\n\n[a]", 0, "<p>\x0c</p>\n<p><a href=\"/u\">a</a></p>\n", "after a definition");
+_mh_is("  a \t \n  b  \n", 0, "<p>a \t\nb</p>\n", "spaces and tabs at the ends are still stripped");
+_mh_is("|\x0c a\x0b|\n|-|\n", MD_EXT_TABLES, "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n", "a table cell is trimmed as cmark-gfm trims it");
+
+test_group("markdown: a line ending strips only the spaces the source has");
+_mh_is("a&#32;\nb", 0, "<p>a \nb</p>\n", "a space written as an entity stays");
+_mh_is("a&#32;&#32;\nb", 0, "<p>a  \nb</p>\n", "two of them stay, and are no hard break");
+_mh_is("a&#32;  \nb", 0, "<p>a <br />\nb</p>\n", "two written out after one are a hard break, and only they go");
+_mh_is("a \nb  \nc", 0, "<p>a\nb<br />\nc</p>\n", "written spaces are stripped as before");
+
+test_group("markdown: a byte that is not UTF-8 before a delimiter run is U+FFFD");
+# `a` U+FFFD `_b_` is what each of these is to the rules for emphasis.
+_mh_is("a\xef\xbf\xbd_b_", 0, "<p>a\xef\xbf\xbd<em>b</em></p>\n", "with the character itself, _b_ is emphasis");
+_mh_is("a\x80_b_", 0, "<p>a\x80<em>b</em></p>\n", "after a stray continuation byte too (the `a` before it decided)");
+_mh_is("a\xc3\xa9\x80_b_", 0, "<p>a\xc3\xa9\x80<em>b</em></p>\n", "and after one behind a whole character");
+_mh_is("*a \x80*", 0, "<p><em>a \x80</em></p>\n", "a closing run after one");
+_mh_is("a\xc3\xa9_b_", 0, "<p>a\xc3\xa9_b_</p>\n", "a whole character before the run still decides");
+_mh_is("a\xf0\x9d\x92\xb3_b_", 0, "<p>a\xf0\x9d\x92\xb3_b_</p>\n", "(a four-byte one)");
+
+test_group("markdown: a run of blank lines");
+# From the second line of a run on, a blank line is counted and not matched against the open
+# blocks. These hold what it must still do.
+_mh_is("- a\n\n\n\n  b\n- c\n", 0, "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n", "an item goes on after one, and its list is loose");
+_mh_is("- a\n- b\n\n\n\n", 0, "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n", "one at the end leaves a list tight");
+_mh_is("-\n\n\n  a\n", 0, "<ul>\n<li></li>\n</ul>\n<p>a</p>\n", "an item that began with a blank line is over after another");
+_mh_is("> a\n\n\n> b\n", 0, "<blockquote>\n<p>a</p>\n</blockquote>\n<blockquote>\n<p>b</p>\n</blockquote>\n", "a quote ends at the first");
+_mh_is("```\n\n  \n\t\nx\n```\n", 0, "<pre><code>\n  \n\t\nx\n</code></pre>\n", "fenced code keeps each line as written");
+_mh_is("    a\n\n      \n\t\tb\n", 0, "<pre><code>a\n\n  \n\tb\n</code></pre>\n", "indented code keeps what is past its indentation");
+_mh_is("- ```\n  x\n\n\n     \n\t\n  y\n  ```\n", 0, "<ul>\n<li>\n<pre><code>x\n\n\n\n\ny\n</code></pre>\n</li>\n</ul>\n", "code in an item keeps the lines, and the item takes their white space");
+_mh_is("- a\n\n      x\n\n\n          \n\n      y\n", 0, "<ul>\n<li>\n<p>a</p>\n<pre><code>x\n\n\n\n\ny\n</code></pre>\n</li>\n</ul>\n", "(indented code too)");
+
+test_group("markdown: the backtick memo is cleared as far as it was used");
+# An allocator that finds the memo (1,001 slots of 8 bytes) as it goes by, hands it over dirty with
+# its last slot marked, and at each later request counts and undoes a clearing of that slot. Nothing
+# here has a run that long.
+var MM = 0;
+var MM_CLEARED = 0;
+fn _mm_alloc(state, size): i64 {
+    var last = _MD_MAX_TICKS * 8;
+    if (MM != 0) {
+        if (load64(MM + last) == 0 - 1) { MM_CLEARED = MM_CLEARED + 1; store64(MM + last, 0); }
+    }
+    var p = alloc(size);
+    if (p != 0 && MM == 0 && size == last + 8) {
+        MM = p;
+        memset(MM, 0x55, size);
+        store64(MM + last, 0);
+    }
+    return p;
+}
+var MA = allocator_new(&_mm_alloc, &_bump_realloc, &_alloc_free_noop, &_bump_reset, 0);
+var mb = str_builder_new();
+_rep(mb, "`x` ``y\n\n", 200);
+var md = bayan_markdown_parse_a(MA, str_builder_build(mb), 0);
+assert_eq(bayan_markdown_child_count(md), 200, "200 paragraphs with a code span");
+assert_neq(MM, 0, "(the memo went by)");
+assert_lte(MM_CLEARED, 1, "all 1,001 slots are cleared once, not once a paragraph");
+# The first paragraph's scan meets a run of five; the second's must not find it there still.
+MM = 0;
+bayan_markdown_parse_a(MA, str_from("`a`````\n\n`b`\n"), 0);
+assert_eq(load64(MM + 5 * 8), 0 - 1, "and what one paragraph set, the next clears");
+assert_eq(load64(MM + 700 * 8), 0 - 1, "(the first having cleared what the allocator gave)");
+
+test_group("markdown: a table row or cell as the root");
+var rr = bayan_markdown_first_child(bayan_markdown_parse_ext(str_from("|a|b|\n|:-|-:|\n|*c*|d|\n"), MD_EXT_TABLES));
+var rh = bayan_markdown_first_child(rr);
+var rw = bayan_markdown_next(rh);
+assert_streq(str_cstr(bayan_markdown_to_html(rh)), "<tr>\n<th align=\"left\">a</th>\n<th align=\"right\">b</th>\n</tr>\n", "the header row (each was an empty Str)");
+assert_streq(str_cstr(bayan_markdown_to_html(rw)), "<tr>\n<td align=\"left\"><em>c</em></td>\n<td align=\"right\">d</td>\n</tr>\n", "a body row");
+assert_streq(str_cstr(bayan_markdown_to_html(bayan_markdown_last_child(rh))), "<th align=\"right\">b</th>\n", "a header cell");
+assert_streq(str_cstr(bayan_markdown_to_html(bayan_markdown_first_child(rw))), "<td align=\"left\"><em>c</em></td>\n", "a body cell");
+
+test_group("markdown: each allocation refused alone");
+# A document through every path these repairs touched; the parse of it with request n refused must
+# be 0 and say so, for every n.
+var RF_N = 0;
+var RF_C = 0;
+fn _rf_alloc(state, size): i64 {
+    RF_C = RF_C + 1;
+    if (RF_C == RF_N) { return 0; }
+    return alloc(size);
+}
+var RA = allocator_new(&_rf_alloc, &_bump_realloc, &_alloc_free_noop, &_bump_reset, 0);
+# The sweep over document doc: how many of its requests, refused, gave a tree or another reason.
+fn _rf_sweep(doc: Str): i64 {
+    RF_N = 0;
+    RF_C = 0;
+    if (bayan_markdown_parse_a(RA, doc, MD_EXT_GFM) == 0) { return 0 - 1; }
+    var total = RF_C;
+    var bad = 0;
+    RF_N = 1;
+    while (RF_N <= total) {
+        RF_C = 0;
+        _md_last_err = "";
+        if (bayan_markdown_parse_a(RA, doc, MD_EXT_GFM) != 0) { bad = bad + 1; }
+        elif (streq(bayan_markdown_last_error(), "out of memory") == 0) { bad = bad + 1; }
+        RF_N = RF_N + 1;
+    }
+    RF_C = total;
+    return bad;
+}
+var RD = str_from("[r]: /u 't'\nhead\n===\n\n[s]: /v\ntext [r] [s][] ![r]&#32;\n`x` ``\n\n- - ```\n\n\n    c\n\n|a|b|\n|-|-|\n||\n|c|\n");
+assert_eq(_rf_sweep(RD), 0, "each refused alone returns 0 with \"out of memory\"");
+assert_gt(RF_C, 100, "(over 100 of them)");
+assert_eq(_rf_sweep(str_from("[r]: /u 't'")), 0, "and in a document that ends in a definition");
+RF_N = 0;
+RF_C = 0;
+bayan_markdown_to_html_a(RA, rw);
+var rfn = RF_C;
+var rfbad = 0;
+RF_N = 1;
+while (RF_N <= rfn) {
+    RF_C = 0;
+    if (bayan_markdown_to_html_a(RA, rw) != 0) { rfbad = rfbad + 1; }
+    RF_N = RF_N + 1;
+}
+assert_eq(rfbad, 0, "and a row's render the same way");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);

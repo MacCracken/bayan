@@ -8,6 +8,9 @@ Three constructors store their `: Str` parameter into an object that outlives th
 | `bayan_pdf_obj_hex_new_a(a, s: Str)` | `store64(o + 8, s)` |
 | `bayan_pdf_obj_stream_new_a(a, dict, data: Str)` | `store64(o + 24, data)` |
 
+The caller's bytes must outlive the object. `bayan_pdf_flow_set_footer` and `bayan_pdf_table_cell`
+kept one too in 1.11.2, until the footer or the row was drawn, and copy the text from 1.11.3.
+
 This is safe only because cyrius passes a `Str` as its one-slot heap handle, never as a copy in the
 callee's frame. `struct Str { data; len; }` is 16 bytes, which puts it in the class cyrius 6.6.6
 began **deep-copying** when passed by value (its item 5). The change excludes `Str`, `Result`,

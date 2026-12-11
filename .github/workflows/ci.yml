@@ -184,7 +184,9 @@ jobs:
           # src/io_export_pdf.cyr defines 14 bare _pdf_* helpers and is the named
           # consumer for this API, so it will have both files in scope during its
           # migration window. Forbid the whole bare shape, not just today's 14.
-          if grep -nE '^fn _pdf_[a-z0-9]+\(' src/pdf*.cyr; then
+          # `_` is in the class from 1.11.3: without it `_pdf_replace_all(` and every other name
+          # of two words passed, three of mneme's 14 among them.
+          if grep -nE '^fn _pdf_[A-Za-z0-9_]*\(' src/pdf*.cyr; then
             echo "::error::bare _pdf_ helper collides with mneme/src/io_export_pdf.cyr — use a subsystem prefix"; exit 1
           fi
           echo "pdf naming hazards clear ($(ls src/pdf*.cyr | wc -l) modules)"
@@ -283,6 +285,14 @@ jobs:
       # wrong answer.
       - name: Fuzz
         run: ./scripts/no-warnings.sh cyrius fuzz
+
+      # The same harnesses under the allocator's poison mode (1.11.3): every block has a redzone on
+      # each side and fresh memory is filled, so a write past an allocation and a read of memory
+      # never written change an answer or end the run. The TrueType subsetter zeroed two buffers a
+      # word at a time past their ends through 1.11.2: invisible on the bump heap, which rounds
+      # sizes up, and red here.
+      - name: Fuzz — allocator poison
+        run: ./scripts/no-warnings.sh cyrius fuzz --poison=ab
 
       # json's parsers read the document through bounds-checked slices (1.11.1; cyrius 6.7.18
       # D1): a read past the input is "slice bounds violation" and exit 134 in every build, not
@@ -606,6 +616,12 @@ jobs:
                <(grep -oE '^var _PDF_W[A-Z_]* = "[^"]*"' src/pdf.cyr) \
             || { echo "::error::src/pdf.cyr metric tables differ from scripts/gen-widths.py output"; exit 1; }
 
+      # The reader's glyph-name table (1.11.3: 300 -> 400 names; Latin Extended-A was mostly missing)
+      # is written by a script that holds the list and checks each accented name against Unicode's
+      # own name for the character.
+      - name: PDF — glyph-name table regenerates identically
+        run: python3 -W error scripts/gen-pdf-glyphs.py --check src/pdf.cyr
+
       # The arithmetic vectors' expected values come from Python, not from
       # bayan. Regenerating them must be reproducible, or the "independent
       # oracle" claim decays into whatever was checked in once.
@@ -615,6 +631,8 @@ jobs:
           python3 scripts/gen-numeric-vectors.py "${RUNNER_TEMP}/nv"
           diff "${RUNNER_TEMP}/nv/u128.vec" tests/fixtures/numeric/u128.vec \
             || { echo "::error::u128 vectors differ from scripts/gen-numeric-vectors.py output"; exit 1; }
+          diff "${RUNNER_TEMP}/nv/u256.vec" tests/fixtures/numeric/u256.vec \
+            || { echo "::error::u256 vectors differ from scripts/gen-numeric-vectors.py output"; exit 1; }
           diff "${RUNNER_TEMP}/nv/f64.vec" tests/fixtures/numeric/f64.vec \
             || { echo "::error::f64 vectors differ from scripts/gen-numeric-vectors.py output"; exit 1; }
           diff "${RUNNER_TEMP}/nv/f64parse.vec" tests/fixtures/numeric/f64parse.vec \
@@ -695,6 +713,11 @@ jobs:
           python3 -W error scripts/gen-toml-tree-vectors.py "${RUNNER_TEMP}/ttv"
           diff "${RUNNER_TEMP}/ttv/tree.vec" tests/fixtures/toml/tree.vec \
             || { echo "::error::toml tree vectors differ from scripts/gen-toml-tree-vectors.py output"; exit 1; }
+          # 1.11.3: tests/toml_conformance.tcyr holds a digest of tomllib's answers for each family of
+          # 153,732 generated documents; they must be what the script computes.
+          python3 -W error scripts/gen-toml-tree-vectors.py --sums \
+            | diff - <(grep '^cf_row(CF' tests/toml_conformance.tcyr) \
+            || { echo "::error::toml conformance digests differ from scripts/gen-toml-tree-vectors.py --sums"; exit 1; }
 
       # The HTML5 entity table src/markdown_entities.cyr is generated from
       # Python's html.entities.html5, the WHATWG list CommonMark names (stdlib,

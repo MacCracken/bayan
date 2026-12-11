@@ -29,7 +29,7 @@
 # 10^decexp correctly rounded to 64 bits, decexp = -348,-340,..,340 (step 8),
 # 87 entries. Values 0.5-ULP validated against double-conversion; the binary and
 # decimal exponents are closed-form (validated), so only the significands are
-# stored. See scratchpad/gen_pow10.py.
+# stored. All 87 agree with the exact rationals (re-checked at 1.11.3).
 # ================================================================
 var _D_POW10_SIG: i64[87];
 var _D_TABLES_INIT = 0;   # 0 not built / 1 being built / 2 published (_d_once_*, 1.5.11)
@@ -217,8 +217,10 @@ fn _d_mul_hi(a, b): i64 {
 # Number of decimal digits in a 32-bit value p (1..10).
 fn _d_dec_digits32(p): i64 {
     var n = 1;
+    var t = 10;
     while (n < 10) {
-        if (_d_ult(p, _d_pow10_i(n)) == 1) { return n; }
+        if (p < t) { return n; }
+        t = t * 10;
         n = n + 1;
     }
     return 10;
@@ -227,15 +229,15 @@ fn _d_dec_digits32(p): i64 {
 # Pick the cached-power index so the multiplied result's exponent lands in the
 # Grisu window [-59,-32]. Exactly one 8-step entry qualifies for a given e (=Mp.e).
 fn _d_pick_power(e): i64 {
-    var idx = 0;
-    while (idx < 87) {
-        var pe = _d_binexp(idx) + e + 64;
-        if (pe >= (0 - 59)) {
-            if (pe <= (0 - 32)) { return idx; }
-        }
-        idx = idx + 1;
-    }
-    return 86;
+    # Computed, not searched (1.11.3): the walk from entry 0 took about 43 steps of a call and a
+    # division for a value near 1, more than the rest of the conversion. 78913 / 2^18 is log10(2), so
+    # this aims the exponent at the window's middle, and the loop steps up the entry it can fall short
+    # by. tests/dtoa_init.tcyr holds it to the walk over every exponent a double reaches.
+    var idx = _d_floordiv((0 - 46 - e) * 78913, 262144 * 8) + 43;
+    if (idx < 0) { idx = 0; }
+    if (idx > 86) { idx = 86; }
+    while (idx < 86 && _d_binexp(idx) + e + 64 < (0 - 59)) { idx = idx + 1; }
+    return idx;
 }
 
 # GrisuRound: nudge the last emitted digit down while staying inside the interval
@@ -265,18 +267,19 @@ fn _d_digit_gen(w_f, mp_f, mp_e, delta, buf, kout): i64 {
     var p2 = mp_f & (one_f - 1);
     var kappa = _d_dec_digits32(p1);
     var len = 0;
+    var pw = _d_pow10_i(kappa - 1);
     while (kappa > 0) {
-        var pw = _d_pow10_i(kappa - 1);
         var d = p1 / pw;
         if (d != 0 || len != 0) { store8(buf + len, 48 + d); len = len + 1; }
         p1 = p1 - d * pw;
         kappa = kappa - 1;
         var tmp = ((p1 & _D_MASK32) << (0 - one_e)) + p2;
         if (_d_ule(tmp, delta) == 1) {
-            _d_grisu_round(buf, len, delta, tmp, _d_pow10_i(kappa) << (0 - one_e), wp_w);
+            _d_grisu_round(buf, len, delta, tmp, pw << (0 - one_e), wp_w);
             store64(kout, kappa);
             return len;
         }
+        pw = pw / 10;
     }
     while (1 == 1) {
         p2 = p2 * 10;

@@ -19,13 +19,16 @@
 # STRICT. The flat parser in toml.cyr has no error channel and degrades. This one answers what
 # Python's tomllib answers: a document tomllib accepts parses to the tree tomllib builds, and one
 # it refuses is refused, with a message and a byte offset. tests/fixtures/toml/tree.vec holds
-# tomllib's answers (scripts/gen-toml-tree-vectors.py). It disagrees in three places, each because
-# the tree cannot hold what tomllib holds:
+# tomllib's answers (scripts/gen-toml-tree-vectors.py), and tests/toml_conformance.tcyr its answers
+# to every document of a few small grammars (1.11.3). bayan refuses what tomllib reads in four
+# places, the first three because the tree cannot hold what tomllib holds:
 #   * an integer outside i64 is refused ("integer out of range"); tomllib returns a Python int;
 #   * nesting past _JP_MAX_DEPTH (128) containers is refused ("nesting too deep"), counting the
 #     root table, as json and yaml count; tomllib stops at Python's recursion limit;
 #   * the input is bytes, so invalid UTF-8 in a string, a key or a comment is refused
-#     ("invalid utf-8"), where tomllib.load raises UnicodeDecodeError before it parses.
+#     ("invalid utf-8"), where tomllib.load raises UnicodeDecodeError before it parses;
+#   * a float of more than _TV_FLOAT_EXACT (65,536) bytes whose exponent is past 999,999 is refused
+#     ("float out of range"): the stdlib's f64_parse_n cannot read it (1.11.3).
 #
 # The flat parser's two subset edges (toml.cyr's header) have answers here. `a."b.c".d = 1` is three
 # nested tables, the middle one named `b.c`, and `[[a.b]]` under a dotted parent is one array.
@@ -42,11 +45,13 @@
 # read with bayan_toml_v_state_error(ps) / _pos(ps), and the globals-compat entries mirror it into
 # bayan_toml_v_last_error() / _pos(). Every allocation goes through the allocator given
 # (default_alloc() for the forms that take none), strings are copies, so the tree does not borrow
-# the source, and a refused allocation returns 0 with "out of memory". Key lookups during the parse
-# go through a hash index, so a table of n keys costs O(n), not O(n^2).
+# the source, and a refused allocation returns 0 with "out of memory". The parse's scratch (the key
+# index, the two vecs, a float's text) goes back through the allocator on every path (1.11.3).
+# Key lookups during the parse go through a hash index, so a table of n keys costs O(n), not O(n^2).
 #
-# NOTE (single-pass bundle order): this module calls json.cyr's constructors and parser state and
-# math.cyr's f64_parse_n, so it comes after src/json.cyr in [lib].modules and in include lists.
+# NOTE (single-pass bundle order): this module calls json.cyr's constructors and parser state,
+# math.cyr's f64_parse_n and hashseed.cyr's per-process seed, so it comes after src/json.cyr in
+# [lib].modules and in include lists.
 
 # === Public kinds ================================================================================
 
@@ -70,6 +75,12 @@ const _TC_HEAD   = 56;   # the table the current section writes into
 const _TC_HLEVEL = 64;   # its level: the root table is 1
 const _TC_ROOT   = 72;   # the root table, where every header's walk starts
 const _TC_SIZE   = 80;
+
+# The longest float text whose value f64_parse_n is sure of, whatever its exponent (1.11.3). It reads
+# an exponent exactly up to 999,999 and cuts a longer one short, to a number of at least 100,000. A
+# text this short cannot move the point that far back, so the value is 0 or infinite either way; a
+# megabyte of zeros can, and `0.<1,000,000 zeros>1e1000001`, which is 1.0, read as 0.
+const _TV_FLOAT_EXACT = 65536;
 
 # Container flags, in the cell's reserved word during a parse.
 const _TF_EXPLICIT = 1;
@@ -121,6 +132,22 @@ fn _tv_ws(buf, pos, end): i64 {
         pos = pos + 1;
     }
     return pos;
+}
+
+# Push onto a scratch vec. vec_push_a drops the buffer it outgrows; this gives it back. 0, or -1.
+fn _tv_push(a, v, x): i64 {
+    var old = load64(v);
+    if (vec_push_a(a, v, x) < 0) { return 0 - 1; }
+    if (load64(v) != old) { free_via(a, old); }
+    return 0;
+}
+
+# Give back a scratch vec, its buffer then its header; 0 is a vec that was refused.
+fn _tv_vec_free(a, v): i64 {
+    if (v == 0) { return 0; }
+    free_via(a, load64(v));
+    free_via(a, v);
+    return 0;
 }
 
 # The length of the newline at pos: 1 for LF, 2 for CR LF, 0 for anything else, a lone CR included.
@@ -340,6 +367,7 @@ fn _tv_index(c, parent, key, val): i64 {
             if (load64(s) != 0) { _tv_slot_put(ns, ncap - 1, load64(s), load64(s + 8), load64(s + 16)); }
             i = i + 1;
         }
+        free_via(load64(c + _TC_A), old);
         store64(c + _TC_SLOTS, ns);
         store64(c + _TC_CAP, ncap);
         cap = ncap;
@@ -351,7 +379,7 @@ fn _tv_index(c, parent, key, val): i64 {
 
 # Add key -> val to the object obj, and to the index. 0, or -1 when an allocation is refused.
 fn _tv_set(c, obj, key, val): i64 {
-    if (bayan_json_v_obj_set_a(load64(c + _TC_A), obj, key, val) < 0) { return 0 - 1; }
+    if (_jv_obj_put_a(load64(c + _TC_A), obj, key, val) < 0) { return 0 - 1; }
     return _tv_index(c, obj, key, val);
 }
 
@@ -559,7 +587,7 @@ fn _tv_key(c, buf, pos, end): i64 {
             store64(&seg, ks);
         }
         else { return _tv_err(c, "invalid key", pos); }
-        if (vec_push_a(a, parts, load64(&seg)) < 0) { return _tv_oom(c, pos); }
+        if (_tv_push(a, parts, load64(&seg)) < 0) { return _tv_oom(c, pos); }
         pos = _tv_ws(buf, pos, end);
         if (pos < end && load8(buf + pos) == 46) { pos = _tv_ws(buf, pos + 1, end); }
         else { return pos; }
@@ -687,6 +715,18 @@ fn _tv_digits(buf, p, end): i64 {
     return p;
 }
 
+# The exponent whose digits, underscores among them, are buf[p, end). One past 999,999 comes back as
+# some number past it: the read stops there, so no length of digits overflows.
+fn _tv_exponent(buf, p, end): i64 {
+    var x = 0;
+    while (p < end && x < 1000000) {
+        var ch = load8(buf + p);
+        if (ch != 95) { x = x * 10 + ch - 48; }
+        p = p + 1;
+    }
+    return x;
+}
+
 # The integer, float, inf or nan at pos into *out; the position after it, or -1. The forms are
 # tomllib's: a 0x / 0o / 0b integer takes no sign and may have leading zeros after its prefix; a
 # decimal integer part is 0 or starts with 1-9; a fraction is `.` and a digit; an exponent is e or
@@ -737,11 +777,13 @@ fn _tv_number(c, buf, pos, end, out): i64 {
             p2 = _tv_digits(buf, p2 + 1, end);
             isf = 1;
         }
+        var xp = p2;                # the exponent's digits are buf[xp, p2): none yet
         if (p2 < end && (load8(buf + p2) == 101 || load8(buf + p2) == 69)) {
             var q = p2 + 1;
             if (q < end && (load8(buf + q) == 43 || load8(buf + q) == 45)) { q = q + 1; }
             if (q < end && _tv_isdig(load8(buf + q))) {
                 p2 = _tv_digits(buf, q, end);
+                xp = q;
                 isf = 1;
             }
         }
@@ -768,6 +810,9 @@ fn _tv_number(c, buf, pos, end, out): i64 {
             # The float's digits without their underscores, through the stdlib's correctly
             # rounded parser. A value past the f64 range is +/-inf, as Python's float() reads it.
             var n = p2 - pos;
+            if (n > _TV_FLOAT_EXACT && _tv_exponent(buf, xp, p2) > 999999) {
+                return _tv_err(c, "float out of range", pos);
+            }
             var fb = alloc_via(a, n);
             if (fb == 0) { return _tv_oom(c, pos); }
             var fl = 0;
@@ -780,7 +825,9 @@ fn _tv_number(c, buf, pos, end, out): i64 {
                 }
                 j = j + 1;
             }
-            v = bayan_json_v_float_new_a(a, f64_parse_n(fb, fl));
+            var fv = f64_parse_n(fb, fl);
+            free_via(a, fb);
+            v = bayan_json_v_float_new_a(a, fv);
         }
         if (v == 0) { return _tv_oom(c, pos); }
         store64(out, v);
@@ -861,7 +908,7 @@ fn _tv_array(c, buf, pos, end, level, out): i64 {
         var ev[8];
         p = _tv_value(c, buf, p, end, level + 1, &ev);
         if (p < 0) { return p; }
-        if (bayan_json_v_arr_push_a(a, arr, load64(&ev)) < 0) { return _tv_oom(c, p); }
+        if (_jv_grow_a(a, load64(arr + 8), load64(&ev)) < 0) { return _tv_oom(c, p); }
         p = _tv_skip_array_ws(c, buf, p, end);
         if (p < 0) { return p; }
         if (p >= end) { return _tv_err(c, "unclosed array", p); }
@@ -992,7 +1039,7 @@ fn _tv_keyval(c, buf, pos, end): i64 {
         }
         if ((load64(child + 16) & _TF_PENDING) == 0) {
             store64(child + 16, load64(child + 16) | _TF_PENDING);
-            if (vec_push_a(a, load64(c + _TC_PEND), child) < 0) { return _tv_oom(c, pos); }
+            if (_tv_push(a, load64(c + _TC_PEND), child) < 0) { return _tv_oom(c, pos); }
         }
         cur = child;
         lvl = lvl + 1;
@@ -1102,7 +1149,7 @@ fn _tv_aot_header(c, buf, pos, end): i64 {
     if (lvl + 2 > _JP_MAX_DEPTH) { return _tv_err(c, "nesting too deep", pos); }
     var t = bayan_json_v_obj_new_a(a);
     if (t == 0) { return _tv_oom(c, pos); }
-    if (bayan_json_v_arr_push_a(a, arr, t) < 0) { return _tv_oom(c, pos); }
+    if (_jv_grow_a(a, load64(arr + 8), t) < 0) { return _tv_oom(c, pos); }
     store64(c + _TC_HEAD, t);
     store64(c + _TC_HLEVEL, lvl + 2);
     return p + 2;
@@ -1179,6 +1226,12 @@ fn _tv_clear(v): i64 {
 # bayan_toml_v_state_error(ps) / _pos(ps). Touches no globals.
 fn bayan_toml_v_parse_ctx_a(a, ps, buf, len): i64 {
     _jp_state_init(ps, buf, len);
+    # A negative length is what a failed read hands on. It read as the empty document, a tree
+    # (1.11.3).
+    if (len < 0) {
+        _jp_set_err(ps, "negative length", 0);
+        return 0;
+    }
     if (buf == 0 && len != 0) {
         _jp_set_err(ps, "null source", 0);
         return 0;
@@ -1191,10 +1244,6 @@ fn bayan_toml_v_parse_ctx_a(a, ps, buf, len): i64 {
     var pend = vec_new_a(a);
     var parts = vec_new_a(a);
     var root = bayan_json_v_obj_new_a(a);
-    if (slots == 0 || pend == 0 || parts == 0 || root == 0) {
-        _jp_set_err(ps, "out of memory", 0);
-        return 0;
-    }
     store64(c + _TC_SLOTS, slots);
     store64(c + _TC_CAP, 64);
     store64(c + _TC_COUNT, 0);
@@ -1203,7 +1252,14 @@ fn bayan_toml_v_parse_ctx_a(a, ps, buf, len): i64 {
     store64(c + _TC_HEAD, root);
     store64(c + _TC_HLEVEL, 1);
     store64(c + _TC_ROOT, root);
-    if (_tv_doc(c, buf, len) < 0) { return 0; }
+    var ok = 0;
+    if (slots == 0 || pend == 0 || parts == 0 || root == 0) { _jp_set_err(ps, "out of memory", 0); }
+    elif (_tv_doc(c, buf, len) == 0) { ok = 1; }
+    # The scratch goes back whatever the answer is (1.11.3): the index took 48 to 96 bytes a key.
+    if (load64(c + _TC_SLOTS) != 0) { free_via(a, load64(c + _TC_SLOTS)); }
+    _tv_vec_free(a, pend);
+    _tv_vec_free(a, parts);
+    if (ok == 0) { return 0; }
     _tv_clear(root);
     return root;
 }
