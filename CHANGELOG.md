@@ -22,6 +22,13 @@ refused it, so tag 1.11.4 only once cyrius 6.7.20 is out. Public API unchanged.
   1.11.3 refused now parses. bayan and tomllib differ in three places again, not four
   ([ADR 0013](docs/adr/0013-toml-parses-into-the-json-value-tree-strictly.md), amended).
 
+- **Two CI steps passed with warnings their `-W error` was meant to stop.** `scripts/gen-markdown-vectors.py`
+  (three reads) and `scripts/check-widths.py` (one) never closed the files they read; on Python 3.14
+  each prints a `ResourceWarning` from a finalizer, which `-W error` cannot raise, so the step stayed
+  green with the warning in its log. Every file is closed now (`with open`), `check-widths.py` runs
+  under `-W error` too, and both steps fail when the script writes anything to stderr. Found by the
+  1.11.4 `sibci` run.
+
 ### Changed
 
 - **Toolchain pin 6.7.18 → 6.7.20.** The fix needs 6.7.20's `f64_parse_n`: on 6.7.19's stdlib the

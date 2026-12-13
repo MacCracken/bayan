@@ -72,7 +72,8 @@ FENCE = "`" * 32
 
 def spec_txt(path):
     """The examples of a spec.txt-format file, as spec.json rows (tabs written as U+2192)."""
-    lines = open(path, encoding="utf-8").read().split("\n")
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().split("\n")
     out, section, i = [], "", 0
     while i < len(lines):
         ln = lines[i]
@@ -132,7 +133,8 @@ def main():
     # them to a temporary directory and compares).
     up = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures", "markdown", "upstream")
     for name, want in UP.items():
-        got = hashlib.sha256(open(os.path.join(up, name), "rb").read()).hexdigest()
+        with open(os.path.join(up, name), "rb") as fh:
+            got = hashlib.sha256(fh.read()).hexdigest()
         assert got == want, (name, "is not the pinned upstream file", got)
     summary = []
 
@@ -164,7 +166,8 @@ def main():
         summary.append("%s: %d vectors (%d of them from an excluded section, passing no tag), excluded %s"
                        % (vname, len(rows), kept, ", ".join("%d %s" % (n, r) for r, n in sorted(skipped.items())) or "none"))
 
-    cm = json.load(open(os.path.join(up, "spec-0.31.2.json"), encoding="utf-8"))
+    with open(os.path.join(up, "spec-0.31.2.json"), encoding="utf-8") as fh:
+        cm = json.load(fh)
     run("cm", cm, 0, CM_SECTIONS, CM_EXAMPLES, vname="commonmark-0.31.2.vec")
     run("gfm", spec_txt(os.path.join(up, "gfm-spec-0.29.txt")), GFM, {}, GFM_EXAMPLES, vname="gfm-0.29.vec")
 

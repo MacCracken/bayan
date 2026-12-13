@@ -595,9 +595,18 @@ jobs:
       # src/pdf.cyr and validates them against documented Adobe widths and
       # Python's own cp1252 codec, so it always runs. It is mutation-tested:
       # corrupting a width, filling an undefined code, truncating a table, or
-      # breaking the WinAnsi block are each caught.
+      # breaking the WinAnsi block are each caught. Its warnings are errors, and one
+      # Python cannot raise (a ResourceWarning from a finalizer, printed to stderr) fails
+      # the step too: an unclosed file did exactly that until 1.11.4.
       - name: PDF — font metric tables are correct
-        run: python3 scripts/check-widths.py src/pdf.cyr
+        run: |
+          set -euo pipefail
+          python3 -W error scripts/check-widths.py src/pdf.cyr 2> "${RUNNER_TEMP}/cw.err" \
+            || { cat "${RUNNER_TEMP}/cw.err"; exit 1; }
+          if [ -s "${RUNNER_TEMP}/cw.err" ]; then
+            cat "${RUNNER_TEMP}/cw.err"
+            echo "::error::scripts/check-widths.py wrote to stderr (a warning -W error could not raise)"; exit 1
+          fi
 
       # Strictly stronger, but only possible where groff is present: prove the
       # tables still regenerate byte-for-byte from their actual source. Skipped
@@ -693,11 +702,18 @@ jobs:
       # committed verbatim under tests/fixtures/markdown/upstream/. The generator
       # refuses a file whose SHA-256 is not the pinned one, and refuses an
       # exclusion whose reason (raw HTML, footnotes) the example does not bear
-      # out, so neither the expected HTML nor the cut-off can drift unseen.
+      # out, so neither the expected HTML nor the cut-off can drift unseen. A warning
+      # -W error cannot raise (a ResourceWarning from a finalizer, printed to stderr)
+      # fails the step too: three unclosed files did exactly that until 1.11.4.
       - name: Markdown vectors regenerate identically
         run: |
           set -euo pipefail
-          python3 -W error scripts/gen-markdown-vectors.py "${RUNNER_TEMP}/mv"
+          python3 -W error scripts/gen-markdown-vectors.py "${RUNNER_TEMP}/mv" 2> "${RUNNER_TEMP}/mv.err" \
+            || { cat "${RUNNER_TEMP}/mv.err"; exit 1; }
+          if [ -s "${RUNNER_TEMP}/mv.err" ]; then
+            cat "${RUNNER_TEMP}/mv.err"
+            echo "::error::scripts/gen-markdown-vectors.py wrote to stderr (a warning -W error could not raise)"; exit 1
+          fi
           for f in tests/fixtures/markdown/*.vec; do
             diff "${RUNNER_TEMP}/mv/$(basename "$f")" "$f" \
               || { echo "::error file=$f::markdown vectors differ from scripts/gen-markdown-vectors.py output"; exit 1; }
