@@ -30,6 +30,8 @@
 > 1.11.3 (2026-12-10) is the audit 1.12.0 asked for, brought forward by the user: every module but
 > the flat and tree TOML parsers had it ([report](../audit/2026-12-10-audit.md)), and what it left is
 > below.
+> 1.11.4 (2026-12-13) had no slot: cyrius 6.7.20's fold, which removed 1.11.3's long-float TOML
+> refusal once 6.7.20's `f64_parse_n` could read the float, and moved the pin to 6.7.20.
 
 ## 1.12.0 — the frozen surface
 

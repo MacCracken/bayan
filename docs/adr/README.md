@@ -84,4 +84,5 @@ caller chose a substitute.
 0018 was written at 1.11.3, after the audit. It records the rule behind most of its PDF fixes: what a
 document caches comes from the document's own allocator, and every kind of work a file can ask for is
 charged to a limit the document carries. 1.11.3 also amended 0013 (a fourth place where bayan and
-tomllib differ), 0015 (a third parse option) and 0017 (glyphs shared through a /CIDToGIDMap).
+tomllib differ), 0015 (a third parse option) and 0017 (glyphs shared through a /CIDToGIDMap). 1.11.4
+took 0013's fourth place out again: cyrius 6.7.20's `f64_parse_n` reads that float exactly.

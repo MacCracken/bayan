@@ -1058,13 +1058,14 @@ while (cf_i < 14) {
 assert_eq(sm_bad, 0, "toml tree: the smallest documents, each allocation refused alone, are out of memory");
 assert_gt(sm_points, 150, "toml tree: (over a hundred and fifty points)");
 
-test_group("toml tree: a length or a number no parse can answer for is refused (1.11.3)");
+test_group("toml tree: a length or a buffer no parse can answer for is refused (1.11.3)");
 assert_eq(bayan_toml_v_parse_buf("a = 1\n", 0 - 5), 0, "toml tree: a negative length (read as the empty document)");
 assert_eq(streq(bayan_toml_v_last_error(), "negative length"), 1, "toml tree: (says so)");
 assert_neq(bayan_toml_v_parse_buf("", 0), 0, "toml tree: the empty document still parses");
 assert_eq(bayan_toml_v_parse_buf(0, 4), 0, "toml tree: a null buffer with a length is refused");
 assert_eq(streq(bayan_toml_v_last_error(), "null source"), 1, "toml tree: (as a null source)");
 
+test_group("toml tree: a float of any length reads exactly, as tomllib reads it (1.11.4)");
 # `x = <head><zeros times 0><tail>`, its value's bits, or -1 when refused.
 var cf_big = alloc(1 << 21);
 fn cf_zeros(head: cstring, zeros, tail: cstring): i64 {
@@ -1078,11 +1079,18 @@ fn cf_zeros(head: cstring, zeros, tail: cstring): i64 {
 }
 const CF_ONE = 0x3FF0000000000000;
 const CF_INF = 0x7FF0000000000000;
-assert_eq(cf_zeros("x = 0.", 1000000, "1e1000001\n"), 0 - 1, "toml tree: 1.0 in a megabyte, read as 0, is refused");
-assert_eq(streq(bayan_toml_v_last_error(), "float out of range"), 1, "toml tree: (as a float out of range)");
-assert_eq(bayan_toml_v_last_error_pos(), 4, "toml tree: (at the number)");
-assert_eq(cf_zeros("x = 1", 1000000, "e-1_000_000\n"), 0 - 1, "toml tree: and the one read as infinity");
-# Up to 65,536 bytes, or to an exponent of 999,999, the stdlib's answer is Python's.
+# A megabyte of digits brings a seven-digit exponent back into range, and the value is read exactly,
+# as tomllib reads it (1.11.4: 1.11.3 refused these, "float out of range", while the stdlib's
+# f64_parse_n cut such an exponent short; cyrius 6.7.20 reads it). Bits are tomllib's.
+assert_eq(cf_zeros("x = 0.", 999700, "1e1000000\n"), 0x7E031CFD3999F7B0, "toml tree: 1e299 in a megabyte is exact");
+assert_eq(cf_zeros("x = 1", 999700, "e-1000000\n"), 0x01A56E1FC2F8F359, "toml tree: and 1e-300");
+assert_eq(cf_zeros("x = -0.", 999700, "1e1_000_000\n"), 0xFE031CFD3999F7B0, "toml tree: signed, its exponent's underscores dropped");
+assert_eq(cf_zeros("x = 0.", 999700, "1e+0001000000\n"), 0x7E031CFD3999F7B0, "toml tree: an exponent's leading zeros and sign");
+assert_eq(cf_zeros("x = 0.", 1000000, "1e1000001\n"), CF_ONE, "toml tree: 1.0 in a megabyte, which read as 0");
+assert_eq(cf_zeros("x = 1", 1000000, "e-1_000_000\n"), CF_ONE, "toml tree: and the one that read as infinity");
+assert_eq(cf_zeros("x = 0.", 999700, "1e10000000\n"), CF_INF, "toml tree: an exponent past what the digits can undo is infinity");
+assert_eq(cf_zeros("x = 1", 999700, "e-10000000\n"), 0, "toml tree: or zero");
+# Any length, any exponent: the stdlib's answer is Python's.
 assert_eq(cf_zeros("x = 0.", 999998, "1e999999\n"), CF_ONE, "toml tree: an exponent of 999,999 is exact");
 assert_eq(cf_zeros("x = 0.", 65523, "1e1000000\n"), CF_INF, "toml tree: 65,534 bytes and 1e1000000 is infinity");
 assert_eq(cf_zeros("x = 1", 65520, "e-1000000\n"), 0, "toml tree: and e-1000000 zero");

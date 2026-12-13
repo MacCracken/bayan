@@ -74,7 +74,9 @@ cyrius distlib --all                     # regenerate dist/ (the fold artifacts)
 Every bundle opens with a compile-verified `# Requires` block that includes
 the stdlib leaves its `.deps` sidecar names (cyrius ≥ 6.6.18 distlib), so
 the bundle alone is enough. From 1.5.14 `bayan_f64_parse` delegates to the
-stdlib's `f64_parse_n`, so a bundle needs cyrius ≥ 6.7.9 to compile:
+stdlib's `f64_parse_n`, so a bundle needs cyrius ≥ 6.7.9 to compile. From 1.11.4 the TOML tree
+parser reads a float of any length, so a float whose exponent is past 999,999 reads right only
+on cyrius ≥ 6.7.20 (an older `f64_parse_n` cuts such an exponent short, and 1.11.3 refused it):
 
 ```cyrius
 include "lib/bayan.cyr"

@@ -46,9 +46,11 @@ has.
   range"; tomllib returns a Python int. Nesting past json's cap of 128 levels is "nesting too deep",
   counted as json counts, the root table being level 1; tomllib stops at Python's recursion limit.
   The input is bytes, so bytes that are not UTF-8 are refused; tomllib.load raises
-  UnicodeDecodeError on them before parsing. A float of more than 65,536 bytes whose exponent is
-  past 999,999 is "float out of range" (1.11.3): the stdlib's `f64_parse_n` cuts such an exponent
-  short, so `0.<1,000,000 zeros>1e1000001`, which is 1.0, read as 0.
+  UnicodeDecodeError on them before parsing. (1.11.3 added a fourth: a float of more than 65,536
+  bytes whose exponent was past 999,999 was "float out of range", because the stdlib's
+  `f64_parse_n` cut such an exponent short and `0.<1,000,000 zeros>1e1000001`, which is 1.0, read
+  as 0. cyrius 6.7.20's `f64_parse_n` reads it exactly, and 1.11.4, pinned to it, reads the float
+  as tomllib does.)
 - **A module of its own, `src/toml_tree.cyr`, and a sublib of its own, `bayan-toml-tree`** (dtoa,
   json, toml_tree). It shares nothing with `toml.cyr`. `bayan-toml` stays the flat parser alone, so
   its consumers neither carry json nor lose the right to include `bayan-json` beside it.

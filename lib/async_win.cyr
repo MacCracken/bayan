@@ -322,24 +322,22 @@ fn _asw_wsa_err(): i64 {
 # Read up to `len` bytes from `fd`: recv on a socket, ReadFile on any other HANDLE.
 fn _asw_relay_read(fd, buf, len): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
-    var n = len;
-    if (n > 0x7FFFFFFF) { n = 0x7FFFFFFF; }          # recv takes an int length
+    var n = _asw_buf_len(len);                       # recv takes an int length (1 GiB: 6.7.19)
     var r = syscall(0xF048, fd, buf, n, 0);          # recv
     if (r >= 0) { return r; }
     var e = _asw_wsa_err();
-    if (_asw_notsock(e) == 1) { return sys_read(fd, buf, len); }
+    if (_asw_notsock(e) == 1) { return sys_read(fd, buf, n); }   # ReadFile's DWORD: the capped n (6.7.19)
     return e;
 }
 
 # Write `len` bytes to `fd`: send on a socket (a short send is legal), WriteFile on any other HANDLE.
 fn _asw_relay_write(fd, buf, len): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
-    var n = len;
-    if (n > 0x7FFFFFFF) { n = 0x7FFFFFFF; }
+    var n = _asw_buf_len(len);                       # send: INT_MAX is WSAENOBUFS (1 GiB: 6.7.19)
     var w = syscall(0xF047, fd, buf, n, 0);          # send
     if (w >= 0) { return w; }
     var e = _asw_wsa_err();
-    if (_asw_notsock(e) == 1) { return sys_write(fd, buf, len); }
+    if (_asw_notsock(e) == 1) { return sys_write(fd, buf, n); }  # WriteFile's DWORD: the capped n (6.7.19)
     return e;
 }
 
@@ -456,13 +454,24 @@ fn async_accept(rt, listen_sock): i64 {
     return async_spawn(rt, &_async_accept_task, ctx);
 }
 
+# The most one socket or file request here asks for: 1 GiB. WSABUF.len is a 32-bit ULONG, so
+# `store32` of the whole length cut it mod 2^32: a 2^32-byte async_recv asked for 0 bytes and its
+# 0 read as the peer having closed. recv / send take an int, ReadFile / WriteFile a DWORD, and a
+# send of INT_MAX bytes fails WSAENOBUFS on real Windows (measured on cass) where 1 GiB is taken
+# whole (lib/net.cyr's _net_os_send). A short count is legal for every verb that uses it.
+# CHANGELOG [6.7.19]
+fn _asw_buf_len(n): i64 {
+    if (n > 1073741824) { return 1073741824; }
+    return n;
+}
+
 # Reactor recv task: issue an overlapped WSARecv on the (IOCP-associated) socket, park;
 # on completion return the byte count (0 = EOF, <0 = error).
 fn _async_recv_task(ctx): i64 {
     if (load64(ctx + 40) == 0) {
         if (_win_fd_aliases(load64(ctx + 48)) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
         var rt = load64(ctx + 72);
-        store32(ctx + 80, load64(ctx + 64));             # WSABUF.len
+        store32(ctx + 80, _asw_buf_len(load64(ctx + 64)));   # WSABUF.len
         store64(ctx + 88, load64(ctx + 56));             # WSABUF.buf
         store64(ctx, 0); store64(ctx + 8, 0); store64(ctx + 16, 0); store64(ctx + 24, 0);
         store32(ctx + 96, 0);                            # flags (IN/OUT, must persist)
@@ -499,7 +508,7 @@ fn _async_send_task(ctx): i64 {
     if (load64(ctx + 40) == 0) {
         if (_win_fd_aliases(load64(ctx + 48)) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
         var rt = load64(ctx + 72);
-        store32(ctx + 80, load64(ctx + 64));             # WSABUF.len
+        store32(ctx + 80, _asw_buf_len(load64(ctx + 64)));   # WSABUF.len
         store64(ctx + 88, load64(ctx + 56));             # WSABUF.buf
         store64(ctx, 0); store64(ctx + 8, 0); store64(ctx + 16, 0); store64(ctx + 24, 0);
         store64(ctx + 32, load64(rt + 40));
@@ -728,38 +737,34 @@ fn async_interval(rt, fp, arg, ms, tok): i64 {
 # (signalled on exit) bridged to the IOCP, mirroring the Linux fork+exec+pidfd path.
 # argv/envp arrive execve-style (raw NULL-terminated char**); Win32 needs a single
 # UTF-16LE command line + double-NUL env block, so marshal them here. These `_asw_*`
-# helpers are self-contained (only builtins + alloc) so async_win.cyr needs no include
-# of process_win.cyr (whose builders are Vec/Str-typed and drag in the container libs).
+# helpers need only builtins, alloc and lib/syscalls_windows.cyr's shared `_win_argv_wline`, so
+# async_win.cyr needs no include of process_win.cyr (whose builders are Vec/Str-typed and drag
+# in the container libs).
 # ================================================================
 
-# Append cstr `src` (ASCII zero-extended to UTF-16LE) into `wbuf` at byte offset `o`. Returns new o.
+# Append UTF-8 cstr `src` into UTF-16LE `wbuf` at byte offset `o`: each well-formed UTF-8 sequence
+# as its character, any other byte as its Latin-1 unit (`_win_put_char`, lib/syscalls_windows.cyr),
+# so a cyrius child's getenv reads the value the parent set (6.7.19's a13; every byte was
+# zero-extended). A character never takes more units than bytes. Returns the new o.
+# CHANGELOG [6.7.19]
 fn _asw_wappend(wbuf, o, src): i64 {
     var i = 0;
     while (load8(src + i) != 0) {
-        store8(wbuf + o, load8(src + i)); store8(wbuf + o + 1, 0);
-        o = o + 2; i = i + 1;
+        o = _win_put_char(wbuf, o, src + i);
+        i = i + _win_u8_step(src + i);
     }
     return o;
 }
 
-# Build a writable UTF-16LE command line from a NULL-terminated argv (char**), space-joined.
+# The writable UTF-16LE command line for a NULL-terminated argv (char**): each element ONE
+# argument to the child, quoted by `_win_argv_wline`'s rules (lib/syscalls_windows.cyr) — they
+# were space-joined unquoted, so "a b" arrived as two arguments and "" as none (6.7.19's a12).
+# 0 after a named refusal, the heap's included: a failed spawn (6.6.10).
+# CHANGELOG [6.7.19]
 fn _asw_wcmdline(argv): i64 {
-    var total = 0; var i = 0;
-    while (load64(argv + i * 8) != 0) {
-        var p = load64(argv + i * 8); var l = 0;
-        while (load8(p + l) != 0) { l = l + 1; }
-        total = total + l + 1; i = i + 1;
-    }
-    var wbuf = alloc((total + 2) * 2);
-    if (wbuf == 0) { return 0; }                     # out of memory: a failed spawn (6.6.10)
-    var o = 0; var j = 0;
-    while (load64(argv + j * 8) != 0) {
-        if (j > 0) { store8(wbuf + o, 32); store8(wbuf + o + 1, 0); o = o + 2; }   # space
-        o = _asw_wappend(wbuf, o, load64(argv + j * 8));
-        j = j + 1;
-    }
-    store8(wbuf + o, 0); store8(wbuf + o + 1, 0);      # wide NUL
-    return wbuf;
+    var n = 0;
+    while (load64(argv + n * 8) != 0) { n = n + 1; }
+    return _win_argv_wline(argv, n);
 }
 
 # Build a UTF-16LE environment block from a NULL-terminated envp (char**): each entry
@@ -845,7 +850,7 @@ fn _async_process_task(ctx): i64 {
         var rt = load64(ctx + 48);
         var wcmd = _asw_wcmdline(load64(ctx + 56));
         var wenv = _asw_wenvblock(load64(ctx + 64));
-        if (wcmd == 0 || wenv == 0 - 1) { return 0 - 1; }                 # out of memory
+        if (wcmd == 0 || wenv == 0 - 1) { return 0 - 1; }   # refused, or out of memory: nothing ran
         var pi[24];
         if (_asw_create_process(wcmd, wenv, &pi, ctx + 96) == 0) { return 0 - 1; }   # spawn failed
         var hProcess = load64(&pi + 0);
