@@ -24,7 +24,7 @@ include "lib/unicode/normalize.cyr"
 # memo, queues and stacks up once with alloc() and kept them for the life of the process, so alloc_reset() zeroed
 # them and issued their memory again while the engine still wrote there: a search after a reset wrote into the
 # program's next allocations (measured: 696 planted bytes changed; cyrius
-# issues/2026-12-11-niyama-matcher-memos-do-not-survive-alloc-reset.md). `_ny_keep(n)` is a private anonymous
+# issues/archived/2026-12-11-niyama-matcher-memos-do-not-survive-alloc-reset.md). `_ny_keep(n)` is a private anonymous
 # mapping, which no reset touches, bounded by ALLOC_MAX as each alloc() was; on cx and agnos, which have no
 # mapping, it is the GLOBAL heap whatever alloc_push scope is open (`_alloc_unscoped`), and every lazy init asks
 # `_ny_heap_resets()` whether a reset has since taken that memory back — the shape of cyrius 6.7.19's

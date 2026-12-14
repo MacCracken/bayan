@@ -232,7 +232,9 @@ fn sys_read(fd, buf, count): i64 {
 # by the reroute since 6.7.14 (-2 not found, -13 access denied — a plain
 # read-only open of a directory too; -21 for one under write access,
 # O_CREAT or O_TRUNC, as Linux, since 6.7.16's D95 —, -17 exists for
-# O_CREAT|O_EXCL (a directory too), -22, -36 ...;
+# O_CREAT|O_EXCL (a directory too), -22, -36 ..., -40 (-ELOOP) for a
+# symlink loop on the path or a chain past 63 links
+# (ERROR_CANT_RESOLVE_FILENAME; -1 until 6.7.20's a15);
 # -1 for a Win32 code with no POSIX peer and for a path that cannot be
 # widened; until 6.7.14 every failure was -1),
 # -40 (-ELOOP) for O_NOFOLLOW on a symlink or junction (to a file or a
@@ -240,7 +242,17 @@ fn sys_read(fd, buf, count): i64 {
 # O_NOFOLLOW with write access / O_CREAT / O_TRUNC on a real directory
 # (O_DIRECTORY|O_NOFOLLOW on a link is -ENOTDIR, as on Linux and Darwin).
 # See the OFlags note. CHANGELOG [6.6.9]
+# A NULL path answers -14 (-EFAULT), as the Linux kernel answers it, here and in sys_mkdir,
+# sys_unlink, sys_rmdir, sys_rename and sys_symlink (sys_truncate opens through this): the routes
+# read the path, so a null one answered -1 ("cannot be widened") and sys_symlink, which reads its
+# target before the route, faulted on it — a cx guest's symlink(NULL, …) brought down a Windows
+# host's cxvm. CHANGELOG [6.7.20]
+# An empty path answers -2 (-ENOENT), as Linux's getname answers it, here and in sys_mkdir,
+# sys_unlink, sys_rmdir, sys_rename and sys_symlink (and lib/io.cyr's xunlink / xrmdir): the routes
+# cannot widen it (GetFullPathNameW refuses it) and answered -1. CHANGELOG [6.7.20]
 fn sys_open(path, flags, mode): i64 {
+    if (path == 0) { return 0 - 14; }
+    if (load8(path) == 0) { return 0 - 2; }
     # Neither O_NOFOLLOW nor O_DIRECTORY; or O_CREAT|O_EXCL, whose CREATE_NEW never follows.
     if ((flags & 196608) == 0) { return _win_open_eacces(path, flags, syscall(SYS_OPEN, path, flags, mode)); }
     if ((flags & 192) == 192) { return _win_open_eacces(path, flags, syscall(SYS_OPEN, path, flags, mode)); }
@@ -479,6 +491,27 @@ fn _win_fd_aliases(fd): i64 {
     return 0;
 }
 
+# The most ONE Winsock send asks for: 16 MiB (`n`, or 16 MiB when `n` is larger). Every socket
+# send here takes it (lib/net.cyr's _net_os_send, lib/async_win.cyr's relay and WSASend,
+# lib/tls_native_conn.cyr's _tn_os_write); a short count is legal and the looping callers
+# (sock_send_all, the TLS writer, async_relay_once) send the rest. async_relay_once bounds its READ
+# by it too, so one relay is one send on a socket with room.
+# ⛔ WHY. Windows takes a non-blocking or an overlapped send WHOLE: it copies the request into
+# nonpaged pool, charged to the system commit, and answers its full length — or, when the commit
+# cannot cover it, refuses it with WSAENOBUFS (10055), which a caller reads as a hard error, not
+# as a full socket. Measured on cass (8 GB): one 1 GiB send moved Pool Nonpaged 216 -> 1,242 MB
+# and Committed Bytes up 1 GiB; the largest send taken was ~2 GiB on an idle box and under 1 GiB
+# with 1.5 GiB more commit held, so 6.7.19's 1 GiB cap failed 10055 on a busy box. Each accepted
+# call holds its size until the peer drains it (two calls before would-block on a non-blocking
+# socket), so 16 MiB holds at most ~32 MiB per socket; loopback throughput measured flat from
+# 1 MiB to 256 MiB a call. A recv's length is no such demand (a 1 GiB recv, pending or with
+# bytes waiting, was never refused under the same load), so the recv paths keep 1 GiB.
+# CHANGELOG [6.7.20]
+fn _win_send_chunk(n): i64 {
+    if (n > 16777216) { return 16777216; }
+    return n;
+}
+
 # Seek within `fd`. `whence`: 0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END.
 # Rerouted to kernel32!SetFilePointerEx (the 64-bit-capable form).
 # Returns the new offset, or a negative errno when the seek fails: -22
@@ -519,17 +552,18 @@ fn sys_exit_group(code): i64 {
 #
 # There is no SetCurrentDirectoryW reroute, and inventing one is a COMPILER
 # change (a new 0xF0xx pseudo-syscall + a PE emitter arm), not a stdlib one.
-# Returns -1, the same honest degrade xstat and xrmdir already make on PE.
-# Wire the reroute when a consumer actually needs it. CHANGELOG [6.5.7]
-fn sys_chdir(path): i64 { return 0 - 1; }
+# Declines with -ENOSYS (-38), as every PE wrapper with no route does: -1 read as
+# EPERM, "not permitted", for a call that does not exist here (6.7.20's D17).
+# Wire the reroute when a consumer actually needs it. CHANGELOG [6.7.20]
+fn sys_chdir(path): i64 { return 0 - 38; }
 
 # fchdir — NOT WIRED on Windows, for sys_chdir's reason (no SetCurrentDirectoryW reroute).
 # Declines with -ENOSYS (-38). CHANGELOG [6.7.20]
 fn sys_fchdir(fd): i64 { return 0 - 38; }
 
-# fchownat — no Windows equivalent (no POSIX uid/gid model). Returns -1, the same
-# honest degrade xstat/xrmdir make on PE. CHANGELOG [6.5.7]
-fn sys_fchownat(dirfd, path, uid, gid, flags): i64 { return 0 - 1; }
+# fchownat — no Windows equivalent (no POSIX uid/gid model). Declines with -ENOSYS (-38), as
+# sys_chdir does (6.7.20's D17). CHANGELOG [6.7.20]
+fn sys_fchownat(dirfd, path, uid, gid, flags): i64 { return 0 - 38; }
 
 # at-family constants. The Linux values, defined here so the PORTABLE surface is
 # complete: this peer is STANDALONE (it does not include syscalls_linux_common.cyr,
@@ -591,13 +625,18 @@ fn sys_getrandom(buf, len, flags): i64 {
 # DEAD on Windows (the CLI spawns via CreateProcessW reroutes, not fork/exec/
 # wait). Stubbed so the PE cross-build has no undefined-fn reference under the
 # v6.3.2 default reachable-undef hard error. Returns degrade safely (better than
-# the pre-v6.3.2 ud2 stub, which would SIGILL if ever hit).
-# Windows has no fork(); the CLI spawns via CreateProcessW. Returns -1.
-fn sys_fork(): i64 { return 0 - 1; }
-# No execve on Windows; CreateProcessW is used instead. Returns -1.
-fn sys_execve(path, argv, envp): i64 { return 0 - 1; }
-# No POSIX waitpid; process exit is read via GetExitCodeProcess. Returns -1.
-fn sys_waitpid(pid, status_ptr, options): i64 { return 0 - 1; }
+# the pre-v6.3.2 ud2 stub, which would SIGILL if ever hit). Each declines with
+# -ENOSYS (-38), as every PE wrapper with no route does (6.7.20's D17). ⚠ A
+# negative pid is still not a failed fork to a `pid != 0` test: a POSIX fork
+# path needs a PE arm (the guide's "A POSIX fork path is NOT dead on Windows").
+# CHANGELOG [6.7.20]
+# Windows has no fork(); the CLI spawns via CreateProcessW. Declines with -38.
+fn sys_fork(): i64 { return 0 - 38; }
+# No execve on Windows; CreateProcessW is used instead. Declines with -38.
+fn sys_execve(path, argv, envp): i64 { return 0 - 38; }
+# No POSIX waitpid; process exit is read via GetExitCodeProcess. Declines with -38 and
+# leaves the status buffer untouched.
+fn sys_waitpid(pid, status_ptr, options): i64 { return 0 - 38; }
 # POSIX wait-status accessor: on Windows the exit code IS the status. Pass-through.
 fn WEXITSTATUS(status): i64 { return status; }
 # POSIX wait-status predicate: Windows exits are always "exited" (no signals). 1.
@@ -609,13 +648,13 @@ fn WTERMSIG(status): i64 { return 0; }
 # v6.5.19: `cyrius test`'s child deadline polls `sys_waitpid(pid, &st, WNOHANG)`
 # and SIGKILLs on expiry (cbt/build.cyr `run_binary_timed`). Both names are
 # referenced OUTSIDE any target guard so the shared code stays single-path; on
-# Windows the loop is unreachable anyway (`sys_fork` above returns -1, so the poll
+# Windows the loop is unreachable anyway (`sys_fork` above declines with -38, so the poll
 # takes the `w < 0` exit on its first pass). Same stub contract as the block above:
 # degrade safely rather than leave an undefined reference for the PE cross-build.
 var WNOHANG = 1;
 # No POSIX signals on Windows; a process is terminated via TerminateProcess
-# (PE reroute 0xF01D), not kill(2). Returns -1.
-fn sys_kill(pid, sig): i64 { return 0 - 1; }
+# (PE reroute 0xF01D), not kill(2). Declines with -ENOSYS (-38) (6.7.20's D17).
+fn sys_kill(pid, sig): i64 { return 0 - 38; }
 # chmod has no Windows equivalent (ACL model differs); no-op success.
 fn sys_chmod(path, mode): i64 { return 0; }
 # dup2 — Win32 has no dup2, and the PE backend has no route for it (no DuplicateHandle /
@@ -626,10 +665,11 @@ fn sys_dup2(oldfd, newfd): i64 { return 0 - 38; }
 # dup — no route either (no DuplicateHandle reroute), so it fails closed with -ENOSYS (-38) as
 # sys_dup2 does. CHANGELOG [6.7.20]
 fn sys_dup(fd): i64 { return 0 - 38; }
-# pipe — Windows has no anonymous-pipe syscall on the reroute table. Fail closed with -1 so a
-# caller's `< 0` path runs (lib/regression.cyr, lib/pam.cyr's Linux-only body); before this the
-# name was UNDEFINED on PE and every call site compiled to a ud2 trap. CHANGELOG [6.6.9] bite 7.
-fn sys_pipe(fds): i64 { return 0 - 1; }
+# pipe — Windows has no anonymous-pipe syscall on the reroute table. Fail closed with -ENOSYS
+# (-38) so a caller's `< 0` path runs (lib/regression.cyr, lib/pam.cyr's Linux-only body), the
+# fd buffer untouched; before 6.6.9 the name was UNDEFINED on PE and every call site compiled to
+# a ud2 trap, and through 6.7.19 it answered -1 (EPERM). CHANGELOG [6.7.20] (6.7.20's D17)
+fn sys_pipe(fds): i64 { return 0 - 38; }
 # mkdir / unlink / rmdir answer 0 on success, or a negative errno as Linux does: the Win32
 # failure is mapped through the PE backend's GetLastError table, so an existing name is -17,
 # a missing path -2, a non-empty directory -39 (macOS answers its own -66 there) and a refused
@@ -639,17 +679,29 @@ fn sys_pipe(fds): i64 { return 0 - 1; }
 # reroute (src/backend/pe/emit.cyr _pe_ensure_createdir, v5.11.22). (Was a no-op
 # `return 0` stub through v6.3.42 — VR-01 surfaced that it never actually created
 # the directory on Windows.)
-fn sys_mkdir(path, mode): i64 { return syscall(83, path, mode); }
+fn sys_mkdir(path, mode): i64 {
+    if (path == 0) { return 0 - 14; }               # -EFAULT, as sys_open (6.7.20)
+    if (load8(path) == 0) { return 0 - 2; }         # -ENOENT, as sys_open (6.7.20)
+    return syscall(83, path, mode);
+}
 # unlink — routed to kernel32!DeleteFileW by the PE backend's syscall(87) reroute
 # (_pe_ensure_deletef, v5.11.22). (Was a no-op `return 0` stub through v6.3.42 —
 # VR-01 surfaced the file was never deleted.)
 # A directory answers -21, as Linux, where DeleteFileW's refusal read -13 (6.7.16's D95).
-fn sys_unlink(path): i64 { return _win_unlink_eacces(path, syscall(87, path)); }
+fn sys_unlink(path): i64 {
+    if (path == 0) { return 0 - 14; }               # -EFAULT, as sys_open (6.7.20)
+    if (load8(path) == 0) { return 0 - 2; }         # -ENOENT, as sys_open (6.7.20)
+    return _win_unlink_eacces(path, syscall(87, path));
+}
 # Remove an empty directory — kernel32!RemoveDirectoryW through the 0xF03B reroute (the one
 # lib/io.cyr's xrmdir already uses). 6.6.10: the reroute existed since 6.6.6 but no
 # `sys_rmdir` did, so a portable caller of the POSIX name failed to COMPILE for PE
 # (tests/tcyr/platform/fs.tcyr). CHANGELOG [6.6.10]
-fn sys_rmdir(path): i64 { return syscall(0xF03B, path); }
+fn sys_rmdir(path): i64 {
+    if (path == 0) { return 0 - 14; }               # -EFAULT, as sys_open (6.7.20)
+    if (load8(path) == 0) { return 0 - 2; }         # -ENOENT, as sys_open (6.7.20)
+    return syscall(0xF03B, path);
+}
 
 # --- v6.5.25: raw floor wrappers this STANDALONE peer never defined ---
 # This file includes nothing, so it inherits nothing: a name missing here is missing for
@@ -662,9 +714,10 @@ fn sys_rmdir(path): i64 { return syscall(0xF03B, path); }
 # used by lib/process_win.cyr's portable getpid(). Only this raw-floor name was absent, so
 # `sys_getpid()` failed to COMPILE for PE while every other peer defines it.
 fn sys_getpid(): i64 { return syscall(61468); }
-# No POSIX parent-pid on Windows (a process does not retain its parent). Honest degrade,
-# matching lib/process_win.cyr's own documented behaviour.
-fn sys_getppid(): i64 { return 0 - 1; }
+# No POSIX parent-pid on Windows (a process does not retain its parent). Declines with
+# -ENOSYS (-38), as every PE wrapper with no route does (6.7.20's D17); lib/process_win.cyr's
+# portable getppid() is its own documented 0. CHANGELOG [6.7.20]
+fn sys_getppid(): i64 { return 0 - 38; }
 
 # ================================================================
 # Stat buffer contract — v6.5.30
@@ -741,8 +794,10 @@ fn sys_access(path, mode): i64 {
 # a loopback pair from, so this is an honest degrade rather than an emulation. A real one
 # needs a NEW PE pseudo-syscall plus fd↔HANDLE namespace decisions — a design-level task,
 # NOT the wrapper-parity item the roadmap bundled it with. Filed separately; this line only
-# stops the hard compile error, which is what blocked PE builds.
-fn sys_socketpair(domain, type, protocol, fds): i64 { return 0 - 1; }
+# stops the hard compile error, which is what blocked PE builds. Declines with -ENOSYS (-38),
+# the fd buffer untouched, as every PE wrapper with no route does (6.7.20's D17).
+# CHANGELOG [6.7.20]
+fn sys_socketpair(domain, type, protocol, fds): i64 { return 0 - 38; }
 
 # ── v6.6.5: PE peers for the new lib/syscalls_linux_common.cyr wrappers.
 # This peer is STANDALONE (it does not include linux_common), so a PE build of any
@@ -824,7 +879,9 @@ fn sys_truncate(path, length): i64 {
 # that check. 0 on success, or the flagged call's negative errno, as Linux answers: a link under
 # a missing directory -2, an existing link path -17, elevated or not (6.7.16's D94; every failure
 # was -1 before). A resolved target too long to probe is still -1, as a path the widen refuses
-# is.
+# is. An existing DIRECTORY at the link path is -17 too: real Windows refuses the link there
+# ERROR_ACCESS_DENIED (-13 through the table; wine says ERROR_ALREADY_EXISTS), so a -13 asks the
+# name, D95's shape (6.7.20; measured on cass elevated and not). CHANGELOG [6.7.20]
 # ⛔ 6.7.12 — both paths go to the reroute NARROW (UTF-8), and the emitter widens them: the link
 # path is made absolute and `\\?\`-prefixed at 248+ units, as open() / mkdir() / rename() do;
 # the target is stored verbatim, so a relative one is decoded only ('/' → '\'), never made
@@ -833,6 +890,15 @@ fn sys_truncate(path, length): i64 {
 # path over MAX_PATH (260 units) failed -1 on a Windows without process-wide long paths while
 # open() of the same path worked. CHANGELOG [6.6.9], [6.7.12]
 fn sys_symlink(target, linkpath): i64 {
+    # One name at a time, in Linux's order: do_symlinkat answers the target's getname error before
+    # the link name's, so symlink("", NULL) is -2, not -14. CHANGELOG [6.7.20]
+    if (target == 0) { return 0 - 14; }             # -EFAULT, as sys_open (6.7.20)
+    # An empty target is -2 (-ENOENT), as Linux answers it: CreateSymbolicLinkW refused it with a
+    # code the Win32 table leaves -1 (cass), which reads as the link policy, and wine made the link.
+    # CHANGELOG [6.7.20]
+    if (load8(target) == 0) { return 0 - 2; }
+    if (linkpath == 0) { return 0 - 14; }
+    if (load8(linkpath) == 0) { return 0 - 2; }     # an empty link name: -ENOENT, as sys_open (6.7.20)
     # The resolved target, NARROW, for the kind probe (the GetFileAttributesW reroute takes UTF-8
     # and widens it into 32768 units, so 98304 bytes hold anything it can accept: a longer join is
     # past what Windows can resolve through the link at all, and is refused).
@@ -878,8 +944,11 @@ fn sys_symlink(target, linkpath): i64 {
     # 0 / -errno since 6.7.16 (the BOOLEAN before); the flagless retry only on -22 (see above).
     # CHANGELOG [6.7.16]
     var r = syscall(61502, linkpath, target, kind | 2);   # narrow (6.7.12)
-    if (r != 0 - 22) { return r; }
-    return syscall(61502, linkpath, target, kind);
+    if (r == 0 - 22) { r = syscall(61502, linkpath, target, kind); }
+    if (r == 0 - 13) {
+        if (_win_is_dir(linkpath) == 1) { return 0 - 17; }   # the name exists: Linux's EEXIST
+    }
+    return r;
 }
 # Filesystem statistics by path. Declines on Windows: the nearest peer is GetDiskFreeSpaceExW,
 # a kernel32 import with three out-params and a wide path — a different contract, not a
@@ -1236,7 +1305,15 @@ fn sys_qpc_ns(): i64 {
 # ⚠ MoveFileExW moves a file across volumes only with MOVEFILE_COPY_ALLOWED, which is not set, so
 # a cross-volume rename fails ERROR_NOT_SAME_DEVICE, which the Win32 table maps to -18 (EXDEV), as
 # rename(2) answers (6.7.17's D96; it was -1). CHANGELOG [6.7.17]
-fn sys_rename(oldpath, newpath): i64 { return _win_rename(oldpath, newpath); }
+fn sys_rename(oldpath, newpath): i64 {
+    # One name at a time, in Linux's order: do_renameat2 answers the old name's getname error before
+    # the new name's, so rename("", NULL) is -2, not -14. CHANGELOG [6.7.20]
+    if (oldpath == 0) { return 0 - 14; }            # -EFAULT, as sys_open (6.7.20)
+    if (load8(oldpath) == 0) { return 0 - 2; }      # -ENOENT (6.7.20)
+    if (newpath == 0) { return 0 - 14; }
+    if (load8(newpath) == 0) { return 0 - 2; }
+    return _win_rename(oldpath, newpath);
+}
 
 # GetModuleFileNameW(NULL, wbuf, cch) — 0xF03A (61498), the Windows source for the full
 # path of THIS executable. `cch` is the buffer capacity in WCHARs (wbuf must hold

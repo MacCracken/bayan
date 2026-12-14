@@ -6820,7 +6820,7 @@ enum JlrOff { JLR_COUNT = 0; JLR_DATA = 8; JLR_LINES = 16; JLR_SZ = 24; }
 
 # One read asks for at most 1 GiB: macOS refuses a count over INT_MAX (EINVAL) and Windows' ReadFile
 # takes a 32-bit count (2^32 wrapped to 0), so a file over 2 GiB read in one request read nothing
-# (1.17.2; cyrius issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md, the shape of cyrius's
+# (1.17.2; cyrius issues/archived/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md, the shape of cyrius's
 # _io_rw_chunk).
 fn _pt_rw_chunk(n): i64 {
     if (n > 1073741824) { return 1073741824; }
