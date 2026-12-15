@@ -347,7 +347,7 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
   toolchain through cyrius's `sibci`. cyrius 6.7.21's other lanes change more of `lib/` (sigil
   3.14.7 among them) before its tag: re-sync and relock against the release, as 1.11.4's second
   commit did. **Floor**: the bundles still compile on 6.7.9; the buffers a growth outgrows are given
-  back only on 6.7.21 (on 6.7.20 the new row fails 9 assertions, measured).
+  back only on 6.7.21 (on 6.7.20 the new row fails 10 assertions, measured).
 - **1.11.4 moved the pin 6.7.18 → 6.7.20**, ahead of cyrius 6.7.20's tag: cyrius 6.7.20 folds 1.11.4
   from its release commit, so cyrius ships first and 1.11.4 is tagged after it. `lib/` and `dist/` come
   from the 6.7.20 tree as it stood in cyrius's release lane (its tools built from that tree into an
@@ -547,9 +547,9 @@ this is mutation-verified.
 
 **1.11.5: 21 test files** (20 before) and **10 fuzz harnesses**, all green on the 6.7.21 release lane's
 toolchain on x86_64 and on aarch64 under qemu, the harnesses under `--poison=ab` too. New:
-`tests/grow_frees_once.tcyr` — **54**: each growth of a vec or a builder (json, toml tree, yaml, csv,
+`tests/grow_frees_once.tcyr` — **55**: each growth of a vec or a builder (json, toml tree, yaml, csv,
 the PDF writer and text) through an allocator that knows every block it granted and through
-`poison_allocator()`: none freed twice (19 rows fail on 1.11.4 with 6.7.21), none kept (9 fail on
+`poison_allocator()`: none freed twice (19 rows fail on 1.11.4 with 6.7.21), none kept (10 fail on
 1.11.5 with 6.7.20). Tightened: `pdf_writer` 388 → 385 (the three `>= 0` rows the `== 0` ones
 subsume) and `pdf_flow` 176 (a refusal keeps nothing, where one block was allowed); the csv, toml-tree
 and `get_sections` refusal sweeps swap the realloc slot too.

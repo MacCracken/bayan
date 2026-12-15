@@ -42,13 +42,13 @@ Public API unchanged.
 
 ### Tests
 
-- New `tests/grow_frees_once.tcyr` (54 assertions): a 40-element JSON array, a 12-string JSON build,
+- New `tests/grow_frees_once.tcyr` (55 assertions): a 40-element JSON array, a 12-string JSON build,
   a 40-element TOML array, a 40-line YAML sequence, a 40-field CSV record and its write, a PDF string
   object and a PDF page's extracted text, each through an allocator that frees and knows every block
   it granted (a second free, or one it never granted, is counted, never passed on) and through
   `poison_allocator()`: no block freed twice, and none kept — twice the elements hold exactly the
   elements more. 1.11.4 on 6.7.21 fails 19 of them (the double frees); 1.11.5 on 6.7.20's stdlib
-  fails 9 (the kept buffers). The suite had no builder grown through a freeing allocator, so only
+  fails 10 (the kept buffers). The suite had no builder grown through a freeing allocator, so only
   the toml tree's refusal sweep saw the vec half.
 - `tests/pdf_writer.tcyr`, `tests/pdf_flow.tcyr`: a refused allocation keeps nothing at all
   (`pw_held` and `ro_held` 0 where they allowed 1, `pa_sum` 0 where it was 4): on 6.7.21

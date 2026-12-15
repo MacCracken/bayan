@@ -7,7 +7,7 @@
 # extraction — so under an Allocator that frees, 1.11.4 on cyrius 6.7.21 freed each one twice:
 # the 40-element array below took 8 frees, 4 of them a second time, and the json build, the PDF
 # string and the PDF text drew 2, 1 and 2 "poison: double free" reports (19 of these rows fail
-# on it; on 6.7.20's stdlib 1.11.5 fails 9, the kept buffers). Nothing in the suite grew a builder
+# on it; on 6.7.20's stdlib 1.11.5 fails 10, the kept buffers). Nothing in the suite grew a builder
 # through such an Allocator, so nothing caught the builder half. 1.11.5 leaves the free to the
 # stdlib, which makes cyrius 6.7.21 its floor for this: on an older one these buffers are kept.
 #
@@ -242,6 +242,7 @@ var pt_m = tk_mark();
 var pt = bayan_pdf_extract_text_a(TK, prd);
 assert_gt(str_len(pt), 12 * 50, "pdf extract: the twelve lines extract through TK");
 assert_eq(tk_bad, 0, "pdf extract: no block freed twice");
+assert_eq(tk_n - pt_m, 2, "pdf extract: the Str and its bytes are all it keeps");
 poison_reset();
 assert_gt(str_len(bayan_pdf_extract_text_a(PZ, prd)), 12 * 50, "pdf extract: through poison_allocator() too");
 assert_eq(poison_violations(), 0, "pdf extract: (no poison: double free)");
