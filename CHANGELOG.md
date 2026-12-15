@@ -28,17 +28,19 @@ Public API unchanged.
   / `_parse_a` stopped at the first defect — a raw control byte or bytes that are not UTF-8 in a key
   or a string (at any depth of a nested value), a key without its `:`, a `:` without a value, a bare
   value cut by `"` `:` `[` `]` or `{`, a value followed by `:`, a closer of the wrong kind, a value
-  nested past the cap, a stray byte where a key belongs, a string the input ends inside — and
-  returned the pairs read so far, a non-zero vec, so a reader took every later key for absent:
+  nested past the cap, a stray byte where a key belongs, a string or a nested value the input ends
+  inside, a bare value it ends on (`"n":2` may be the start of 23) — and returned the pairs read so
+  far, a non-zero vec, so a reader took every later key for absent:
   `{"a<TAB>":1,"n":2}`, `{"a":"x<TAB>y","n":2}` and `{"a\xff":1,"n":2}` each parsed to an empty vec, and
   `{"\t":1,"<TAB>":2,"n":3}` to its first pair (decoded, its two keys are one). cyrius's `#derive`
   pairs form then decoded each as a struct with `n` 0 while its scanner, reading the same bytes, found
   `n` 2 (the cyrius 6.7.21 derive review). Each now refuses the document, as a duplicate key does since
   1.11.1: 0, with `bayan_json_last_error()` "malformed member" and `_pos()` the offset of that member's
-  key (or of the stray byte). An object the input ends inside before its `}` is refused too
-  ("unterminated object", at the input's end), and a document with no `{` at all ("expected '{'"),
-  each of which was the pairs so far or an empty vec: an object is read to its `}` or not at all. A
-  null source is still an empty vec. cyrius 6.7.21's agent default a30.
+  key (or of the stray byte). An object the input ends between members — after its `{`, a `,` or a
+  whole value — before its `}` is refused too ("unterminated object", at the input's end), and a
+  document with no `{` at all ("expected '{'"), each of which was the pairs so far or an empty vec:
+  an object is read to its `}` or not at all. A null source is still an empty vec. cyrius 6.7.21's
+  agent default a30.
 
 ### Changed
 
