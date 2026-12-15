@@ -1174,7 +1174,7 @@ fn agnosys_read_fd_to_str(fd, cap): i64 {
 # One read / write request asks for at most 1 GiB: macOS refuses a count over INT_MAX (EINVAL), and
 # Windows' ReadFile / WriteFile take a 32-bit count, so a 2^32 request wrapped to 0 — a loop that handed
 # the whole remainder to one call moved nothing (3.14.6; cyrius
-# issues/archived/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md, the shape of cyrius's _io_rw_chunk).
+# issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md, the shape of cyrius's _io_rw_chunk).
 fn _ag_rw_chunk(n): i64 {
     if (n > 1073741824) { return 1073741824; }
     return n;
@@ -8344,7 +8344,7 @@ fn sha_ni_available(): i64 {
     store64(&probe, 0);
     # Leaf 7 only where the CPU answers it: below CPUID.0:EAX = 7 a leaf-7 read returns the highest
     # basic leaf's EBX, whose bit 29 could send a CPU without SHA-NI into the self-test (SIGILL).
-    # cyrius issues/archived/2026-12-11-sigil-sha-ni-leaf7-no-max-leaf-check.md.
+    # cyrius issues/2026-12-11-sigil-sha-ni-leaf7-no-max-leaf-check.md.
     var maxleaf[8];
     store64(&maxleaf, 0);
     _sha_ni_cpuid_max_basic(&maxleaf);
