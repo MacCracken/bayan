@@ -18,11 +18,12 @@ Public API unchanged.
   the json and toml-tree parsers build) and builder (`_jb_room_a`), the toml tree's scratch vecs
   (`_tv_push`), yaml's line scanner (`_yp_push`), csv's records (`_csv_push_a`), and the PDF writer
   (`_pdfw_room`) and text extraction (`_pdfu_room`). On 6.7.21, under `fl_allocator()`,
-  `poison_allocator()` or a library's own freeing allocator, each was a double free: a 40-element
-  JSON array took 8 frees, 4 of them a second time, and a 12-string `bayan_json_v_build_a`, a PDF
-  string object of 80 numbers and a page's text extraction drew 2, 1 and 2 `poison: double free`
-  reports (measured). Those frees are gone; the stdlib's is the one. Nothing
-  changes through the bump heap or an arena, which free nothing.
+  `poison_allocator()` or a library's own freeing allocator, each was a double free:
+  `poison_allocator()` reported a double free on every one of the seven paths (a 40-element JSON
+  array took 8 frees, 4 of them a second time; measured, poison drew the JSON array 4, a 12-string
+  `bayan_json_v_build_a` 2, the TOML array 4, the YAML sequence 8, the CSV record 2, a PDF string
+  object of 80 numbers 1 and a page's text extraction 2). Those frees are gone; the stdlib's is the
+  one. Nothing changes through the bump heap or an arena, which free nothing.
 
 ### Changed
 

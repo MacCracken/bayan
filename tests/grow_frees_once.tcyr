@@ -5,11 +5,12 @@
 # builder's own. bayan 1.11.3 and 1.11.4 freed it too, after each growth — json's tree parser and
 # builder, the toml tree, yaml's line scanner, csv's records, the PDF writer and the PDF text
 # extraction — so under an Allocator that frees, 1.11.4 on cyrius 6.7.21 freed each one twice:
-# the 40-element array below took 8 frees, 4 of them a second time, and the json build, the PDF
-# string and the PDF text drew 2, 1 and 2 "poison: double free" reports (19 of these rows fail
-# on it; on 6.7.20's stdlib 1.11.5 fails 10, the kept buffers). Nothing in the suite grew a builder
-# through such an Allocator, so nothing caught the builder half. 1.11.5 leaves the free to the
-# stdlib, which makes cyrius 6.7.21 its floor for this: on an older one these buffers are kept.
+# poison_allocator() reported a double free on every one of the seven paths (the 40-element
+# array below took 8 frees, 4 of them a second time; poison drew json 4, the json build 2, toml
+# 4, yaml 8, csv 2, the PDF string 1, the PDF text 2). 19 of these rows fail on it; on 6.7.20's
+# stdlib 1.11.5 fails 10, the kept buffers. Nothing in the suite grew a builder through such an
+# Allocator, so nothing caught the builder half. 1.11.5 leaves the free to the stdlib, which
+# makes cyrius 6.7.21 its floor for this: on an older one these buffers are kept.
 #
 # Two Allocators. TK draws from lib/freelist.cyr and knows every block it has granted: a free of a
 # block that is not live — a second free, or one it never granted — is counted as bad and never
