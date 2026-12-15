@@ -47,9 +47,10 @@ Public API unchanged.
   did for a duplicate key or a refused allocation — check it before `vec_len`.
   `bayan_json_parse_file` returns that 0 too (an unreadable or empty file is still an empty vec), and
   `bayan_json_parse_file_r` answers `Err(JsonParseErr)` for every refusal but a refused allocation
-  (`Err(JsonIoErr)`); through 1.11.4 such a file came back `Ok` — the pairs before the defect, or an
-  empty vec for a `{`-less file; a refused allocation and an empty or unreadable file stay
-  `Err(JsonIoErr)`.
+  (`Err(JsonIoErr)`). Through 1.11.4 a file with a member the parse cannot read, a file that ends
+  before its object's `}` and a `{`-less file came back `Ok` — the pairs before the defect, or an
+  empty vec for a `{`-less file; a duplicate key was already `Err(JsonParseErr)` (1.11.3), and a
+  refused allocation and an empty or unreadable file stay `Err(JsonIoErr)`.
 
 - **Toolchain pin 6.7.20 → 6.7.21**, which the fix needs. On 6.7.20's stdlib 1.11.5 keeps every
   buffer a vec or builder outgrows (it no longer frees them and the stdlib did not yet); on 6.7.21
