@@ -10,8 +10,9 @@
 builder outgrows, which cyrius 6.7.21's stdlib gives back itself — seven places (json's tree parser
 and builder, the toml tree, yaml's line scanner, csv's records, the PDF writer and text extraction)
 freed it a second time under an allocator that frees. Pin **6.7.20 → 6.7.21**, which the fix needs:
-on 6.7.20's stdlib 1.11.5 keeps those buffers. ⚠ `bayan_json_v_arr_push_a` / `_obj_set_a` free the
-outgrown buffer through `a`, so through a freeing `a` the container must be `a`'s. No API change.
+on 6.7.20's stdlib 1.11.5 keeps those buffers. ⚠ `bayan_json_v_arr_push_a` / `_obj_set_a` and
+`bayan_pdf_obj_array_push_a` / `_dict_set_a` free the outgrown buffer through `a`, so through a
+freeing `a` the container must be `a`'s. No API change.
 
 Before it, **1.11.4** — a patch, for cyrius 6.7.20's fold: `bayan_toml_v_parse` no longer refuses a float of
 more than 65,536 bytes whose exponent is past 999,999 ("float out of range", 1.11.3); cyrius 6.7.20's
