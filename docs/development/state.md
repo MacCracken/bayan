@@ -12,7 +12,10 @@ and builder, the toml tree, yaml's line scanner, csv's records, the PDF writer a
 freed it a second time under an allocator that frees. Pin **6.7.20 → 6.7.21**, which the fix needs:
 on 6.7.20's stdlib 1.11.5 keeps those buffers. ⚠ `bayan_json_v_arr_push_a` / `_obj_set_a` and
 `bayan_pdf_obj_array_push_a` / `_dict_set_a` free the outgrown buffer through `a`, so through a
-freeing `a` the container must be `a`'s. No API change.
+freeing `a` the container must be `a`'s. And (cyrius 6.7.21's a30) ⚠ the flat JSON parse refuses a
+document it cannot read to its object's `}` — 0, "malformed member" / "unterminated object" /
+"expected '{'" — where it answered the pairs before the defect; `bayan_json_parse_file_r` reports
+each as `Err(JsonParseErr)`. No signature change.
 
 Before it, **1.11.4** — a patch, for cyrius 6.7.20's fold: `bayan_toml_v_parse` no longer refuses a float of
 more than 65,536 bytes whose exponent is past 999,999 ("float out of range", 1.11.3); cyrius 6.7.20's
@@ -553,7 +556,9 @@ the PDF writer and text) through an allocator that knows every block it granted 
 `poison_allocator()`: none freed twice (19 rows fail on 1.11.4 with 6.7.21), none kept (10 fail on
 1.11.5 with 6.7.20). Tightened: `pdf_writer` 388 → 385 (the three `>= 0` rows the `== 0` ones
 subsume) and `pdf_flow` 176 (a refusal keeps nothing, where one block was allowed); the csv, toml-tree
-and `get_sections` refusal sweeps swap the realloc slot too.
+and `get_sections` refusal sweeps swap the realloc slot too. The flat parse's refusal of a member it
+cannot read (a30): `bayan.tcyr` 2,137 → 2,178, `json_serde` 199 → 200, `json_hardening` 99 → 107
+(89 + 10 + 9 fail with the refusals answering the pairs so far).
 
 **1.11.3: 20 test files** (13 before) and **10 fuzz harnesses** (9), all green on 6.7.18 on x86_64 and on
 aarch64 under qemu, the harnesses under `--poison=ab` too, and the test files on the 6.7.9 floor. Every

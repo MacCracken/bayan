@@ -25,9 +25,14 @@
 #       `:`. Keys and values BORROW the source bytes (str_new does not copy —
 #       lib/str.cyr), so a returned Str's data pointer is its source position.
 #   (b) every returned value lies inside the source buffer.
-#   (c) no pair is returned after a defect, and the parse does not stop before
-#       one: the pair list equals, pointer for pointer, what an independent
-#       reader of the documented grammar (fz_member below) finds. It shares no
+#   (c) pairs come back only for a document whose object the independent
+#       reader of the documented grammar (fz_member below) reads to its `}`,
+#       and then they equal, pointer for pointer, what it finds; any other
+#       document is refused (1.11.5; the parse stopped at the defect and
+#       answered the pairs before it): 0, with the reason and the offset the
+#       reader names — "malformed member" at the member it cannot read (its
+#       key's quote, or the stray byte where a key belongs), "unterminated
+#       object" or "expected '{'" at the input's end. The reader shares no
 #       code with src/json.cyr: strings close where the run of backslashes before
 #       a quote is EVEN (src scans forward, skipping escaped bytes), a body holds
 #       no raw control byte and only UTF-8 (1.11.2: the reference decodes each
@@ -38,11 +43,12 @@
 #       (bayan_json_v_parse): same count, same decoded keys, and each value
 #       re-parsed from its raw span serialises as the tree's member does. A
 #       document with a member past the depth cap is refused by the tree parser,
-#       and the flat parse stops at that member. The same tree comparison runs on
-#       every DAMAGED document the tree parser still accepts as an object.
+#       and by the flat parse (1.11.5; it stopped at that member). The same tree
+#       comparison runs on every DAMAGED document the tree parser still accepts
+#       as an object, which the flat parse must not refuse.
 #   (f) a document whose pairs (the reference's, up to its first defect) hold
 #       two equal keys, compared decoded, is refused: 0, with "duplicate key"
-#       (1.11.1). The generator makes every object's keys distinct (each ends
+#       (1.11.1), which the parse meets before any later defect. The generator makes every object's keys distinct (each ends
 #       in its own capital letter, a byte fz_body never writes), so the valid
 #       corpus is refused only by a bug, and the damaged and soup corpora meet
 #       duplicates by chance.
@@ -102,6 +108,9 @@ var g_ref = 0;          # 4096: fz_reference record, 128 members, the same layou
 var g_stk = 0;          # 256: fz_span_close's byte stack
 var g_out = 0;          # 32: one fz_member result
 var g_n = 0;            # generator: members written
+var g_ref_ok = 0;       # fz_reference: 1 when it read the object to its `}`
+var g_ref_why = 0;      # else 1 "malformed member", 2 "unterminated object", 3 "expected '{'"
+var g_ref_pos = 0;      # and the offset the parse names
 var g_stop = 0 - 1;     # generator: first member past the depth cap, or -1
 
 fn fz_say(m): i64 { print(m, strlen(m)); return 0; }
@@ -455,11 +464,20 @@ fn fz_member(d, len, pos): i64 {
     return end;
 }
 
-# The reference pair list for d[0..len), into g_ref. Returns its count.
+# The reference's stop: `ok` 1 at the object's `}`, else the reason `why` at offset `pos`.
+fn fz_ref_end(ok, why, pos, n): i64 {
+    g_ref_ok = ok;
+    g_ref_why = why;
+    g_ref_pos = pos;
+    return n;
+}
+
+# The reference pair list for d[0..len), into g_ref. Returns its count, the pairs
+# read before the object's `}` or its first defect; g_ref_ok says which (1.11.5).
 fn fz_reference(d, len): i64 {
     var j = 0;
     while (j < len && load8(d + j) != 123) { j = j + 1; }
-    if (j >= len) { return 0; }
+    if (j >= len) { return fz_ref_end(0, 3, len, 0); }
     j = j + 1;
     var n = 0;
     while (j < len && n < 128) {
@@ -467,16 +485,25 @@ fn fz_reference(d, len): i64 {
         if (fz_is_ws(c) == 1 || c == 44) { j = j + 1; }
         elif (c == 34) {
             var e = fz_member(d, len, j);
-            if (e < 0) { return n; }
+            if (e < 0) { return fz_ref_end(0, 1, j, n); }
             var q = 0;
             while (q < 4) { store64(g_ref + n * 32 + q * 8, load64(g_out + q * 8)); q = q + 1; }
             n = n + 1;
             j = e;
+        } elif (c == 125) {
+            return fz_ref_end(1, 0, 0, n);
         } else {
-            return n;    # `}` ends the object; anything else is a defect.
+            return fz_ref_end(0, 1, j, n);    # a byte that is no key where a key belongs
         }
     }
-    return n;
+    return fz_ref_end(0, 2, len, n);
+}
+
+# The reason the parse must name for the reference's stop.
+fn fz_ref_reason(): i64 {
+    if (g_ref_why == 1) { return "malformed member"; }
+    if (g_ref_why == 2) { return "unterminated object"; }
+    return "expected '{'";
 }
 
 # ---------------------------------------------------------------------------
@@ -485,6 +512,7 @@ fn fz_reference(d, len): i64 {
 
 var g_pairs = 0;
 var g_dups = 0;
+var g_refused = 0;
 
 # 1 when pair p borrows exactly the spans in record r ({ ks, kl, vs, vl } as
 # offsets into d).
@@ -524,9 +552,17 @@ fn fz_check_any(len, pairs): i64 {
     var d = g_doc;
     if (pairs == 0) {
         var why = bayan_json_last_error();
-        if (fz_ref_dup(d, fz_reference(d, len)) == 0) { fz_fail("(f) refused, with no duplicate key", len); return 0; }
-        if (streq(why, "duplicate key") == 0) { fz_fail("(f) refused, but not by name", len); return 0; }
-        g_dups = g_dups + 1;
+        var wpos = bayan_json_last_error_pos();
+        var rn0 = fz_reference(d, len);
+        if (fz_ref_dup(d, rn0) == 1) {
+            if (streq(why, "duplicate key") == 0) { fz_fail("(f) refused, but not by name", len); return 0; }
+            g_dups = g_dups + 1;
+            return 1;
+        }
+        if (g_ref_ok == 1) { fz_fail("(c) refused a document read to its }, with no duplicate key", len); return 0; }
+        if (streq(why, fz_ref_reason()) == 0) { fz_fail("(c) refused, but not by the reader's reason", len); return 0; }
+        if (wpos != g_ref_pos) { fz_fail("(c) refused, but not at the reader's offset", len); return 0; }
+        g_refused = g_refused + 1;
         return 1;
     }
     var n = vec_len(pairs);
@@ -558,6 +594,7 @@ fn fz_check_any(len, pairs): i64 {
         }
         i = i + 1;
     }
+    if (g_ref_ok == 0) { fz_fail("(c) pairs for a document the reader cannot read to its }", len); return 0; }
     if (n > rn) { fz_fail("(c) a pair after a defect", len); return 0; }
     if (n < rn) { fz_fail("(c) the parse stopped before a defect", len); return 0; }
     if (fz_ref_dup(d, rn) == 1) { fz_fail("(f) a duplicate key accepted", len); return 0; }
@@ -604,7 +641,12 @@ fn fz_check_tree(len, pairs, tree): i64 {
 fn fz_check_valid(len, pairs): i64 {
     var d = g_doc;
     var want = g_n;
-    if (g_stop >= 0) { want = g_stop; }
+    if (g_stop >= 0) {
+        # A member past the depth cap refuses the document (1.11.5; it stopped there), as the tree parser does.
+        if (pairs != 0) { fz_fail("(d) a member past the cap accepted", len); return 0; }
+        if (bayan_json_v_parse_buf(d, len) != 0) { fz_fail("(d) the tree parser accepted a member past the cap", len); }
+        return 1;
+    }
     if (pairs == 0) { fz_fail("(d) a valid document refused", len); return 0; }
     if (vec_len(pairs) != want) { fz_fail("(d) pair count differs from the generator's", len); return 0; }
     var i = 0;
@@ -615,10 +657,6 @@ fn fz_check_valid(len, pairs): i64 {
         i = i + 1;
     }
     var tree = bayan_json_v_parse_buf(d, len);
-    if (g_stop >= 0) {
-        if (tree != 0) { fz_fail("(d) the tree parser accepted a member past the cap", len); return 0; }
-        return 1;
-    }
     if (tree == 0) { fz_fail("(d) the tree parser refused a valid document", len); return 0; }
     return fz_check_tree(len, pairs, tree);
 }
@@ -748,7 +786,7 @@ fn main(): i64 {
             fz_check_any(dl, dp);
             var tree = bayan_json_v_parse_buf(g_doc, dl);
             if (tree != 0 && bayan_json_v_is_obj(tree) == 1) {
-                if (dp == 0) { fz_fail("(f) a duplicate the tree parser accepted", dl); }
+                if (dp == 0) { fz_fail("(c) the flat parse refused an object the tree parser accepts", dl); }
                 else { fz_check_tree(dl, dp, tree); }
                 ntree = ntree + 1;
             }
@@ -792,7 +830,8 @@ fn main(): i64 {
     fz_say(" past the depth cap), "); fz_num(ndamaged); fz_say(" damaged ("); fz_num(ntree);
     fz_say(" still valid objects), "); fz_num(nrep); fz_say(" repeated, "); fz_num(nsoup); fz_say(" soup; ");
     fz_num(g_pairs); fz_say(" pairs checked, "); fz_num(g_dups);
-    fz_say(" duplicate-key refusals; every document and the prefixes of ");
+    fz_say(" duplicate-key refusals, "); fz_num(g_refused);
+    fz_say(" malformed-document refusals; every document and the prefixes of ");
     fz_num(nedge); fz_say(" edge documents parsed at a PROT_NONE page; "); fz_num(g_bad); fz_say(" wrong\n");
     if (g_bad > 0) { return 1; }
     return 0;

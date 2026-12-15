@@ -82,13 +82,17 @@ while (ctl < 32) {
     if (bayan_json_stream_parse(&ctl_doc, 11, SH) != 0 && SV_ERR == 1) {
         if (streq(bayan_json_last_error(), "control character in string") == 1) { ctl_stream = ctl_stream + 1; }
     }
-    var cpairs = bayan_json_parse(str_new(&ctl_doc, 11));
-    if (cpairs != 0 && vec_len(cpairs) == 0) { ctl_flat = ctl_flat + 1; }
+    # 1.11.5: the flat parse refuses the document, by name and at the member (it stopped there, no pairs).
+    if (bayan_json_parse(str_new(&ctl_doc, 11)) == 0) {
+        if (streq(bayan_json_last_error(), "malformed member") == 1 && bayan_json_last_error_pos() == 1) {
+            ctl_flat = ctl_flat + 1;
+        }
+    }
     ctl = ctl + 1;
 }
 assert_eq(ctl_tree, 32, "json tree: each of the 32 control bytes, raw, is refused at its offset");
 assert_eq(ctl_stream, 32, "json stream: each one too");
-assert_eq(ctl_flat, 32, "json flat: the parse stops before the member, for each one");
+assert_eq(ctl_flat, 32, "json flat: the parse refuses the document at the member, for each one (1.11.5)");
 assert_neq(_jt("{\"s\":\"a\\u0001b\\u0000c\\t\"}"), 0, "json: an escaped control byte still parses");
 assert_eq(str_len(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(_jt("{\"s\":\"a\\u0001b\\u0000c\\t\"}"), "s"))), 6,
   "json: (a, 0x01, b, 0x00, c, TAB)");
@@ -145,8 +149,8 @@ assert_eq(_u8("\xF0\x9F\x98\x41", 4, 0), 1, "utf-8: a fourth");
 # The input ending inside a sequence: the tree's closing-quote scan finds no quote first, and the
 # flat scan meets the sequence's end before the input's (a read past it would be the slice's trap).
 assert_eq(_jt_err("\"\xE2\x82", "unterminated string"), 1, "utf-8: input ending mid-sequence, tree");
-assert_eq(vec_len(bayan_json_parse(str_new("{\"a\":\"\xE2\x82", 8))), 0, "utf-8: and flat, which stops");
-assert_eq(vec_len(bayan_json_parse(str_new("{\"a\":\"\xF0\x9F\x98", 9))), 0, "utf-8: a four-byte one cut after three");
+assert_eq(bayan_json_parse(str_new("{\"a\":\"\xE2\x82", 8)), 0, "utf-8: and flat, which refuses it");
+assert_eq(bayan_json_parse(str_new("{\"a\":\"\xF0\x9F\x98", 9)), 0, "utf-8: a four-byte one cut after three");
 assert_eq(_jt_err_at("[\"ab\xFFcd\"]", "invalid UTF-8 in string", 4), 1, "utf-8: refused at the lead byte's offset");
 # The same bytes at every offset of a 24-byte run, so the word-at-a-time scan meets them too.
 fn _in_run(b, msg): i64 {
@@ -167,8 +171,7 @@ fn _in_run(b, msg): i64 {
         memcpy(&fdoc, "{\"k\":", 5);
         memcpy(&fdoc + 5, &doc, 26);
         store8(&fdoc + 31, 125);
-        var fp = bayan_json_parse(str_new(&fdoc, 32));
-        if (fp != 0 && vec_len(fp) == 0) { ok = ok + 100; }
+        if (bayan_json_parse(str_new(&fdoc, 32)) == 0) { ok = ok + 100; }   # 1.11.5: refused, not stopped
         at = at + 1;
     }
     return ok;
@@ -178,10 +181,11 @@ assert_eq(_in_run(0x80, "invalid UTF-8 in string"), 2424, "utf-8: a lone continu
 assert_eq(_in_run(0x1F, "control character in string"), 2424, "control: 0x1F at each of 24 offsets, tree and flat");
 assert_eq(_in_run(0x00, "control character in string"), 2424, "control: a raw NUL at each");
 assert_eq(_js("[\"\xFF\"]"), 0 - 1, "utf-8: the stream refuses it too");
-assert_eq(vec_len(bayan_json_parse(str_from("{\"a\":1,\"b\":\"\xFF\",\"c\":3}"))), 1,
-  "utf-8: the flat parse stops before the member holding it");
-assert_eq(vec_len(bayan_json_parse(str_from("{\"a\":{\"x\":\"\xC0\x80\"},\"c\":3}"))), 0,
-  "utf-8: and before one whose nested value holds it");
+assert_eq(bayan_json_parse(str_from("{\"a\":1,\"b\":\"\xFF\",\"c\":3}")), 0,
+  "utf-8: the flat parse refuses the document at the member holding it (1.11.5: it kept a)");
+assert_eq(bayan_json_last_error_pos(), 7, "utf-8: (at that member's key)");
+assert_eq(bayan_json_parse(str_from("{\"a\":{\"x\":\"\xC0\x80\"},\"c\":3}")), 0,
+  "utf-8: and at one whose nested value holds it");
 
 test_group("json strings: plain runs, escapes and UTF-8 mixed decode as before");
 # Every length 0..40 of a plain run, with something needing a decision at each offset.

@@ -179,10 +179,16 @@ assert_eq(rh, 0, "stream_handler_new: a refused handler is 0 (it was written thr
 test_group("json flat: a byte behind a backslash is checked like any other (1.11.3)");
 var fb[24];
 memcpy(&fb, "{\"a\":\"x\\yz\",\"b\":1}", 18);
-fn _fb(c): i64 { store8(&fb + 8, c); return vec_len(bayan_json_parse(str_new(&fb, 18))); }
+# The pairs, or -1 for a refused document (1.11.5: a member it cannot read refuses it; it stopped there).
+fn _fb(c): i64 {
+    store8(&fb + 8, c);
+    var p = bayan_json_parse(str_new(&fb, 18));
+    if (p == 0) { return 0 - 1; }
+    return vec_len(p);
+}
 assert_eq(_fb(0x6E), 2, "flat: \\n is text");
-assert_eq(_fb(0x01), 0, "flat: a raw 0x01 after a backslash ends the parse at its member");
-assert_eq(_fb(0xFF), 0, "flat: so does a byte that is not UTF-8");
+assert_eq(_fb(0x01), 0 - 1, "flat: a raw 0x01 after a backslash refuses the document at its member");
+assert_eq(_fb(0xFF), 0 - 1, "flat: so does a byte that is not UTF-8");
 assert_eq(_fb(0x5C), 2, "flat: an escaped backslash does not escape what follows");
 assert_eq(_fb(0x22), 2, "flat: an escaped quote does not end the string");
 store8(&fb + 8, 0xC3); store8(&fb + 9, 0xA9);
@@ -257,6 +263,16 @@ while (lv_i < 2) {
     lv_i = lv_i + 1;
 }
 assert_eq(_leaves(_hkeys(40, ",\"k7\":1}"), 2), 0, "refused: nor does the flat parse keep its table");
+# 1.11.5: the flat parse refuses each malformed shape too (it answered the 41 pairs before it) and
+# gives its table back on that path as well. It does not validate a bare value, so `x` stands.
+assert_eq(_leaves(_hkeys(40, ","), 2), 0, "refused flat: no key after a comma (the object never closes)");
+assert_eq(_leaves(_hkeys(40, ",\"z\""), 2), 0, "refused flat: the end where a colon belongs");
+assert_eq(_leaves(_hkeys(40, ",\"z\" 1}"), 2), 0, "refused flat: a byte that is not the colon");
+assert_eq(_leaves(_hkeys(40, ",\"z\":1"), 2), 0, "refused flat: the end where the object should close");
+assert_eq(_leaves(_hkeys(40, ",\"z\":1]"), 2), 0, "refused flat: the wrong closer");
+assert_eq(_leaves(_hkeys(40, ",\"z\":\"a\x01b\"}"), 2), 0, "refused flat: a raw control byte in a string");
+assert_eq(_leaves(_hkeys(40, ",\"z\xFF\":1}"), 2), 0, "refused flat: a byte that is not UTF-8 in a key");
+assert_eq(_leaves(_hkeys(40, ",\"z\":x}"), 2), 0 - 1, "flat: a bare value is not validated, so x stands");
 
 var fl_doc = _hkeys(40, "}");
 _ha_arm(0);

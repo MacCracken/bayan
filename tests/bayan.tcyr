@@ -3123,9 +3123,16 @@ assert_eq(str_contains_cstr(bayan_json_build(jf_out), "\"a\""), 1, "json: contai
 
 # Render a flat pair list as `k=[v] k=[v]`, raw bytes, so ONE comparison checks
 # the count, the order, every key and every value. On a mismatch the list that
-# came back goes to stderr under the FAIL line.
+# came back goes to stderr under the FAIL line. A refused document (1.11.5: any
+# defect refuses it whole) renders as `0` and bayan_json_last_error(), so a row
+# checks the refusal and its reason in one comparison: render right after the parse.
 fn _jf_render(pairs): i64 {
     var sb = str_builder_new();
+    if (pairs == 0) {
+        str_builder_add_cstr(sb, "0 ");
+        str_builder_add_cstr(sb, bayan_json_last_error());
+        return str_builder_build(sb);
+    }
     var i = 0;
     while (i < vec_len(pairs)) {
         if (i > 0) { str_builder_putc(sb, 32); }
@@ -3192,12 +3199,12 @@ fn _jf_deep(n, open): i64 {
 }
 
 # _jf_deep(n, 0) with the closer of level `lv` swapped ([ <-> {, ] <-> }): 1 when
-# the parse then stops at d, keeping only w.
+# the parse then refuses the document at d (1.11.5; it stopped there, keeping w).
 fn _jf_swapped(n, lv): i64 {
     var d = _jf_deep(n, 0);
     var at = str_data(d) + str_len(d) - 7 - 1 - lv;
     store8(at, 218 - load8(at));
-    return _jf_is_s(d, "w=[0]");
+    return _jf_is_s(d, "0 malformed member");
 }
 
 test_group("json: the flat parser keeps every value with its own key (1.5.10)");
@@ -3231,21 +3238,24 @@ assert_eq(_jf_is(jm_doc, "meta=[{\"x\":1,\"admin\":\"true\"}] admin=[false]"), 1
   "json flat 11: a nested member does not shadow a top-level key");
 assert_eq(_jf_get_is(bayan_json_parse(str_from(jm_doc)), "admin", "false"), 1,
   "json flat 11: get(admin) answers the top-level false, not meta's true");
-# Parts 3 and 4, malformed: the pairs before the defect, then nothing.
+# Parts 3 and 4, malformed: refused whole (1.11.5; from 1.5.10 the pairs before the defect).
 var jx_12 = bayan_json_parse(str_from("{\"EUR\":0.92,\"GBP\" 0.79,\"JPY\":149.5}"));
-assert_eq(str_eq_cstr(_jf_render(jx_12), "EUR=[0.92]"), 1, "json flat 12: missing ':' before a number stops");
+assert_eq(str_eq_cstr(_jf_render(jx_12), "0 malformed member"), 1,
+  "json flat 12: missing ':' before a number refuses it (was EUR=[0.92])");
 assert_eq(bayan_json_get_by_str(jx_12, str_from("GBP")), 0, "json flat 12: GBP did not take JPY's 149.5");
 var jx_13 = bayan_json_parse(str_from("{\"a\" \"x\",\"b\":\"y\"}"));
-assert_eq(vec_len(jx_13), 0, "json flat 13: missing ':' before a string stops");
+assert_eq(jx_13, 0, "json flat 13: missing ':' before a string refuses it");
 assert_eq(bayan_json_get_by_str(jx_13, str_from("a")), 0, "json flat 13: a did not take b's y");
 var jx_14 = bayan_json_parse(str_from("{\"role\":\"user\",\"admin\",false,\"audit\":true}"));
-assert_eq(str_eq_cstr(_jf_render(jx_14), "role=[user]"), 1, "json flat 14: ',' where ':' belongs stops");
+assert_eq(str_eq_cstr(_jf_render(jx_14), "0 malformed member"), 1,
+  "json flat 14: ',' where ':' belongs refuses it (was role=[user])");
 assert_eq(bayan_json_get_by_str(jx_14, str_from("admin")), 0, "json flat 14: admin did not take audit's true");
 var jx_15 = bayan_json_parse(str_from("{\"a\":\"x\" \"y\",\"b\":1}"));
-assert_eq(str_eq_cstr(_jf_render(jx_15), "a=[x]"), 1, "json flat 15: a string where ',' belongs stops");
+assert_eq(str_eq_cstr(_jf_render(jx_15), "0 malformed member"), 1,
+  "json flat 15: a string where ',' belongs refuses it (was a=[x])");
 assert_eq(bayan_json_get_by_str(jx_15, str_from("y")), 0, "json flat 15: the stray y did not take b's 1");
 var jx_16 = bayan_json_parse(str_from("{\"a\":,\"b\":2}"));
-assert_eq(vec_len(jx_16), 0, "json flat 16: ':' then ',' stops");
+assert_eq(jx_16, 0, "json flat 16: ':' then ',' refuses it");
 assert_eq(bayan_json_get_by_str(jx_16, str_from("a")), 0, "json flat 16: a did not take the key name b");
 
 test_group("json: flat parser — nested spans, kinds, depth (1.5.10)");
@@ -3256,9 +3266,10 @@ assert_eq(_jf_is("{\"p\":\"C:\\\\\",\"q\":1}", "p=[C:\\\\] q=[1]"), 1,
   "json flat: an escaped backslash before the closing quote");
 assert_eq(_jf_is("{\"x\":{\"p\":\"C:\\\\\"},\"y\":1}", "x=[{\"p\":\"C:\\\\\"}] y=[1]"), 1,
   "json flat: and inside a nested value");
-assert_eq(_jf_is("{\"x\":{\"a\":1", ""), 1, "json flat: an unclosed nested value is no value");
-assert_eq(_jf_is("{\"w\":0,\"x\":[1,2", "w=[0]"), 1, "json flat: and keeps the pairs before it");
-assert_eq(_jf_is("{\"x\":{\"s\":\"ab", ""), 1, "json flat: nor one whose string never closes");
+assert_eq(_jf_is("{\"x\":{\"a\":1", "0 malformed member"), 1, "json flat: an unclosed nested value is no value");
+assert_eq(_jf_is("{\"w\":0,\"x\":[1,2", "0 malformed member"), 1,
+  "json flat: and refuses the pairs before it too (1.11.5: w=[0])");
+assert_eq(_jf_is("{\"x\":{\"s\":\"ab", "0 malformed member"), 1, "json flat: nor one whose string never closes");
 assert_eq(_jf_is("{\"a\" : 1}", "a=[1]"), 1, "json flat: whitespace before ':' is allowed");
 assert_eq(_jf_is("{\"a\"\r\n:\t1\r\n}", "a=[1]"), 1, "json flat: CR, LF and TAB around ':' too");
 # The MCP tools/call shape: params came back as `{"name":` and the tool name as
@@ -3271,14 +3282,15 @@ var jr_want = "jsonrpc=[2.0] id=[1] method=[tools/call] params=[{\"name\": \"tc\
 assert_eq(str_eq_cstr(_jf_render(jr), jr_want), 1, "json flat: a JSON-RPC body keeps params whole");
 assert_eq(bayan_json_get_by_str(jr, str_from("tc")), 0, "json flat: and no member value surfaces as a key");
 # KINDS ARE MATCHED: a wrong-kind closer is malformed, not the end of the span.
-assert_eq(_jf_is("{\"x\":[1},\"y\":2}", ""), 1, "json flat: [ closed by } stops");
+assert_eq(_jf_is("{\"x\":[1},\"y\":2}", "0 malformed member"), 1, "json flat: [ closed by } refuses it");
 var jk_a = bayan_json_parse(str_from("{\"meta\":{\"x\":],\"admin\":\"true\"},\"admin\":\"false\"}"));
-assert_eq(vec_len(jk_a), 0, "json flat: { closed by ] stops");
+assert_eq(jk_a, 0, "json flat: { closed by ] refuses it");
 assert_eq(bayan_json_get_by_str(jk_a, str_from("admin")), 0, "json flat: and meta's admin does not surface");
 var jk_b = bayan_json_parse(str_from("{\"meta\":{\"x\":[}],\"admin\":\"true\"},\"admin\":\"false\"}"));
-assert_eq(vec_len(jk_b), 0, "json flat: [} inside a value stops (depth alone matched it)");
+assert_eq(jk_b, 0, "json flat: [} inside a value refuses it (depth alone matched it)");
 assert_eq(bayan_json_get_by_str(jk_b, str_from("admin")), 0, "json flat: and meta's admin does not surface");
-assert_eq(_jf_is("{\"w\":0,\"x\":{\"a\":[1}],\"y\":2}", "w=[0]"), 1, "json flat: a mismatch keeps the pairs before it");
+assert_eq(_jf_is("{\"w\":0,\"x\":{\"a\":[1}],\"y\":2}", "0 malformed member"), 1,
+  "json flat: a mismatch refuses the pairs before it too (1.11.5: w=[0])");
 # The kind stack is 128 bits across 16 bytes: mixed kinds 120 deep cross every
 # byte boundary, and one swapped closer must be seen at any level.
 assert_eq(vec_len(bayan_json_parse(_jf_deep(120, 0))), 3, "json flat: 120 levels of mixed kinds are one value");
@@ -3295,18 +3307,18 @@ var jd_127 = _jf_deep(127, 91);
 var jd_128 = _jf_deep(128, 91);
 assert_eq(vec_len(bayan_json_parse(jd_127)), 3, "json flat: a value 127 deep (128 with the object) parses");
 assert_neq(bayan_json_v_parse(jd_127), 0, "json flat: as the tree parser does");
-assert_eq(_jf_is_s(jd_128, "w=[0]"), 1, "json flat: 128 deep stops at that member");
+assert_eq(_jf_is_s(jd_128, "0 malformed member"), 1, "json flat: 128 deep refuses the document (1.11.5: w=[0])");
 assert_eq(bayan_json_v_parse(jd_128), 0, "json flat: where the tree parser refuses the document");
-assert_eq(_jf_is_s(_jf_deep(128, 123), "w=[0]"), 1, "json flat: 128 OBJECT levels stop too");
+assert_eq(_jf_is_s(_jf_deep(128, 123), "0 malformed member"), 1, "json flat: 128 OBJECT levels too");
 # A hostile `[[[[...` costs one bounded pass: 100,000 levels stop at the cap,
 # and 100,000 sibling arrays (a 300 KB span) are one value.
 var jd_huge = _jf_deep(100000, 91);
-assert_eq(_jf_is_s(jd_huge, "w=[0]"), 1, "json flat: a 100,000-deep value stops, no crash");
+assert_eq(_jf_is_s(jd_huge, "0 malformed member"), 1, "json flat: a 100,000-deep value is refused, no crash");
 var jd_open = str_builder_new();
 str_builder_add_cstr(jd_open, "{\"w\":0,\"d\":");
 var jd_i = 0;
 while (jd_i < 100000) { str_builder_putc(jd_open, 91); jd_i = jd_i + 1; }
-assert_eq(_jf_is_s(str_builder_build(jd_open), "w=[0]"), 1, "json flat: and so does 100,000 unclosed");
+assert_eq(_jf_is_s(str_builder_build(jd_open), "0 malformed member"), 1, "json flat: and so is 100,000 unclosed");
 var jd_wide = str_builder_new();
 str_builder_add_cstr(jd_wide, "{\"d\":[");
 jd_i = 0;
@@ -3324,7 +3336,7 @@ assert_eq(_jf_len(jd_wv, "d"), 299999 + 2, "json flat: spanning every byte of it
 # 16-byte kind stack holds, and no further.
 _JP_MAX_DEPTH = 4;
 assert_eq(vec_len(bayan_json_parse(_jf_deep(3, 91))), 3, "json flat: a lowered cap still admits 3 inside 1");
-assert_eq(_jf_is_s(_jf_deep(4, 91), "w=[0]"), 1, "json flat: and refuses 4, as the tree parser would");
+assert_eq(_jf_is_s(_jf_deep(4, 91), "0 malformed member"), 1, "json flat: and refuses 4, as the tree parser would");
 # Raised by one, the cap admits 128 levels, as the tree parser does. A stack
 # bound one level short (127) refuses the same documents as 128 at the default
 # cap, so only a raised cap can see it.
@@ -3341,9 +3353,9 @@ assert_neq(bayan_json_v_parse(_jf_deep(128, 91)), 0, "json flat: (the tree parse
 # comment at the check in src/json.cyr guards that order.
 _JP_MAX_DEPTH = 100000;
 assert_eq(vec_len(bayan_json_parse(_jf_deep(128, 0))), 3, "json flat: a raised cap admits 128 mixed levels");
-assert_eq(_jf_is_s(_jf_deep(129, 123), "w=[0]"), 1, "json flat: a raised cap stops at the 128-bit stack");
-assert_eq(_jf_is_s(_jf_deep(129, 91), "w=[0]"), 1, "json flat: for arrays too");
-assert_eq(_jf_is_s(_jf_deep(1000, 0), "w=[0]"), 1, "json flat: and mixed kinds 1000 deep");
+assert_eq(_jf_is_s(_jf_deep(129, 123), "0 malformed member"), 1, "json flat: a raised cap stops at the 128-bit stack");
+assert_eq(_jf_is_s(_jf_deep(129, 91), "0 malformed member"), 1, "json flat: for arrays too");
+assert_eq(_jf_is_s(_jf_deep(1000, 0), "0 malformed member"), 1, "json flat: and mixed kinds 1000 deep");
 _JP_MAX_DEPTH = 128;
 
 test_group("json: flat parser — values that never end, bytes where a key belongs (1.5.10)");
@@ -3351,64 +3363,80 @@ test_group("json: flat parser — values that never end, bytes where a key belon
 # buffer whose next bytes would complete it, so a scan that read past the
 # Str's end would return a pair.
 var ju_str = "{\"w\":0,\"a\":\"xyz\"}";
-assert_eq(_jf_is_s(str_new(ju_str, 15), "w=[0]"), 1, "json flat: an unterminated string value is dropped");
-assert_eq(_jf_is("{\"a\":\"xyz", ""), 1, "json flat: was a = xyz");
-assert_eq(_jf_is("{\"a\":\"x\"", "a=[x]"), 1, "json flat: a string value closed by the last byte is whole");
+assert_eq(_jf_is_s(str_new(ju_str, 15), "0 malformed member"), 1,
+  "json flat: an unterminated string value refuses the document (1.11.5: w=[0])");
+assert_eq(_jf_is("{\"a\":\"xyz", "0 malformed member"), 1, "json flat: was a = xyz");
+assert_eq(_jf_is_s(str_new("{\"a\":\"x\"}", 9), "a=[x]"), 1,
+  "json flat: a string value closed by the byte before the object's last is whole");
+assert_eq(_jf_is_s(str_new("{\"a\":\"x\"}", 8), "0 unterminated object"), 1,
+  "json flat: one closed by the last byte, the object open, refuses it (1.11.5: a=[x])");
 # A backslash in the last byte steps the scan past the end. The bytes after the
 # cut, `""}`, would close the string for a scan that kept reading.
 var ju_esc = "{\"w\":0,\"a\":\"xyz\\\"\"}";
-assert_eq(_jf_is_s(str_new(ju_esc, 16), "w=[0]"), 1, "json flat: a value ending in a lone backslash is dropped");
+assert_eq(_jf_is_s(str_new(ju_esc, 16), "0 malformed member"), 1,
+  "json flat: a value ending in a lone backslash refuses it (1.11.5: w=[0])");
 var ju_key = "{\"w\":0,\"a\\\"\":1}";
-assert_eq(_jf_is_s(str_new(ju_key, 10), "w=[0]"), 1, "json flat: a key ending in a lone backslash is no key");
+assert_eq(_jf_is_s(str_new(ju_key, 10), "0 malformed member"), 1, "json flat: a key ending in a lone backslash is no key");
 # An unterminated key ends the parse; carrying on from its -1 end rewound the
 # scan to byte 0, which here reads `:1` as a value for a key of length -5.
-assert_eq(vec_len(bayan_json_parse(str_from(":1{\"a"))), 0, "json flat: an unterminated key ends the parse");
+assert_eq(bayan_json_parse(str_from(":1{\"a")), 0, "json flat: an unterminated key refuses the document");
 # So does an unterminated string inside a nested value. Not checking the span's
 # -1 rescanned from byte 0, where `]` closed the span BEFORE its start: x came
 # back with a value of length -5 (a count, since rendering it would fault).
-assert_eq(vec_len(bayan_json_parse(str_from("]{\"x\":[\"a"))), 0,
-  "json flat: an unterminated string inside a nested value ends the parse");
+assert_eq(bayan_json_parse(str_from("]{\"x\":[\"a")), 0,
+  "json flat: an unterminated string inside a nested value refuses the document");
 var ju_num = "{\"w\":0,\"a\":123}";
-assert_eq(_jf_is_s(str_new(ju_num, 13), "w=[0]"), 1, "json flat: a bare value the input ends on may be cut: dropped");
-assert_eq(_jf_is("{\"a\":12 ", "a=[12]"), 1, "json flat: one that whitespace ends is whole");
-assert_eq(_jf_is("{\"a\":", ""), 1, "json flat: ':' at the end has no value");
-assert_eq(_jf_is("{\"a\":}", ""), 1, "json flat: nor ':' then '}'");
-assert_eq(_jf_is("{\"a\":]}", ""), 1, "json flat: nor ':' then ']'");
-assert_eq(_jf_is("{\"a\"::1}", ""), 1, "json flat: nor ':' then ':'");
-assert_eq(_jf_is("{\"a\",:1}", ""), 1, "json flat: ',' between a key and its ':' stops");
+assert_eq(_jf_is_s(str_new(ju_num, 13), "0 malformed member"), 1,
+  "json flat: a bare value the input ends on may be cut: refused (1.11.5: w=[0])");
+assert_eq(_jf_is("{\"a\":12 }", "a=[12]"), 1, "json flat: one that whitespace ends is whole");
+assert_eq(_jf_is("{\"a\":12 ", "0 unterminated object"), 1,
+  "json flat: and then the input's end, the object open, refuses it (1.11.5: a=[12])");
+assert_eq(_jf_is("{\"a\":", "0 malformed member"), 1, "json flat: ':' at the end has no value");
+assert_eq(_jf_is("{\"a\":}", "0 malformed member"), 1, "json flat: nor ':' then '}'");
+assert_eq(_jf_is("{\"a\":]}", "0 malformed member"), 1, "json flat: nor ':' then ']'");
+assert_eq(_jf_is("{\"a\"::1}", "0 malformed member"), 1, "json flat: nor ':' then ':'");
+assert_eq(_jf_is("{\"a\",:1}", "0 malformed member"), 1, "json flat: ',' between a key and its ':' refuses it");
 # Where a key belongs only whitespace, ',', '"' and '}' may stand. A stray { or
 # [ used to be stepped over byte by byte, surfacing the nested member.
 var jp_a = bayan_json_parse(str_from("{\"a\":1, {\"b\":2}}"));
-assert_eq(str_eq_cstr(_jf_render(jp_a), "a=[1]"), 1, "json flat: a stray { where a key belongs stops");
+assert_eq(str_eq_cstr(_jf_render(jp_a), "0 malformed member"), 1,
+  "json flat: a stray { where a key belongs refuses it (1.11.5: a=[1])");
 assert_eq(bayan_json_get_by_str(jp_a, str_from("b")), 0, "json flat: and its b does not surface");
-assert_eq(_jf_is("{\"a\":1, [\"b\",2]}", "a=[1]"), 1, "json flat: so does a stray [");
-assert_eq(_jf_is("{\"a\":1 x \"b\":2}", "a=[1]"), 1, "json flat: and a stray word");
+assert_eq(_jf_is("{\"a\":1, [\"b\",2]}", "0 malformed member"), 1, "json flat: so does a stray [");
+assert_eq(_jf_is("{\"a\":1 x \"b\":2}", "0 malformed member"), 1, "json flat: and a stray word");
 # A bare value ends at any structural byte, so it cannot swallow the next pair,
 # and it stands only when whitespace, `,` or `}` ended it. One cut by `"` `:`
 # `[` `]` or `{` is refused: the part before the cut can parse as a number.
-assert_eq(_jf_is("{\"a\":1\"b\":2}", ""), 1, "json flat: a bare value cut by a quote is refused (was a = 1\"b\":2)");
-assert_eq(_jf_is("{\"GBP\":0.7:9,\"JPY\":149.5}", ""), 1, "json flat: one cut by ':' is not returned as 0.7");
-assert_eq(_jf_is("{\"w\":0,\"n\":12[3],\"m\":1}", "w=[0]"), 1, "json flat: nor one cut by '[' as 12");
-assert_eq(_jf_is("{\"w\":0,\"url\":http://x,\"m\":1}", "w=[0]"), 1, "json flat: nor an unquoted URL as http");
-assert_eq(_jf_is("{\"a\":tr\"ue\":1}", ""), 1, "json flat: and a quote inside one makes no key (was ue = 1)");
-assert_eq(_jf_is("{\"a\":1]}", ""), 1, "json flat: ']' cuts one too: the top level is an object");
-assert_eq(_jf_is("{\"a\":1{}", ""), 1, "json flat: as does '{'");
-# A value followed by `:` is the next KEY, so its own key had none: no pair, and
-# the parse stops there. The tree parser refuses every one of these documents.
-assert_eq(_jf_is("{\"a\":\"b\":2}", ""), 1, "json flat: a value followed by ':' is the next key (a took b)");
+assert_eq(_jf_is("{\"a\":1\"b\":2}", "0 malformed member"), 1,
+  "json flat: a bare value cut by a quote is refused (was a = 1\"b\":2)");
+assert_eq(_jf_is("{\"GBP\":0.7:9,\"JPY\":149.5}", "0 malformed member"), 1,
+  "json flat: one cut by ':' is not returned as 0.7");
+assert_eq(_jf_is("{\"w\":0,\"n\":12[3],\"m\":1}", "0 malformed member"), 1, "json flat: nor one cut by '[' as 12");
+assert_eq(_jf_is("{\"w\":0,\"url\":http://x,\"m\":1}", "0 malformed member"), 1,
+  "json flat: nor an unquoted URL as http");
+assert_eq(_jf_is("{\"a\":tr\"ue\":1}", "0 malformed member"), 1,
+  "json flat: and a quote inside one makes no key (was ue = 1)");
+assert_eq(_jf_is("{\"a\":1]}", "0 malformed member"), 1, "json flat: ']' cuts one too: the top level is an object");
+assert_eq(_jf_is("{\"a\":1{}", "0 malformed member"), 1, "json flat: as does '{'");
+# A value followed by `:` is the next KEY, so its own key had none: the document
+# is refused (1.11.5; the parse stopped there). The tree parser refuses every one.
+assert_eq(_jf_is("{\"a\":\"b\":2}", "0 malformed member"), 1,
+  "json flat: a value followed by ':' is the next key (a took b)");
 assert_eq(bayan_json_v_parse(str_from("{\"a\":\"b\":2}")), 0, "json flat: (the tree parser refuses it)");
-assert_eq(_jf_is("{\"admin\": \"true\": 1}", ""), 1, "json flat: admin did not take the key name true");
+assert_eq(_jf_is("{\"admin\": \"true\": 1}", "0 malformed member"), 1, "json flat: admin did not take the key name true");
 assert_eq(bayan_json_v_parse(str_from("{\"admin\": \"true\": 1}")), 0, "json flat: (the tree parser refuses it)");
-assert_eq(_jf_is("{\"a\":\n  \"b\": 2\n}", ""), 1, "json flat: nor across a line break");
+assert_eq(_jf_is("{\"a\":\n  \"b\": 2\n}", "0 malformed member"), 1, "json flat: nor across a line break");
 assert_eq(bayan_json_v_parse(str_from("{\"a\":\n  \"b\": 2\n}")), 0, "json flat: (the tree parser refuses it)");
-assert_eq(_jf_is("{\"a\": true: 1}", ""), 1, "json flat: a bare value followed by ':' is no value");
+assert_eq(_jf_is("{\"a\": true: 1}", "0 malformed member"), 1, "json flat: a bare value followed by ':' is no value");
 assert_eq(bayan_json_v_parse(str_from("{\"a\": true: 1}")), 0, "json flat: (the tree parser refuses it)");
-assert_eq(_jf_is("{\"w\":0,\"a\": true :1}", "w=[0]"), 1, "json flat: nor with whitespace before the ':'");
-assert_eq(_jf_is("{\"w\":0,\"a\":{\"x\":1} :2}", "w=[0]"), 1, "json flat: nor a nested value followed by ':'");
+assert_eq(_jf_is("{\"w\":0,\"a\": true :1}", "0 malformed member"), 1, "json flat: nor with whitespace before the ':'");
+assert_eq(_jf_is("{\"w\":0,\"a\":{\"x\":1} :2}", "0 malformed member"), 1,
+  "json flat: nor a nested value followed by ':'");
 # The byte after a string or nested value is read, not stepped over.
 assert_eq(_jf_is("{\"a\":\"x\"\"b\":1}", "a=[x] b=[1]"), 1, "json flat: the byte after a string value is read");
 assert_eq(_jf_is("{\"a\":{}\"b\":1}", "a=[{}] b=[1]"), 1, "json flat: the byte after a nested value is read");
-assert_eq(_jf_is("{\"a\":[1]]\"b\":2}", "a=[[1]]"), 1, "json flat: a stray closer after a nested value stops");
+assert_eq(_jf_is("{\"a\":[1]]\"b\":2}", "0 malformed member"), 1,
+  "json flat: a stray closer after a nested value refuses it (1.11.5: a=[[1]])");
 # Tolerated as before: none of these can hand a key another key's bytes.
 assert_eq(_jf_is("{,,\"a\":1,,}", "a=[1]"), 1, "json flat: doubled and trailing commas are skipped");
 assert_eq(_jf_is("{\"a\":1 \"b\":2}", "a=[1] b=[2]"), 1, "json flat: a missing comma is tolerated");
@@ -3417,6 +3445,16 @@ assert_eq(_jf_is("{\"a\":abc,\"b\":1}", "a=[abc] b=[1]"), 1, "json flat: bare va
 assert_eq(vec_len(bayan_json_parse(0)), 0, "json flat: a null source is an empty vec, not a load through 0");
 # Every byte through every byte class (the scanner keeps them as bitmaps). The
 # expected classes are spelled out here, not derived from the bitmaps.
+# The pairs a parse answered, or -1 for a refused document (1.11.5).
+fn _jf_n(pairs): i64 {
+    if (pairs == 0) { return 0 - 1; }
+    return vec_len(pairs);
+}
+# 1 when the last parse refused its document at offset 1: the member `"a"` that opens it.
+fn _jf_at_a(): i64 {
+    if (bayan_json_last_error_pos() == 1) { return 1; }
+    return 0;
+}
 fn _jf_in(c, set): i64 {
     var i = 0;
     while (load8(set + i) != 0) { if (load8(set + i) == c) { return 1; } i = i + 1; }
@@ -3441,37 +3479,140 @@ while (jb_c < 256) {
     elif (jb_v == 0) { jb_wrong = jb_wrong + 1; }
     elif (str_len(jb_v) != 2 - jb_ends) { jb_wrong = jb_wrong + 1; }
     # A `:` after a value, with this byte between: whitespace (skipped) or
-    # nothing else lets the `:` make the value the next key. After a string
-    # value any other byte ends the member first, and the pair stands.
+    # nothing else lets the `:` make the value the next key, which refuses the
+    # document at member a (offset 1). After a string value any other byte ends
+    # the member first: a `}` closes the object on the pair, and any other byte
+    # refuses it at that byte or a later one (1.11.5: the pair stood).
     memcpy(jb_buf, "{\"a\":\"x\"", 8);
     store8(jb_buf + 8, jb_c);
     memcpy(jb_buf + 9, ":2}", 3);
     var jb_colon = jb_ws;
     if (jb_c == 58) { jb_colon = 1; }
-    if (vec_len(bayan_json_parse(str_new(jb_buf, 12))) != 1 - jb_colon) { jb_wrong = jb_wrong + 1; }
+    var jb_p = bayan_json_parse(str_new(jb_buf, 12));
+    if (jb_c == 125) { if (_jf_n(jb_p) != 1) { jb_wrong = jb_wrong + 1; } }
+    elif (jb_p != 0) { jb_wrong = jb_wrong + 1; }
+    elif (_jf_at_a() != jb_colon) { jb_wrong = jb_wrong + 1; }
     # After a bare value only `,` and `}` end the member first; any other byte
-    # either is skipped to the `:` or cuts the value.
+    # either is skipped to the `:` or cuts the value, refusing it at member a.
     memcpy(jb_buf, "{\"a\":1", 6);
     store8(jb_buf + 6, jb_c);
     memcpy(jb_buf + 7, ":2}", 3);
-    if (vec_len(bayan_json_parse(str_new(jb_buf, 10))) != _jf_in(jb_c, ",}")) { jb_wrong = jb_wrong + 1; }
-    # Skipped where a key belongs: whitespace and `,` only.
+    jb_p = bayan_json_parse(str_new(jb_buf, 10));
+    if (jb_c == 125) { if (_jf_n(jb_p) != 1) { jb_wrong = jb_wrong + 1; } }
+    elif (jb_p != 0) { jb_wrong = jb_wrong + 1; }
+    elif (_jf_at_a() != 1 - _jf_in(jb_c, ",")) { jb_wrong = jb_wrong + 1; }
+    # Skipped where a key belongs: whitespace and `,` only; a `}` there closes
+    # the object on a, and any other byte refuses the document (1.11.5: a stood).
     memcpy(jb_buf, "{\"a\":1,", 7);
     store8(jb_buf + 7, jb_c);
     memcpy(jb_buf + 8, "\"b\":2}", 6);
     var jb_skip = jb_ws;
     if (jb_c == 44) { jb_skip = 1; }
-    if (vec_len(bayan_json_parse(str_new(jb_buf, 14))) != 1 + jb_skip) { jb_wrong = jb_wrong + 1; }
-    # Skipped around `:`: whitespace only.
+    var jb_want = 0 - 1;
+    if (jb_skip == 1) { jb_want = 2; }
+    elif (jb_c == 125) { jb_want = 1; }
+    if (_jf_n(bayan_json_parse(str_new(jb_buf, 14))) != jb_want) { jb_wrong = jb_wrong + 1; }
+    # Skipped around `:`: whitespace only; any other byte refuses the document.
     memcpy(jb_buf, "{\"a\"", 4);
     store8(jb_buf + 4, jb_c);
     store8(jb_buf + 5, 58);
     store8(jb_buf + 6, jb_c);
     memcpy(jb_buf + 7, "1}", 2);
-    if (vec_len(bayan_json_parse(str_new(jb_buf, 9))) != jb_ws) { jb_wrong = jb_wrong + 1; }
+    jb_want = 0 - 1;
+    if (jb_ws == 1) { jb_want = 1; }
+    if (_jf_n(bayan_json_parse(str_new(jb_buf, 9))) != jb_want) { jb_wrong = jb_wrong + 1; }
     jb_c = jb_c + 1;
 }
 assert_eq(jb_wrong, 0, "json flat: all 256 bytes land in the right class, five ways each");
+
+test_group("json flat: a member it cannot read refuses the document (1.11.5)");
+# From 1.5.10 to 1.11.4 the parse stopped at the member and answered the pairs before it, a non-zero
+# vec: a reader then took every later key for absent. cyrius's #derive pairs form returned a struct
+# with n 0 for each of the first three documents below while its scanner, reading the same bytes,
+# found n 2 (the cyrius 6.7.21 derive review's repro). 0 now, by name and at the member's offset —
+# the duplicate-key rule (1.11.1) for every defect. Each row: the rendering, then the offset.
+fn _jr(doc, want, pos): i64 {
+    if (_jf_is(doc, want) == 0) { return 0; }
+    if (bayan_json_last_error_pos() != pos) { return 0; }
+    return 1;
+}
+fn _jr_s(src, want, pos): i64 {
+    if (_jf_is_s(src, want) == 0) { return 0; }
+    if (bayan_json_last_error_pos() != pos) { return 0; }
+    return 1;
+}
+# The review's four documents.
+assert_eq(_jr("{\"a\t\":1,\"n\":2}", "0 malformed member", 1), 1,
+  "json flat refuses: a raw TAB in a key (was an empty vec)");
+assert_eq(_jr("{\"a\":\"x\ty\",\"n\":2}", "0 malformed member", 1), 1,
+  "json flat refuses: a raw TAB in a string value (was an empty vec)");
+assert_eq(_jr("{\"a\xff\":1,\"n\":2}", "0 malformed member", 1), 1,
+  "json flat refuses: a byte that is not UTF-8 in a key (was an empty vec)");
+assert_eq(_jr("{\"\\t\":1,\"\t\":2,\"n\":3}", "0 malformed member", 8), 1,
+  "json flat refuses: the escape \\t, then a raw TAB as a key (was 1 pair; decoded they are one key)");
+# The same bytes after a good member, before the last, and as the last; in a value, a key and inside a
+# nested value; each kind of byte the string check refuses.
+assert_eq(_jr("{\"w\":0,\"a\x01\":1,\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: 0x01 in the second member's key (was w=[0])");
+assert_eq(_jr("{\"w\":0,\"n\":2,\"a\":\"x\x1fy\"}", "0 malformed member", 13), 1,
+  "json flat refuses: 0x1F in the last member's value (was w=[0] n=[2])");
+assert_eq(_jr("{\"w\":0,\"x\":{\"s\":\"a\nb\"},\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: a raw LF in a string inside a nested value (was w=[0])");
+assert_eq(_jr("{\"w\":0,\"x\":[\"\xC0\x80\"],\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: an overlong NUL inside a nested array (was w=[0])");
+assert_eq(_jr("{\"w\":0,\"s\":\"\xED\xA0\x80\",\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: a surrogate's UTF-8 in a value (was w=[0])");
+assert_eq(_jr("{\"w\":0,\"s\":\"\xE2\x82\",\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: a sequence the string's quote cuts (was w=[0])");
+assert_eq(_jr("{\"w\":0,\"s\":\"a\\\x02\",\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: a raw 0x02 behind a backslash (was w=[0])");
+assert_eq(_jr_s(str_new("{\"w\":0,\"s\":\"a\x00b\",\"n\":2}", 23), "0 malformed member", 7), 1,
+  "json flat refuses: a raw NUL in a value (was w=[0])");
+# Its neighbours stand: DEL, a whole UTF-8 sequence, an escape of a control byte.
+assert_eq(_jf_is("{\"a\":\"\x7F\xC3\xA9\\u0001\",\"n\":2}", "a=[\x7F\xC3\xA9\\u0001] n=[2]"), 1,
+  "json flat: DEL, U+00E9's bytes and \\u0001 are text");
+# The other members the parse cannot read: each refuses the document at that member, never the pairs
+# before it (1.5.10's list; MALFORMED INPUT in src/json.cyr).
+assert_eq(_jr("{\"w\":0,\"a\" 1,\"n\":2}", "0 malformed member", 7), 1, "json flat refuses: no ':' after a key");
+assert_eq(_jr("{\"w\":0,\"a\":,\"n\":2}", "0 malformed member", 7), 1, "json flat refuses: no value after ':'");
+assert_eq(_jr("{\"w\":0,\"a\":1:2,\"n\":2}", "0 malformed member", 7), 1, "json flat refuses: a bare value cut by ':'");
+assert_eq(_jr("{\"w\":0,\"a\":\"b\":2,\"n\":2}", "0 malformed member", 7), 1,
+  "json flat refuses: a value followed by ':'");
+assert_eq(_jr("{\"w\":0,\"a\":[1},\"n\":2}", "0 malformed member", 7), 1, "json flat refuses: a closer of the wrong kind");
+assert_eq(_jr("{\"w\":0, x \"n\":2}", "0 malformed member", 8), 1, "json flat refuses: a stray byte where a key belongs");
+assert_eq(_jr("{\"w\":0,\"a\":\"xy", "0 malformed member", 7), 1, "json flat refuses: a string the input ends inside");
+# An object is read to its `}` or not at all: the input's end before it is "unterminated object".
+assert_eq(_jr("{\"w\":0,\"n\":\"2\"", "0 unterminated object", 14), 1,
+  "json flat refuses: the input ending after a whole member (was w=[0] n=[2])");
+assert_eq(_jr("{\"w\":0,", "0 unterminated object", 7), 1, "json flat refuses: after a comma (was w=[0])");
+assert_eq(_jr("  {  ", "0 unterminated object", 5), 1, "json flat refuses: a lone `{` (was an empty vec)");
+# A document with no `{` holds no object: "expected '{'" at its end (it was an empty vec).
+assert_eq(_jr("", "0 expected '{'", 0), 1, "json flat refuses: an empty document");
+assert_eq(_jr("[1,2]", "0 expected '{'", 5), 1, "json flat refuses: an array");
+assert_eq(_jr("null", "0 expected '{'", 4), 1, "json flat refuses: null");
+# What stands: an empty object, bytes around the first object, a closed one after a refusal (whose
+# parse clears the error), and a null source (no document: an empty vec, as before).
+assert_eq(_jf_is("{}", ""), 1, "json flat: {} is an empty vec");
+assert_eq(_jf_is(" xyz{\"a\":1}{\"b\":", "a=[1]"), 1, "json flat: bytes after the first object's } are ignored");
+assert_eq(bayan_json_parse(str_from("{\"a\":")), 0, "json flat: refused,");
+assert_eq(_jf_n(bayan_json_parse(str_from("{\"a\":1}"))), 1, "json flat: then a whole one parses");
+assert_eq(streq(bayan_json_last_error(), ""), 1, "json flat: and clears the reason");
+assert_eq(_jf_n(bayan_json_parse(0)), 0, "json flat: a null source is still an empty vec");
+# Through an allocator too, and the file loaders.
+var jr_ar = arena_allocator(4096);
+assert_eq(bayan_json_parse_a(jr_ar, str_from("{\"a\":1,\"b\":\"\x01\"}")), 0, "json flat: _a refuses it the same way");
+assert_eq(streq(bayan_json_last_error(), "malformed member"), 1, "json flat: _a, by name");
+var jr_doc = "{\"a\":1,\"b\":\"x\ty\",\"n\":2}";
+file_write_all("build/malformed-member.json", jr_doc, strlen(jr_doc));
+assert_eq(bayan_json_parse_file("build/malformed-member.json"), 0, "json flat: parse_file refuses it (was a=[1])");
+var jr_tag, jr_v = bayan_json_parse_file_r("build/malformed-member.json");
+assert_eq(is_err_result(jr_tag), 1, "json flat: parse_file_r is an Err (was Ok(a=[1]))");
+assert_eq(jr_v, JsonParseErr, "json flat: Err(JsonParseErr), a document refused, not an I/O error");
+var jr_open = "{\"a\":1";
+file_write_all("build/malformed-open.json", jr_open, strlen(jr_open));
+var jr_otag, jr_ov = bayan_json_parse_file_r("build/malformed-open.json");
+assert_eq(jr_ov, JsonParseErr, "json flat: an object the file ends inside, Err(JsonParseErr) too");
+assert_eq(json_parse(str_from("{\"a\t\":1}")), 0, "json flat: the json_parse alias refuses it too");
 
 test_group("json: flat parser — re-parsing a nested span (1.5.10)");
 # A nested member is reached by parsing its span again:
@@ -4974,7 +5115,7 @@ assert_eq(str_eq_cstr(bayan_json_build(jb_pairs), jb_want), 1,
 # A raw control byte, which JSON forbids in a string, comes out escaped. The flat parser stops on
 # one from 1.11.2 (it took it before), so the pair is built by hand, as a parsed string's would be.
 var jb_raw = bayan_json_parse(str_from("{\"k\":\"a\nb\"}"));
-assert_eq(vec_len(jb_raw), 0, "json: the flat parser stops at a raw LF inside a string (1.11.2)");
+assert_eq(jb_raw, 0, "json: the flat parser refuses a raw LF inside a string (1.11.2 stopped there; 1.11.5)");
 var jb_hand = vec_new();
 vec_push(jb_hand, bayan_json_pair_new_kind(str_from("k"), str_from("a\nb"), JSON_K_STRING));
 assert_eq(str_eq_cstr(bayan_json_build(jb_hand), "{\"k\": \"a\\u000ab\"}"), 1,

@@ -24,8 +24,30 @@ Public API unchanged.
   `bayan_json_v_build_a` 2, the TOML array 4, the YAML sequence 8, the CSV record 2, a PDF string
   object of 80 numbers 1 and a page's text extraction 2). Those frees are gone; the stdlib's is the
   one. Nothing changes through the bump heap or an arena, which free nothing.
+- **The flat JSON parse answered the pairs before a member it could not read.** `bayan_json_parse`
+  / `_parse_a` stopped at the first defect — a raw control byte or bytes that are not UTF-8 in a key
+  or a string (at any depth of a nested value), a key without its `:`, a `:` without a value, a bare
+  value cut by `"` `:` `[` `]` or `{`, a value followed by `:`, a closer of the wrong kind, a value
+  nested past the cap, a stray byte where a key belongs, a string the input ends inside — and
+  returned the pairs read so far, a non-zero vec, so a reader took every later key for absent:
+  `{"a<TAB>":1,"n":2}`, `{"a":"x<TAB>y","n":2}` and `{"a\xff":1,"n":2}` each parsed to an empty vec, and
+  `{"\t":1,"<TAB>":2,"n":3}` to its first pair (decoded, its two keys are one). cyrius's `#derive`
+  pairs form then decoded each as a struct with `n` 0 while its scanner, reading the same bytes, found
+  `n` 2 (the cyrius 6.7.21 derive review). Each now refuses the document, as a duplicate key does since
+  1.11.1: 0, with `bayan_json_last_error()` "malformed member" and `_pos()` the offset of that member's
+  key (or of the stray byte). An object the input ends inside before its `}` is refused too
+  ("unterminated object", at the input's end), and a document with no `{` at all ("expected '{'"),
+  each of which was the pairs so far or an empty vec: an object is read to its `}` or not at all. A
+  null source is still an empty vec. cyrius 6.7.21's agent default a30.
 
 ### Changed
+
+- ⚠ **`bayan_json_parse` and its forms answer 0 for every document they cannot read whole** (the
+  Fixed bullet above): a caller that read the leading pairs of a malformed document now gets 0, as it
+  did for a duplicate key or a refused allocation — check it before `vec_len`.
+  `bayan_json_parse_file` returns that 0 too (an unreadable or empty file is still an empty vec), and
+  `bayan_json_parse_file_r` answers `Err(JsonParseErr)` for every refusal but a refused allocation
+  (`Err(JsonIoErr)`); it answered `JsonIoErr` for anything but a duplicate key.
 
 - **Toolchain pin 6.7.20 → 6.7.21**, which the fix needs. On 6.7.20's stdlib 1.11.5 keeps every
   buffer a vec or builder outgrows (it no longer frees them and the stdlib did not yet); on 6.7.21
@@ -56,6 +78,14 @@ Public API unchanged.
   elements more. 1.11.4 on 6.7.21 fails 19 of them (the double frees); 1.11.5 on 6.7.20's stdlib
   fails 10 (the kept buffers). The suite had no builder grown through a freeing allocator, so only
   the toml tree's refusal sweep saw the vec half.
+- `tests/bayan.tcyr` (2,137 → 2,178): a new group, the review's four documents and every other member
+  the parse cannot read — at the first member, after one, as the last, inside a nested value — each
+  refused by name at its offset; the input ending before the `}`; a document with no object; through
+  `_a`, `parse_file`, `parse_file_r` and the `json_parse` alias. The 1.5.10 rows that pinned "the pairs
+  before the defect" pin the refusal, and the byte-class sweep each of its five shapes' new answer.
+  `tests/json_serde.tcyr` (199 → 200) and `tests/json_hardening.tcyr` (99 → 107): the control-byte and
+  UTF-8 rows refuse the document, and the flat parse gives its key table back on each malformed shape.
+  With the refusals answering the pairs so far again, 89 + 10 + 9 rows fail.
 - `tests/pdf_writer.tcyr`, `tests/pdf_flow.tcyr`: a refused allocation keeps nothing at all
   (`pw_held` and `ro_held` 0 where they allowed 1, `pa_sum` 0 where it was 4): on 6.7.21
   `vec_new_a` gives its header back when its buffer is refused, and `vec_push_a` the buffer a vec
