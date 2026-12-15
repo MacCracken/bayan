@@ -861,9 +861,24 @@ fn cf_refuse(state, size): i64 {
     if (cf_calls == cf_nth) { return 0; }
     return alloc(size);
 }
+# Its realloc slot too (1.11.5): from cyrius 6.7.21 a vec on the bump heap grows through
+# realloc_via, which the alloc slot alone never sees; with both swapped it grows through alloc_via,
+# one request like any other.
+fn cf_refuse_re(state, old, osz, nsz): i64 {
+    var p = cf_refuse(state, nsz);
+    if (p != 0) { _alloc_copy_min(p, old, osz, nsz); }
+    return p;
+}
+var CF_DV_RE = load64(CF_DV + 8);
 # Route the default allocator through the lever, or back.
-fn cf_arm(n): i64 { cf_nth = n; cf_calls = 0; store64(CF_DV, &cf_refuse); return 0; }
-fn cf_disarm(): i64 { store64(CF_DV, CF_DV_FN); return cf_calls; }
+fn cf_arm(n): i64 {
+    cf_nth = n;
+    cf_calls = 0;
+    store64(CF_DV, &cf_refuse);
+    store64(CF_DV + 8, &cf_refuse_re);
+    return 0;
+}
+fn cf_disarm(): i64 { store64(CF_DV, CF_DV_FN); store64(CF_DV + 8, CF_DV_RE); return cf_calls; }
 
 cf_new();
 var cf_i = 0;

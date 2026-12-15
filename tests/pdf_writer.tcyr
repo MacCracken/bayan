@@ -1041,8 +1041,9 @@ assert_eq(str_contains_cstr(ref12, "/MediaBox [0 0 595 842]"), 1, "real: and so 
 # ============================================================================
 test_group("memory: what a refusal took goes back (1.11.3)");
 # One operation per k, through PA. Each refused allocation in turn must leave
-# nothing live but, at most, the 24-byte header lib/vec.cyr's vec_new_a keeps
-# when its buffer is refused, which nobody can reach to free.
+# nothing live (1.11.5: until cyrius 6.7.21 lib/vec.cyr's vec_new_a kept its
+# 24-byte header when its buffer was refused, and vec_push_a the buffer a vec
+# outgrew, so up to one block stayed where nobody could reach it to free).
 var pa_obj = bayan_pdf_obj_array_new();
 var pa_oi = 0;
 while (pa_oi < 60) { bayan_pdf_obj_array_push(pa_obj, bayan_pdf_obj_int_new(1000 + pa_oi)); pa_oi = pa_oi + 1; }
@@ -1096,15 +1097,12 @@ assert_eq(pw_held(3), 0, "held: the UTF-16BE form");
 assert_eq(pw_held(4), 0, "held: obj_name_new_a");
 assert_eq(pw_held(10), 0, "held: obj_to_bytes_a");
 assert_eq(pw_held(11), 0, "held: obj_dict_set_a");
-assert_lte(pw_held(5), 1, "held: obj_array_new_a (the vec header)");
-assert_gte(pw_held(5), 0, "held: (answering 0 each time)");
-assert_lte(pw_held(6), 1, "held: obj_dict_new_a");
-assert_lte(pw_held(7), 1, "held: wrap_a (that, or the smaller buffer a grown vec leaves in vec_push_a)");
-assert_gte(pw_held(7), 0, "held: (answering 0 each time)");
-assert_eq(pa_sum, 4, "held: (at vec_new_a's second request, and at the three after the vec of 20 lines has grown)");
-assert_lte(pw_held(8), 1, "held: wrap_fit_a");
-assert_gte(pw_held(8), 0, "held: (answering 0 each time)");
-assert_lte(pw_held(9), 1, "held: new_a");
+assert_eq(pw_held(5), 0, "held: obj_array_new_a (the vec header too)");
+assert_eq(pw_held(6), 0, "held: obj_dict_new_a");
+assert_eq(pw_held(7), 0, "held: wrap_a (and no smaller buffer of the grown vec)");
+assert_eq(pa_sum, 0, "held: (at no refusal point; 1.11.4 on cyrius 6.7.20 held 4)");
+assert_eq(pw_held(8), 0, "held: wrap_fit_a");
+assert_eq(pw_held(9), 0, "held: new_a");
 pa_mark(0);
 assert_eq(pw_op(0), 0, "held: malformed UTF-8 is a refusal with nothing refused");
 assert_eq(pa_nlive, 0, "held: and it keeps nothing either");

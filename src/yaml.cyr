@@ -409,13 +409,11 @@ fn _yp_decode(ps, ptr, n, q, off, out): i64 {
 #   +24  indent  i64   leading-space count (the line's column)
 # Blank lines, comment-only lines, and document markers never produce records.
 
-# Push x onto v through `a`, giving back the buffer a growth leaves behind (vec_push_a
-# keeps it). -1 when the growth is refused, v as it was.
+# Push x onto v through `a`: 0, or -1 when the growth is refused, v as it was. The buffer a growth
+# outgrows goes back to `a` inside vec_push_a (cyrius 6.7.21); until 1.11.4 this freed it a second
+# time (1.11.5).
 fn _yp_push(a, v, x): i64 {
-    var old = load64(v);
-    if (vec_push_a(a, v, x) < 0) { return 0 - 1; }
-    if (load64(v) != old) { free_via(a, old); }
-    return 0;
+    return vec_push_a(a, v, x);
 }
 
 # Give a vec of line records back, records included.

@@ -2,11 +2,18 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-13.
+> Last refreshed: 2026-12-14.
 
 ## Version
 
-**1.11.4** — a patch, for cyrius 6.7.20's fold: `bayan_toml_v_parse` no longer refuses a float of
+**1.11.5** — a patch, for cyrius 6.7.21's fold: bayan no longer frees the buffer a vec or a string
+builder outgrows, which cyrius 6.7.21's stdlib gives back itself — seven places (json's tree parser
+and builder, the toml tree, yaml's line scanner, csv's records, the PDF writer and text extraction)
+freed it a second time under an allocator that frees. Pin **6.7.20 → 6.7.21**, which the fix needs:
+on 6.7.20's stdlib 1.11.5 keeps those buffers. ⚠ `bayan_json_v_arr_push_a` / `_obj_set_a` free the
+outgrown buffer through `a`, so through a freeing `a` the container must be `a`'s. No API change.
+
+Before it, **1.11.4** — a patch, for cyrius 6.7.20's fold: `bayan_toml_v_parse` no longer refuses a float of
 more than 65,536 bytes whose exponent is past 999,999 ("float out of range", 1.11.3); cyrius 6.7.20's
 `f64_parse_n` reads it exactly, so `x = 0.<999,700 zeros>1e1000000` is 1e299, as tomllib reads it.
 Pin **6.7.18 → 6.7.20**, which the fix needs: on an older stdlib that float is misread, not refused.
@@ -331,6 +338,16 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
 
 ## Toolchain
 
+- **1.11.5 moved the pin 6.7.20 → 6.7.21**, ahead of cyrius 6.7.21's tag, as 1.11.4 did for 6.7.20:
+  cyrius 6.7.21 folds 1.11.5 from its release commit, so cyrius ships first and 1.11.5 is tagged
+  after it. `lib/` and `dist/` come from the 6.7.21 tree as it stood in cyrius's release lane (its
+  tools built from that tree, stamped 6.7.21, into an isolated home, never the live store):
+  `cyrius lib sync --full --relock`, `deps`, `deps --verify` (116 verified), `lib/` byte-identical
+  to that tree's `lib/`; `distlib --all` regenerated `dist/`. Every `ci.yml` job ran on that
+  toolchain through cyrius's `sibci`. cyrius 6.7.21's other lanes change more of `lib/` (sigil
+  3.14.7 among them) before its tag: re-sync and relock against the release, as 1.11.4's second
+  commit did. **Floor**: the bundles still compile on 6.7.9; the buffers a growth outgrows are given
+  back only on 6.7.21 (on 6.7.20 the new row fails 9 assertions, measured).
 - **1.11.4 moved the pin 6.7.18 → 6.7.20**, ahead of cyrius 6.7.20's tag: cyrius 6.7.20 folds 1.11.4
   from its release commit, so cyrius ships first and 1.11.4 is tagged after it. `lib/` and `dist/` come
   from the 6.7.20 tree as it stood in cyrius's release lane (its tools built from that tree into an
@@ -527,6 +544,15 @@ this is mutation-verified.
   same kind of reason.
 
 ## Tests
+
+**1.11.5: 21 test files** (20 before) and **10 fuzz harnesses**, all green on the 6.7.21 release lane's
+toolchain on x86_64 and on aarch64 under qemu, the harnesses under `--poison=ab` too. New:
+`tests/grow_frees_once.tcyr` — **54**: each growth of a vec or a builder (json, toml tree, yaml, csv,
+the PDF writer and text) through an allocator that knows every block it granted and through
+`poison_allocator()`: none freed twice (19 rows fail on 1.11.4 with 6.7.21), none kept (9 fail on
+1.11.5 with 6.7.20). Tightened: `pdf_writer` 388 → 385 (the three `>= 0` rows the `== 0` ones
+subsume) and `pdf_flow` 176 (a refusal keeps nothing, where one block was allowed); the csv, toml-tree
+and `get_sections` refusal sweeps swap the realloc slot too.
 
 **1.11.3: 20 test files** (13 before) and **10 fuzz harnesses** (9), all green on 6.7.18 on x86_64 and on
 aarch64 under qemu, the harnesses under `--poison=ab` too, and the test files on the 6.7.9 floor. Every

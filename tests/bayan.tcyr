@@ -5011,8 +5011,17 @@ fn _cs_refuse_nth(state, size): i64 {
     if (cs_calls == cs_nth) { return 0; }
     return alloc(size);
 }
+# The realloc slot too (1.11.5): from cyrius 6.7.21 a vec or builder on the bump heap grows through
+# realloc_via, which the alloc slot alone never sees, so the growth went uncounted and unrefused.
+# With both slots swapped the stdlib grows through alloc_via, one request like any other.
+fn _cs_refuse_nth_re(state, old, osz, nsz): i64 {
+    var p = _cs_refuse_nth(state, nsz);
+    if (p != 0) { _alloc_copy_min(p, old, osz, nsz); }
+    return p;
+}
 var cs_dv = default_alloc();
 var cs_saved = load64(cs_dv);
+var cs_saved_re = load64(cs_dv + 8);
 var cs_partial = 0;
 fn _cs_call(kind, arg): i64 {
     if (kind == 0) { return bayan_csv_parse_line(arg); }
@@ -5025,6 +5034,7 @@ fn _cs_sweep(kind, arg): i64 {
     cs_nth = 0 - 1;
     cs_calls = 0;
     store64(cs_dv, &_cs_refuse_nth);
+    store64(cs_dv + 8, &_cs_refuse_nth_re);
     _cs_call(kind, arg);
     var n = cs_calls;
     var k = 1;
@@ -5036,6 +5046,7 @@ fn _cs_sweep(kind, arg): i64 {
     }
     cs_nth = 0 - 1;
     store64(cs_dv, cs_saved);
+    store64(cs_dv + 8, cs_saved_re);
     return n;
 }
 var cs_sb = str_builder_new();
@@ -5902,7 +5913,9 @@ test_group("toml tree: every allocation through the allocator given, every refus
 # One document that reaches every allocating arm: bare, quoted and dotted keys, all four string
 # forms, numbers, a date, an array, an inline table, a header and an array of tables, and over 32
 # keys, so the key index grows once. The lever is the default allocator's alloc slot, refusing
-# the k-th request alone, for every k.
+# the k-th request alone, for every k, and its realloc slot (1.11.5: from cyrius 6.7.21 a vec on
+# the bump heap grows through realloc_via, which the alloc slot alone never sees; with both
+# swapped it grows through alloc_via, one request like any other).
 var TV_R = "a = 1\n\"b\" = 'x'\nc.d.e = \"\"\"\nm\\\n  n\"\"\"\nf = '''l'''\ng = [1, 2.5, 1979-05-27]\nh = {i = true, j.k = 0x1F}\n[t]\nk0 = 0\nk1 = 1\nk2 = 2\nk3 = 3\nk4 = 4\nk5 = 5\nk6 = 6\nk7 = 7\nk8 = 8\nk9 = 9\nk10 = 0\nk11 = 1\nk12 = 2\nk13 = 3\nk14 = 4\nk15 = 5\nk16 = 6\nk17 = 7\nk18 = 8\nk19 = 9\nk20 = 0\nk21 = 1\nk22 = 2\nk23 = 3\nk24 = 4\nk25 = 5\n[[u]]\nv = \"\\u00e9\"\n";
 var TV_RS = str_from(TV_R);
 var tv_nth = 0 - 1;
@@ -5912,9 +5925,16 @@ fn _tv_refuse_nth(state, size): i64 {
     if (tv_calls == tv_nth) { return 0; }
     return alloc(size);
 }
+fn _tv_refuse_nth_re(state, old, osz, nsz): i64 {
+    var p = _tv_refuse_nth(state, nsz);
+    if (p != 0) { _alloc_copy_min(p, old, osz, nsz); }
+    return p;
+}
 var tv_dv = default_alloc();
 var tv_saved = load64(tv_dv);
+var tv_saved_re = load64(tv_dv + 8);
 store64(tv_dv, &_tv_refuse_nth);
+store64(tv_dv + 8, &_tv_refuse_nth_re);
 var tv_full = bayan_toml_v_parse(TV_RS);
 var tv_n = tv_calls;
 var tv_kk = 1;
@@ -5929,6 +5949,7 @@ while (tv_kk <= tv_n) {
 }
 tv_nth = 0 - 1;
 store64(tv_dv, tv_saved);
+store64(tv_dv + 8, tv_saved_re);
 assert_neq(tv_full, 0, "toml tree: the refusal document parses");
 assert_eq(bayan_json_v_obj_len(bayan_json_v_obj_get_by_cstr(tv_full, "t")), 26, "toml tree: (to the tree it should)");
 assert_gt(tv_n, 150, "toml tree: (the parse makes over 150 allocations)");

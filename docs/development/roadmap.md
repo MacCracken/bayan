@@ -32,6 +32,8 @@
 > below.
 > 1.11.4 (2026-12-13) had no slot: cyrius 6.7.20's fold, which removed 1.11.3's long-float TOML
 > refusal once 6.7.20's `f64_parse_n` could read the float, and moved the pin to 6.7.20.
+> 1.11.5 (2026-12-14) had no slot: cyrius 6.7.21's fold, which stopped freeing the buffers a vec or
+> a builder outgrows once 6.7.21's stdlib frees them itself, and moved the pin to 6.7.21.
 
 ## 1.12.0 — the frozen surface
 

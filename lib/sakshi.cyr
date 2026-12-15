@@ -321,7 +321,7 @@ fn _sk_cpuid_max_ext(): i64 {
 # The invariant-TSC answer from the two CPUID words: EDX bit 8 of leaf 0x80000007, trusted only when
 # the CPU answers that leaf (`max_ext`, CPUID.80000000h:EAX, at least 0x80000007). A leaf above the
 # highest returns another leaf's data, so a VM with an `xlevel` cap read a foreign bit 8 (2.7.1;
-# cyrius issues/archived/2026-12-11-sakshi-invariant-tsc-no-max-extended-leaf-check.md). Pure, for the rows.
+# cyrius issues/2026-12-11-sakshi-invariant-tsc-no-max-extended-leaf-check.md). Pure, for the rows.
 fn _sk_invariant_tsc_rule(max_ext, edx): i64 {
     if (max_ext < 0x80000007) { return 0; }
     return (edx >> 8) & 1;

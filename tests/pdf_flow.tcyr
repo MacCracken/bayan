@@ -750,8 +750,8 @@ kn = ro_n;
 assert_eq(bayan_pdf_flow_finish(ff), 0, "given back: finish draws one footer");
 assert_eq(ro_n, kn + 1,
   "given back: and keeps none of its text (the 1 is the page outgrowing its builder's own 64 bytes)");
-# A constructor that cannot finish keeps nothing but, at most, the 24-byte
-# header lib/vec.cyr's vec_new_a leaves when its buffer is refused.
+# A constructor that cannot finish keeps nothing (1.11.5: until cyrius 6.7.21
+# lib/vec.cyr's vec_new_a left its 24-byte header when its buffer was refused).
 fn ro_ctor(k): i64 {
     if (k == 0) { return bayan_pdf_flow_new(kd, A4W, A4H); }
     return bayan_pdf_table_new(kf, 2);
@@ -774,8 +774,8 @@ fn ro_held(k): i64 {
     ro_fail = 0;
     return worst;
 }
-assert_lte(ro_held(0), 1, "given back: flow_new, when it is refused");
-assert_lte(ro_held(1), 1, "given back: and table_new");
+assert_eq(ro_held(0), 0, "given back: flow_new, when it is refused");
+assert_eq(ro_held(1), 0, "given back: and table_new");
 
 # A caller that does not look at what table_new answered goes on without the table: finish and the
 # write must say so.

@@ -126,12 +126,10 @@ fn _tv_ws(buf, pos, end): i64 {
     return pos;
 }
 
-# Push onto a scratch vec. vec_push_a drops the buffer it outgrows; this gives it back. 0, or -1.
+# Push onto a scratch vec: 0, or -1. The buffer a growth outgrows goes back to `a` inside vec_push_a
+# (cyrius 6.7.21); until 1.11.4 this freed it a second time (1.11.5).
 fn _tv_push(a, v, x): i64 {
-    var old = load64(v);
-    if (vec_push_a(a, v, x) < 0) { return 0 - 1; }
-    if (load64(v) != old) { free_via(a, old); }
-    return 0;
+    return vec_push_a(a, v, x);
 }
 
 # Give back a scratch vec, its buffer then its header; 0 is a vec that was refused.
