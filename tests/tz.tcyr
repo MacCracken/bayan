@@ -8,8 +8,8 @@
 # the ranges this module refuses where darshini wrapped, the loader's file rules (size cap, not
 # a regular file, a FIFO) and each allocation point refused alone.
 #
-# The whole bundle is included because _compat.cyr's tz_init / tz_offset aliases are pinned here
-# too, and _compat references every bayan_* name.
+# Every module of the full bundle is included because _compat.cyr's tz_init / tz_offset aliases are
+# pinned here too, and _compat references names from each of them.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -37,7 +37,6 @@ include "src/dtoa.cyr"
 include "src/json.cyr"
 include "src/yaml.cyr"
 include "src/toml_tree.cyr"
-include "src/pdf.cyr"
 include "src/markdown_entities.cyr"
 include "src/markdown_unicode.cyr"
 include "src/markdown.cyr"

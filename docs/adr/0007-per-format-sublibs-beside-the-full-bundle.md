@@ -1,6 +1,8 @@
 # 0007 — Each format also ships as its own sublib, beside the full bundle
 
-**Status**: Accepted
+**Status**: Accepted; superseded on one point by [ADR 0019](0019-pdf-is-a-bundle-of-its-own-beside-the-full-bundle.md)
+(2026-12-18, bayan 1.11.6): the full bundle no longer carries every format. PDF ships only as
+`bayan-pdf`, beside it.
 **Date**: 2026-07-16 (bayan 1.2.0). Written down at 1.6.1 (2026-10-15) from the CHANGELOG and
 `cyrius.cyml`.
 
@@ -29,7 +31,8 @@ a `.deps` sidecar naming the stdlib leaves it needs.
   hooks ([ADR 0001](0001-flate-via-hooks-not-a-sankoch-dependency.md)).
 - Sublibs expose canonical `bayan_*` names only. The aliases ride the full bundle alone
   ([ADR 0006](0006-legacy-names-are-forwarding-aliases-in-one-last-module.md)).
-- The full bundle stays the fold.
+- The full bundle stays the fold. (From 1.11.6 it is every module but PDF's two, and cyrius folds
+  `bayan-pdf` beside it: ADR 0019.)
 
 ## Consequences
 
@@ -45,7 +48,8 @@ a `.deps` sidecar naming the stdlib leaves it needs.
   that followed its sidecar. The consumer check, new at 1.4.2, surfaced it (filed 2026-08-19,
   Known gap 3), and cyrius 6.6.0 fixed the generator.
 - **Negative** — sublibs overlap. `bayan-yaml` contains `bayan-json`, so a consumer that wants
-  both includes `bayan-yaml` alone. Including both defines json's symbols twice.
+  both includes `bayan-yaml` alone. Including both defines json's symbols twice. (`bayan-pdf`
+  overlaps no other bundle from 1.11.6: ADR 0019.)
 - **Neutral** — from 1.5.12 (cyrius 6.6.18's distlib) every bundle opens with a compile-verified
   `# Requires` include block of its sidecar's leaves, so a sublib can be included with nothing in
   front of it. CI builds the full bundle that way.

@@ -15,18 +15,20 @@ stdlib floor. Written in [Cyrius](https://github.com/MacCracken/cyrius).
 The current version is [`VERSION`](VERSION); surface area, test counts, dependency gaps and in-flight
 work live in [`docs/development/state.md`](docs/development/state.md), and what each release changed,
 with a "what to re-check" box where an answer moved, in the [CHANGELOG](CHANGELOG.md). This file
-carries no numbers, so it cannot go stale on them. bayan is folded into `cyrius/lib/bayan.cyr`.
+carries no numbers, so it cannot go stale on them. bayan is folded into `cyrius/lib/bayan.cyr`, and from
+cyrius 6.7.22 its PDF modules beside it, into `cyrius/lib/bayan-pdf.cyr`.
 
 Re-pinning across several releases? Read the box of each one between: they name every answer to valid
 input that changed (TOML strings decoded and sections reshaped at 1.5.3 and 1.5.4, csv and cyml at
-1.7.0, JSON numbers and strings at 1.11.2, and others).
+1.7.0, JSON numbers and strings at 1.11.2, and others). ⚠ From 1.11.6 the full bundle carries no PDF: a
+program that calls `bayan_pdf_*` includes [`bayan-pdf`](#bundles) too.
 
 ## Modules
 
 | Module | Public prefix | Surface |
 |--------|---------------|---------|
-| `pdf`    | `bayan_pdf_*`    | PDF writer + reader: pages, standard-14 fonts with real AFM metrics, the caller's TrueType fonts embedded as subsets and font sets (1.11.2), text and graphics operators, metric word wrap, xref tables **and** 1.5 xref streams, object streams, text extraction |
-| `pdf_flow` | `bayan_pdf_flow_*`, `bayan_pdf_table_*` | a flow layer (paragraphs, headings, rules, page breaks, a numbered footer) and tables that break across pages, over the PDF writer (1.11.2) |
+| `pdf`    | `bayan_pdf_*`    | **in `bayan-pdf` only** (1.11.6). PDF writer + reader: pages, standard-14 fonts with real AFM metrics, the caller's TrueType fonts embedded as subsets and font sets (1.11.2), text and graphics operators, metric word wrap, xref tables **and** 1.5 xref streams, object streams, text extraction |
+| `pdf_flow` | `bayan_pdf_flow_*`, `bayan_pdf_table_*` | **in `bayan-pdf` only** (1.11.6). A flow layer (paragraphs, headings, rules, page breaks, a numbered footer) and tables that break across pages, over the PDF writer (1.11.2) |
 | `json`   | `bayan_json_*`   | parser + tagged value tree + builder + streaming + JSON-pointer; numbers and strings read as serde_json reads them (1.11.2) |
 | `yaml`   | `bayan_yaml_*`   | pragmatic YAML subset into json's value tree, plus frontmatter split |
 | `toml_tree` | `bayan_toml_v_*` | TOML 1.0.0 into json's value tree, strict: it accepts and refuses what Python's `tomllib` does (1.11.0) |
@@ -40,16 +42,28 @@ input that changed (TOML strings decoded and sections reshaped at 1.5.3 and 1.5.
 | `dtoa`   | `bayan_f64_*`, `bayan_f32_*` | f64 ⇄ decimal: Grisu2 out, correctly rounded parse in (1.5.7; the stdlib's `f64_parse_n` behind bayan's lenient NaN / Inf front from 1.5.14), used by `json`; serde_json's and Rust's shortest f64 and f32 text (1.11.2) |
 | `tz`     | `bayan_tz_*`     | TZif files and POSIX `TZ` strings into a zone, and the local zone as glibc chooses it (1.11.2, from darshini) |
 
-### Per-format sublibs
+### Bundles
+
+| Bundle | Carries | Beside `bayan.cyr`? |
+|---|---|---|
+| `bayan.cyr`, the full bundle | every module above but `pdf` and `pdf_flow`, and the back-compat aliases | — |
+| `bayan-pdf` | `pdf`, `pdf_flow`; the only bundle that does (1.11.6) | **yes**, in either order |
+| `bayan-json` | `dtoa`, `json` | no |
+| `bayan-yaml` | `dtoa`, `json`, `yaml` | no |
+| `bayan-toml-tree` | `dtoa`, `json`, `toml_tree` | no |
+| `bayan-markdown` | `markdown` and its generated tables | no |
+| `bayan-toml`, `-cyml`, `-csv`, `-base64`, `-u128`, `-bigint`, `-tz` | that one module | no |
 
 `cyrius distlib <name>` emits `dist/bayan-<name>.cyr` — the self-contained
-closure of one format's entry points, for consumers that want one parser
-without the full bundle's footprint. Each ships a `.deps` sidecar listing
-the stdlib leaves it needs. `bayan-pdf` is a single-module closure: it
-carries its own object graph and number emitter, so neither `json` nor
-`dtoa` rides along (it carries `pdf_flow` from 1.11.2). `bayan-yaml` and `bayan-toml-tree` carry
-`json`, the tree they parse into; `bayan-toml` is the flat TOML parser alone; `bayan-tz` is the
-time-zone module alone.
+closure of one format's entry points, with a `.deps` sidecar listing
+the stdlib leaves it needs. Most are for a consumer that wants one parser *instead of* the full
+bundle, which holds their modules already, so the two must not both go in one program
+([why](docs/architecture/002-one-copy-of-each-module-per-program.md)).
+
+`bayan-pdf` is the other kind: PDF was close to half of the full bundle, so from 1.11.6 it is a bundle
+of its own that sits *beside* it ([ADR 0019](docs/adr/0019-pdf-is-a-bundle-of-its-own-beside-the-full-bundle.md)).
+The two share no name, and CI builds and runs a program with both in each order
+(`scripts/bundle-split.sh`).
 
 ### Back-compat aliases
 
@@ -83,6 +97,7 @@ bayan 1.11.4 on 6.7.21 frees them twice:
 
 ```cyrius
 include "lib/bayan.cyr"
+include "lib/bayan-pdf.cyr"    # only if the program calls bayan_pdf_*; either order
 ```
 
 ⚠ **A hand-written include list needs three leaves that came later**, each before `lib/bayan.cyr`,
@@ -100,13 +115,14 @@ that included bayan).
 
 ### PDF compression is opt-in
 
-`bayan_pdf_*` does **not** depend on `lib/sankoch.cyr`. bayan folds into
+`bayan_pdf_*` (in `lib/bayan-pdf.cyr`) does **not** depend on `lib/sankoch.cyr`. bayan folds into
 cyrius's stdlib, and a hard include of sankoch from a folded module would
 create a module-ordering hazard there for a filter many consumers never
 touch. So `FlateDecode` / `FlateEncode` is reached through hooks you
 install:
 
 ```cyrius
+include "lib/bayan-pdf.cyr"
 include "lib/sankoch.cyr"
 bayan_pdf_set_inflate(&zlib_decompress);
 bayan_pdf_set_deflate(&zlib_compress);

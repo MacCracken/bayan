@@ -22,7 +22,7 @@
 #   /tmp/pdfcheck_winansi; echo "exit=$?"                       # -> 0 on bayan 1.11.1
 #   python3 scripts/pdfcheck.py /tmp/pdfcheck_winansi.pdf --text  # -> the CP1252 line comes out blank-riddled
 
-include "dist/bayan.cyr"
+include "dist/bayan-pdf.cyr"    # "dist/bayan.cyr" until 1.11.6 took PDF out of it (ADR 0019)
 
 var OUT = "/tmp/pdfcheck_winansi.pdf";
 var CP1252_LINE = "dash — quotes “x” ‘y’ euro € ellipsis … bullet • trademark ™";

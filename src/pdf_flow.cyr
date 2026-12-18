@@ -1,5 +1,5 @@
 # pdf_flow.cyr — a flow layer and a table layer over bayan's PDF writer (1.11.2).
-# Usage: include "lib/bayan.cyr" (full bundle) or "lib/bayan-pdf.cyr" (sublib).
+# Usage: include "lib/bayan-pdf.cyr", the one bundle that carries it (1.11.6, ADR 0019).
 # Requires: src/pdf.cyr before it (single-pass order).
 #
 # The writer places text and rules at coordinates. A report needs the step

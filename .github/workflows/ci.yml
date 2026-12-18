@@ -27,11 +27,12 @@ defaults:
 #   toolchain  the pin, the manifest's version claims, cyrius.lock and lib/
 #   static     format, lint, include audit, and the source-level naming checks
 #   x86_64     build, smoke, suite, fuzz, bench, coverage, mulmod + divmod cost
-#   aarch64    the same program cross-built for aarch64 and run under qemu
+#   aarch64    the same program cross-built for aarch64 and run under qemu, and the two-bundle check
 #   oracles    independent oracles: the PDF validator, font metrics, vectors (u128, f64, toml, csv, yaml,
 #              markdown, the toml tree, the f64/f32 printers), the markdown entity and Unicode
 #              tables, and tz against GNU date and zdump
-#   dist       the bundles, their regeneration, and the consumer/deprecation gate
+#   dist       the bundles, their regeneration, the consumer/deprecation gate, and the check that the
+#              full bundle and bayan-pdf share no name and work in one program (1.11.6)
 #
 # The committed lib/ is what every job builds against; only `toolchain` runs
 # `cyrius deps`, and it proves that resolving changes nothing, so the other jobs
@@ -518,6 +519,11 @@ jobs:
           python3 scripts/pdfcheck.py "${RUNNER_TEMP}/aarch64.pdf" --text
           echo "pdf fixture byte-identical across targets ($(stat -c%s "${RUNNER_TEMP}/aarch64.pdf") bytes)"
 
+      # The aarch64 half of the dist job's check (1.11.6): the programs that include the full bundle
+      # and bayan-pdf, in each order, and bayan-pdf alone, run under qemu.
+      - name: The full bundle and bayan-pdf work side by side
+        run: ./scripts/bundle-split.sh --aarch64 "${RUNNER_TEMP}/bundle-split"
+
   # --- independent oracles: answers checked against something not bayan ----
   oracles:
     name: Oracles — PDF validator · font metrics · vectors
@@ -823,6 +829,14 @@ jobs:
       # by a toolchain — could be seen. See the DEPRECATED and TYPED_CSTR blocks.
       - name: Every bundle compiles as a downstream consumer
         run: ./scripts/consumer-check.sh "${RUNNER_TEMP}/consumer-check"
+
+      # 1.11.6: PDF is in bayan-pdf and in no other bundle (ADR 0019), so a program can include the
+      # full bundle and bayan-pdf together, which every earlier release refused. Nothing above would
+      # see that break: each bundle compiles alone either way. The script reads what each bundle
+      # declares, then builds and runs a program with both in each order, and one with bayan-pdf
+      # alone from the leaves its sidecar names. Its header says what each part catches.
+      - name: The full bundle carries no PDF, and bayan-pdf sits beside it
+        run: ./scripts/bundle-split.sh "${RUNNER_TEMP}/bundle-split"
 
       # 1.5.12: under the cyrius 6.6.18 distlib every bundle opens with a
       # compile-verified "# Requires" include block, so `include "dist/bayan.cyr"`

@@ -34,6 +34,8 @@
 > refusal once 6.7.20's `f64_parse_n` could read the float, and moved the pin to 6.7.20.
 > 1.11.5 (2026-12-14) had no slot: cyrius 6.7.21's fold, which stopped freeing the buffers a vec or
 > a builder outgrows once 6.7.21's stdlib frees them itself, and moved the pin to 6.7.21.
+> 1.11.6 (2026-12-18) had no slot: the user's decision to take PDF out of the full bundle (ADR 0019),
+> for cyrius 6.7.22's fold.
 
 ## 1.12.0 — the frozen surface
 

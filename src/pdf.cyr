@@ -1,5 +1,5 @@
 # pdf.cyr — PDF writer + reader (text extraction) for bayan.
-# Usage: include "lib/bayan.cyr" (full bundle) or "lib/bayan-pdf.cyr" (sublib).
+# Usage: include "lib/bayan-pdf.cyr", the one bundle that carries it (1.11.6, ADR 0019).
 # Requires: alloc.cyr, string.cyr, str.cyr, vec.cyr, fmt.cyr, io.cyr, fnptr.cyr
 #
 # Greenfield module (written in-repo at 1.5.0) — not a carve from cyrius's
@@ -88,9 +88,9 @@
 # -wins that rebinds even textually-earlier call sites, so the intersection
 # being empty is a correctness requirement, not tidiness. CI enforces it.
 #
-# NOTE (single-pass bundle order): pdf.cyr sits after yaml.cyr and before
-# _compat.cyr in cyrius.cyml [lib].modules. It references no symbol from any
-# other bayan module, so its sublib closure is this single file.
+# NOTE (bundle): cyrius.cyml lists pdf.cyr in [lib.pdf] alone, before
+# pdf_flow.cyr; from 1.11.6 the full bundle does not carry it (ADR 0019). It
+# references no symbol from any other bayan module.
 #
 # NOTE (borrowed source buffer): bayan_pdf_parse_buf BORROWS the caller's
 # bytes — the returned document holds Str views into that buffer rather than

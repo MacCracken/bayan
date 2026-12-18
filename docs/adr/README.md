@@ -27,7 +27,7 @@ Decisions about bayan — what we chose, the context, and the consequences we ac
 | [0004](0004-json-lookup-states-its-key-type-by-name.md) | A JSON object lookup states its key type in its name; the bare name is deprecated | Accepted |
 | [0005](0005-the-data-format-modules-are-carved-out-of-the-stdlib.md) | The data-format modules are carved out of the cyrius stdlib, and bayan owns them | Accepted |
 | [0006](0006-legacy-names-are-forwarding-aliases-in-one-last-module.md) | The pre-carve names are forwarding aliases in one module, which comes last | Accepted |
-| [0007](0007-per-format-sublibs-beside-the-full-bundle.md) | Each format also ships as its own sublib, beside the full bundle | Accepted |
+| [0007](0007-per-format-sublibs-beside-the-full-bundle.md) | Each format also ships as its own sublib, beside the full bundle | Accepted; one point superseded by 0019 |
 | [0008](0008-yaml-parses-into-the-json-value-tree.md) | YAML parses into the JSON value tree | Accepted |
 | [0009](0009-toml-strings-are-decoded-in-the-parser.md) | TOML strings are decoded in the parser, not by an accessor | Accepted |
 | [0010](0010-markdown-parses-into-a-tree-of-its-own.md) | Markdown parses into a tree of its own | Accepted |
@@ -39,6 +39,7 @@ Decisions about bayan — what we chose, the context, and the consequences we ac
 | [0016](0016-markdown-carries-its-own-unicode-tables.md) | markdown carries its own Unicode tables, generated from the stdlib's | Accepted |
 | [0017](0017-pdf-embeds-caller-truetype-fonts-as-cid-subsets.md) | The PDF writer embeds the caller's TrueType fonts as CID subsets, and refuses what it cannot show | Accepted |
 | [0018](0018-a-pdf-document-owns-its-caches-and-its-budgets.md) | A PDF document owns what is cached on it, and carries its own budgets | Accepted |
+| [0019](0019-pdf-is-a-bundle-of-its-own-beside-the-full-bundle.md) | PDF is a bundle of its own, beside the full bundle and not in it | Accepted |
 
 0001 and 0002 were written at 1.5.0, alongside `bayan_pdf_*`. They record the
 two decisions in that module a future reader is most likely to try to
@@ -86,3 +87,7 @@ document caches comes from the document's own allocator, and every kind of work 
 charged to a limit the document carries. 1.11.3 also amended 0013 (a fourth place where bayan and
 tomllib differ), 0015 (a third parse option) and 0017 (glyphs shared through a /CIDToGIDMap). 1.11.4
 took 0013's fourth place out again: cyrius 6.7.20's `f64_parse_n` reads that float exactly.
+
+0019 was written at 1.11.6, with the user's decision to take PDF out of the full bundle. It supersedes
+one point of 0007, that the full bundle carries every format, and gives the sizes behind it and the
+check that keeps the two bundles apart.

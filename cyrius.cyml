@@ -48,12 +48,7 @@ programs = ["tests/deprecated_lookup.cyr"]
 # each module may only reference symbols defined earlier. The first 7 data
 # modules have no cross-deps among them (order free); `yaml.cyr` MUST come
 # after `json.cyr` (it parses into the shared json_v value tree and reuses
-# the json parser state/number scanner); `pdf.cyr` is cross-dep-free — it
-# carries its own bayan_pdf_obj_* object graph (PDF has name / indirect-ref /
-# stream types the json tree has none of) and its own decimal number emitter
-# (PDF reals have no exponent form, so bayan_f64_to_json is unusable), so it
-# depends on neither json.cyr nor dtoa.cyr; `pdf_flow.cyr` (1.11.2), the flow and
-# table layer, needs only `pdf.cyr` before it; `markdown.cyr` (1.9.0) needs only
+# the json parser state/number scanner); `markdown.cyr` (1.9.0) needs only
 # `markdown_entities.cyr`, its generated HTML5 entity table, and (1.11.2)
 # `markdown_unicode.cyr`, its generated Unicode tables, before it, and
 # builds its own node tree (docs/adr/0010); `toml_tree.cyr` (1.11.0) must come after
@@ -61,7 +56,13 @@ programs = ["tests/deprecated_lookup.cyr"]
 # and shares nothing with `toml.cyr`; `tz.cyr` (1.11.2) references no other bayan
 # module; `_compat.cyr` (back-compat aliases
 # forwarding the legacy json_*/u256_* names to the canonical bayan_* API)
-# MUST be last — its aliases reference every bayan_* symbol.
+# MUST be last — its aliases reference names from every module before it.
+#
+# NO PDF (1.11.6, ADR 0019, the user's decision of 2026-12-18). `pdf.cyr` and `pdf_flow.cyr` were
+# 44% of this bundle's source, carried by every program that includes it for a format most of them
+# never touch. [lib.pdf] below is the only bundle that holds them, and a program that wants both
+# includes both, in either order: they share no top-level name. scripts/bundle-split.sh checks that
+# and refuses a PDF module listed here again.
 [lib]
 modules = [
     "src/base64.cyr",
@@ -74,8 +75,6 @@ modules = [
     "src/json.cyr",
     "src/yaml.cyr",
     "src/toml_tree.cyr",
-    "src/pdf.cyr",
-    "src/pdf_flow.cyr",
     "src/markdown_entities.cyr",
     "src/markdown_unicode.cyr",
     "src/markdown.cyr",
@@ -88,12 +87,14 @@ modules = [
 # `cyrius distlib <name>` -> dist/bayan-<name>.cyr (+ .deps). Each is the
 # self-contained closure of one format's entry points, for consumers that
 # want one parser without the full bundle's global footprint as it grows.
+# pdf is the exception: from 1.11.6 it is not in the full bundle, so
+# bayan-pdf is the one way to get it and sits beside bayan.cyr.
 # The 7 carved modules have no cross-deps, so most closures are one module;
-# yaml is the exception — it parses into json's value tree and reuses its
+# yaml is the exception there — it parses into json's value tree and reuses its
 # parser state/number scanner, so its closure carries json.cyr first
 # (single-pass order). Sublibs expose CANONICAL bayan_* names only:
-# _compat.cyr aliases reference every bayan_* symbol and can only ride the
-# full bundle.
+# _compat.cyr's aliases reference names from every module of the full bundle
+# and can only ride it.
 
 # json — value parser (tagged tree), streaming parser, serializer.
 [lib.json]
@@ -169,9 +170,12 @@ modules = [
     "src/markdown.cyr",
 ]
 
-# pdf — PDF writer + reader (text extraction). A single-module closure: pdf
-# carries its own object graph and number emitter, so neither json.cyr nor
-# dtoa.cyr rides along. FlateDecode/FlateEncode is reached through
+# pdf — PDF writer + reader (text extraction), and the ONLY bundle that carries
+# it (1.11.6, ADR 0019). It shares no module with any other bundle: pdf.cyr has
+# its own bayan_pdf_obj_* object graph (PDF has name / indirect-ref / stream
+# types the json tree has none of) and its own decimal number emitter (PDF reals
+# have no exponent form, so bayan_f64_to_json is unusable), so neither json.cyr
+# nor dtoa.cyr rides along. FlateDecode/FlateEncode is reached through
 # consumer-installed function-pointer hooks (bayan_pdf_set_inflate /
 # bayan_pdf_set_deflate, matching sankoch's zlib_decompress / zlib_compress)
 # rather than a hard lib/sankoch.cyr dependency, which would create a module

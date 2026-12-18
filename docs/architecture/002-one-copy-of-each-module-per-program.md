@@ -26,7 +26,11 @@ A program gets a second copy in three ways:
 - **Two sublibs that share a module.** `bayan-yaml` carries `json.cyr` and `dtoa.cyr`, so it cannot
   sit beside `bayan-json`; nor can `bayan-toml-tree` (1.11.0), which carries them too. `bayan-toml`
   and `bayan-toml-tree` share no module, so those two can.
-- **A sublib beside the full bundle.**
+- **A sublib beside the full bundle**, which holds that sublib's modules too. `bayan-pdf` is the one
+  exception, from 1.11.6: the full bundle no longer carries `pdf.cyr` or `pdf_flow.cyr`, the two
+  bundles share no top-level name, and a program includes both in either order
+  ([ADR 0019](../adr/0019-pdf-is-a-bundle-of-its-own-beside-the-full-bundle.md);
+  `scripts/bundle-split.sh` checks it).
 - **Any bundle beside cyrius's own fold, `lib/bayan.cyr`.** Other stdlib files include that fold:
   at 6.7.16, `lib/sigil.cyr`, `lib/ws.cyr`, `lib/ws_server.cyr` and `lib/yantra.cyr`. bayan's own
   `lib/` holds the same file, vendored back by `lib sync --full`. `scripts/vendored-fold-guard.sh`
@@ -36,8 +40,9 @@ The modules that still build twice are not the safer case. Their second copy com
 functions silently replace the first copy's. If the two copies are different bayan releases, the
 program runs whichever version came last. A refusal is the better outcome.
 
-A program that needs several formats includes one bundle that carries all of them. If it already
-reaches `lib/bayan.cyr` through another stdlib file, it uses that fold instead of a vendored bundle.
+A program that needs several formats includes one bundle that carries all of them, and `bayan-pdf`
+beside it if one of them is PDF. If it already reaches `lib/bayan.cyr` through another stdlib file, it
+uses that fold instead of a vendored bundle; `bayan-pdf` still goes beside it.
 
 **Re-check** whenever a module gains or loses a top-level `const`, and on any pin whose CHANGELOG
 touches duplicate declarations.

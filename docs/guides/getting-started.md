@@ -47,8 +47,11 @@ cyrius build docs/examples/pdf_report.cyr build/pdf-report
 python3 scripts/pdfcheck.py /tmp/report.pdf --text
 ```
 
-Three things to know before you start:
+Four things to know before you start:
 
+- **PDF is its own bundle.** A program outside this repo includes `lib/bayan-pdf.cyr`; from 1.11.6
+  `lib/bayan.cyr` has no `bayan_pdf_*`. A program that wants both includes both, in either order
+  ([ADR-0019](../adr/0019-pdf-is-a-bundle-of-its-own-beside-the-full-bundle.md)).
 - **All geometry is in milli-points.** 1 pt = 1000 mpt, so A4 is
   595000 x 842000. There is no floating point in the module — PDF reals have no
   exponent form, so a float formatter cannot be used safely.
