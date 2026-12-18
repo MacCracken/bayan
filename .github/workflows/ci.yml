@@ -831,7 +831,7 @@ jobs:
         run: ./scripts/consumer-check.sh "${RUNNER_TEMP}/consumer-check"
 
       # 1.11.6: PDF is in bayan-pdf and in no other bundle (ADR 0019), so a program can include the
-      # full bundle and bayan-pdf together, which every earlier release refused. Nothing above would
+      # full bundle and bayan-pdf together, which 1.5.13 to 1.11.5 refused. Nothing above would
       # see that break: each bundle compiles alone either way. The script reads what each bundle
       # declares, then builds and runs a program with both in each order, and one with bayan-pdf
       # alone from the leaves its sidecar names. Its header says what each part catches.

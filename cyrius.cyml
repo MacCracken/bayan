@@ -56,7 +56,8 @@ programs = ["tests/deprecated_lookup.cyr"]
 # and shares nothing with `toml.cyr`; `tz.cyr` (1.11.2) references no other bayan
 # module; `_compat.cyr` (back-compat aliases
 # forwarding the legacy json_*/u256_* names to the canonical bayan_* API)
-# MUST be last — its aliases reference names from every module before it.
+# MUST be last — its aliases reference names from eight of the modules before
+# it (base64, csv, u128, bigint, toml, cyml, json, tz).
 #
 # NO PDF (1.11.6, ADR 0019, the user's decision of 2026-12-18). `pdf.cyr` and `pdf_flow.cyr` were
 # 44% of this bundle's source, carried by every program that includes it for a format most of them
@@ -93,8 +94,8 @@ modules = [
 # yaml is the exception there — it parses into json's value tree and reuses its
 # parser state/number scanner, so its closure carries json.cyr first
 # (single-pass order). Sublibs expose CANONICAL bayan_* names only:
-# _compat.cyr's aliases reference names from every module of the full bundle
-# and can only ride it.
+# _compat.cyr's aliases reference names from eight of the full bundle's modules,
+# which no sublib holds together, so they can only ride the full bundle.
 
 # json — value parser (tagged tree), streaming parser, serializer.
 [lib.json]

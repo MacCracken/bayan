@@ -7,8 +7,8 @@
 # (architecture note 002). From 1.11.6 bayan-pdf is the one bundle with the PDF modules, and a
 # program that wants PDF and anything else of bayan's includes the two. Nothing else in the suite
 # would notice if that stopped being true: every bundle still compiles alone (consumer-check.sh), a
-# second `var` is silent, and a second `fn` is a warning only a program with both bundles prints.
-# So this checks, on the committed dist/:
+# second `var` of the same value is silent, and a second `fn` is a warning only a program with both
+# bundles prints. So this checks, on the committed dist/:
 #
 #   a. no bundle but bayan-pdf defines a name that starts bayan_pdf_, or any name the PDF modules
 #      declare (their private _pdf* helpers included), and bayan-pdf defines every one of them;

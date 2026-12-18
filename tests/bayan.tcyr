@@ -1,7 +1,7 @@
 # bayan test suite — canonical bayan_* API + back-compat alias parity.
-# Includes every module of the full bundle (the _compat aliases among them, which
-# reference names from each of the others) and src/pdf.cyr, whose bundle is
-# bayan-pdf (1.11.6), + stdlib prereqs, as a consumer of both bundles does.
+# Includes every module of the full bundle (the _compat aliases among them) and
+# src/pdf.cyr, whose bundle is bayan-pdf (1.11.6), + stdlib prereqs, as a
+# consumer of both bundles does.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"

@@ -52,8 +52,9 @@ behaves differently. A program that calls nothing of `bayan_pdf_*` has nothing t
   (d) `bayan-pdf` alone does too, from exactly the leaves its sidecar names. On 1.11.5's full bundle a, b and
   c fail (710 names shared). Each part was also turned red alone on a mutated copy: a PDF name added to the
   full bundle or to `bayan-csv`; a shared `var`, `const`, enum member, struct and function, of which the
-  `var`, the enum member and the struct compile without a word; a global each bundle reads from the other
-  before it is set, which breaks one order only; a paragraph the layout drops; a missing sidecar leaf.
+  `var`, the enum member and the struct compile without a word when the two agree; a global each bundle
+  reads from the other before it is set, which breaks one order only; a paragraph the layout drops; a
+  missing sidecar leaf.
 - `tests/tz.tcyr`, `tests/yaml_cyml_base64.tcyr` and `tests/deprecated_lookup.cyr` include the full bundle's
   modules, so they no longer include `src/pdf.cyr`, which none of them used. `_compat.cyr`'s 155 aliases
   build without it: none forwards to a PDF name. No assertion changed.
