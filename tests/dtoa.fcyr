@@ -146,7 +146,7 @@ fn main(): i64 {
         var len = fz_decimal(out, info);
         var got = bayan_f64_parse(out, len);
         var ms = load64(info);
-        var want = _f64p_exact(out + ms, load64(info + 8) - ms, load64(info + 16), load64(info + 24));
+        var want = _f64p_exact(out + ms, load64(info + 8) - ms, load64(info + 16), load64(info + 24), 0);
         if (got != want) { fz_report("tiered vs exact", out, len, want, got); }
         n3 = n3 + 1;
         i = i + 1;

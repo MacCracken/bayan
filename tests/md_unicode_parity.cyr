@@ -11,10 +11,11 @@
 #           on either side of that range;
 #   fold    _mdu_fold(cp) against unicode_fold(cp, out, 3): the count and every code point, for
 #           the same values;
-#   decode  _mdu_decode_utf8 against _uc_decode_utf8: the code point and the bytes used, over
-#           every 1- and 2-byte input, every lead and second byte with a structured third byte,
-#           and every lead from 0xC0 with structured continuation bytes, each cut at every
-#           length and read from past its end.
+#   decode  _mdu_decode_utf8 against _uc_decode_utf8, and _mdu_utf8_step, whose sign says whether
+#           the bytes were UTF-8, against the public unicode_decode_utf8 (1.11.7; that one answers 0
+#           outside the text): the code point and the bytes used, over every 1- and 2-byte input,
+#           every lead and second byte with a structured third byte, and every lead from 0xC0 with
+#           structured continuation bytes, each cut at every length and read from past its end.
 #
 # The exit status is the number of disagreements (255 for more), so 0 is a pass.
 #
@@ -29,6 +30,7 @@ include "lib/str.cyr"
 include "lib/fmt.cyr"
 include "lib/unicode/categories.cyr"
 include "lib/unicode/casefold.cyr"
+include "lib/unicode/utf8.cyr"
 
 include "src/markdown_unicode.cyr"
 
@@ -80,7 +82,14 @@ fn _p_dec(buf, off, len): i64 {
     store64(&y, 0 - 7);
     var u1 = _uc_decode_utf8(buf, off, len, &x);
     var u2 = _mdu_decode_utf8(buf, off, len, &y);
-    if (u1 != u2 || load64(&x) != load64(&y)) {
+    var bad = 0;
+    if (u1 != u2 || load64(&x) != load64(&y)) { bad = 1; }
+    if (off < len) {
+        u1 = unicode_decode_utf8(buf, off, len, &x);
+        u2 = _mdu_utf8_step(buf, off, len, &y);
+        if (u1 != u2 || load64(&x) != load64(&y)) { bad = 1; }
+    }
+    if (bad == 1) {
         if (_p_bad < 10) {
             _p_say("decode differs, bytes ", load8(buf) | (load8(buf + 1) << 8) | (load8(buf + 2) << 16) | (load8(buf + 3) << 24));
         }

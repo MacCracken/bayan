@@ -227,6 +227,26 @@ _mh_is("*a \x80*", 0, "<p><em>a \x80</em></p>\n", "a closing run after one");
 _mh_is("a\xc3\xa9_b_", 0, "<p>a\xc3\xa9_b_</p>\n", "a whole character before the run still decides");
 _mh_is("a\xf0\x9d\x92\xb3_b_", 0, "<p>a\xf0\x9d\x92\xb3_b_</p>\n", "(a four-byte one)");
 
+test_group("markdown: UTF-8 is read strictly, as the stdlib reads it (1.11.7)");
+# An overlong form, a surrogate and a value past U+10FFFF are no characters: each of their bytes is one U+FFFD. A character cut
+# short is one U+FFFD for all of it.
+_mh_is("[\xc1\x81]\n\n[a]: /u\n", 0, "<p>[\xc1\x81]</p>\n", "an overlong `A` is no reference to `a` (it was)");
+_mh_is("[\xc1\x81]\n\n[\xef\xbf\xbd\xef\xbf\xbd]: /u\n", 0, "<p><a href=\"/u\">\xc1\x81</a></p>\n", "(its label is two U+FFFD)");
+_mh_is("[\xed\xa0\x80]\n\n[\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd]: /u\n", 0, "<p><a href=\"/u\">\xed\xa0\x80</a></p>\n", "a surrogate's is three");
+_mh_is("[\xe2\x82]\n\n[\xef\xbf\xbd]: /u\n", 0, "<p><a href=\"/u\">\xe2\x82</a></p>\n", "that of a character cut after two bytes is one");
+_mh_is("a\xc1\x81_b_", 0, "<p>a\xc1\x81<em>b</em></p>\n", "an overlong letter before a run is no letter");
+_mh_is("a\xf4\x90\x80\x80_b_", 0, "<p>a\xf4\x90\x80\x80<em>b</em></p>\n", "nor is a value past U+10FFFF");
+assert_eq(_label("", "\xe2\x82", 999, ""), 1, "999 characters cut short are 999 characters");
+assert_eq(_label("", "\xe2\x82", 1000, ""), 0, "(1,000 are over the limit)");
+# cmark-gfm's autolink wants a host that starts with a character.
+_mh_is("http://\xe2\x82.com", MD_EXT_AUTOLINKS, "<p>http://\xe2\x82.com</p>\n", "a host that starts with a character cut short is no link");
+_mh_is("http://\xed\xa0\x80.com", MD_EXT_AUTOLINKS, "<p>http://\xed\xa0\x80.com</p>\n", "nor one that starts with a surrogate (it was)");
+_mh_is("http://\xc3\xa9.com", MD_EXT_AUTOLINKS, "<p><a href=\"http://%C3%A9.com\">http://\xc3\xa9.com</a></p>\n", "(one that starts with a letter is)");
+
+test_group("markdown: Unicode 18.0.0 (1.11.7)");
+# U+A7DD and U+0277 are a case pair from Unicode 18 on; U+A7DD was unassigned in 17.
+_mh_is("[\xea\x9f\x9d]\n\n[\xc9\xb7]: /u\n", 0, "<p><a href=\"/u\">\xea\x9f\x9d</a></p>\n", "a label in a letter of 18.0.0 folds to its small one");
+
 test_group("markdown: a run of blank lines");
 # From the second line of a run on, a blank line is counted and not matched against the open
 # blocks. These hold what it must still do.

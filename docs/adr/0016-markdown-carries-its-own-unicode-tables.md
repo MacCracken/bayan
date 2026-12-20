@@ -3,6 +3,10 @@
 **Status**: Accepted
 **Date**: 2026-12-07 (bayan 1.11.2)
 
+> **Update 2026-12-19 (1.11.7)** — the pin moved to cyrius 6.7.23, and the parity program went red as it was meant to:
+> the stdlib's data is Unicode 18.0.0 there and its decoder strict. Both are regenerated or rewritten here (813 class runs, 208
+> delta runs, 105 multi-code-point folds, 11,436 bytes). The figures below are 1.11.2's.
+
 ## Context
 
 From 1.9.0 `src/markdown.cyr` called the stdlib's `unicode_category` (the general category around an

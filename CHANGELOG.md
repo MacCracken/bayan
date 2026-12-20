@@ -2,6 +2,43 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.7] — 2026-12-19
+
+markdown reads Unicode 18.0.0 and strict UTF-8, as the stdlib does from cyrius 6.7.23. **Pin: cyrius 6.7.23** (was
+6.7.21), a released cyrius, so nothing holds the tag back. No public name is added, renamed or removed. The bundle
+itself needs nothing of 6.7.23's: markdown through `dist/bayan.cyr` gives the new answers on 6.7.9 too.
+
+### Fixed
+
+- ⚠ **Text that is not UTF-8 is read as the Unicode Standard says** (the user's decision for cyrius 6.7.23, D6,
+  2026-12-19). `_mdu_decode_utf8` was a copy of the stdlib's decoder as it was before 6.7.23: an overlong form, a
+  surrogate and a value past U+10FFFF (F4 90 .. and leads F5 to F7) decoded to their value, and a character cut short was
+  one U+FFFD a byte. Now each byte of the first three is one U+FFFD and a cut character is one for all of its bytes. The bytes themselves are written out as before. What
+  changes, on such text alone:
+
+  | source | 1.11.6 | 1.11.7 |
+  |---|---|---|
+  | `[` C1 81 `]` with `[a]: /u` | a link | text |
+  | `a` C1 81 `_b_` | no emphasis | `<em>b</em>` |
+  | a label of 999 characters cut after two bytes | over the 999 limit | links |
+  | `http://` ED A0 80 `.com` (a surrogate), autolinks on | a link | text, as cmark-gfm's iterator reads it; so with F5 80 80 80 |
+
+- **Labels and emphasis follow Unicode 18.0.0** (17.0.0): `[` U+A7DD `]` finds `[` U+0277 `]: /u`, a case pair from 18.0.0
+  on. `src/markdown_unicode.cyr` is regenerated: 813 class runs, 208 fold runs and 105 multi-code-point folds, 11,436
+  bytes of literal (805, 199, 104 and 11,220).
+
+### Changed
+
+- `scripts/gen-md-unicode.py` reads the layout of 6.7.23's tables and writes the Unicode version they name, where it
+  had 17.0.0 in its own text. It refuses an older pin's files by name.
+- `tests/md_unicode_parity.cyr` also compares `_mdu_utf8_step`, whose sign says whether the bytes were UTF-8, with the
+  stdlib's public `unicode_decode_utf8`. 0 disagreements over 1,114,121 code points and 41,348,160 decoder inputs.
+- `tests/markdown.tcyr`: 12 rows (90), 9 of them red on 1.11.6's source.
+- `tests/dtoa.fcyr` passes the fifth argument `lib/math.cyr`'s private `_f64p_exact` takes from 6.7.23. It did not
+  compile there without it.
+- `lib/` is 6.7.23's snapshot (124 files) and `cyrius.lock` is relocked. `dist/` is regenerated; six sidecars and their
+  `# Requires` blocks list `str` earlier, the same leaves in another order.
+
 ## [1.11.6] — 2026-12-18
 
 ⚠ **A program that calls `bayan_pdf_*` through `lib/bayan.cyr` or `dist/bayan.cyr` adds the `bayan-pdf`

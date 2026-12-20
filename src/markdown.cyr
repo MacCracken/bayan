@@ -368,7 +368,8 @@ fn _md_cp_at(s, n, i): i64 {
     return load64(&cp);
 }
 
-# The length in bytes of the character at s[i], i < n: 1 for a byte that is not UTF-8.
+# The length in bytes of the character at s[i], i < n. Bytes that are not UTF-8 are one character to
+# each bad sequence, 1 to 3 bytes (1.11.7; one to each byte before).
 fn _md_cp_len(s, n, i): i64 {
     if (load8(s + i) < 128) { return 1; }
     var cp[8];
@@ -2498,11 +2499,8 @@ fn _mi_emphasis(p, stack_bottom): i64 {
 # 0.31's, which adds the S categories), so `http://🍄.ga` is a link as it is there.
 fn _md_al_hostchar(s, n): i64 {
     if (n <= 0) { return 0; }
-    var b0 = load8(s);
-    if (b0 >= 128 && b0 < 192) { return 0; }
     var cp[8];
-    var used = _mdu_decode_utf8(s, 0, n, &cp);
-    if (b0 >= 128 && used == 1) { return 0; }
+    if (_mdu_utf8_step(s, 0, n, &cp) < 0) { return 0; }     # not UTF-8, as cmark-gfm's iterator says
     var c = load64(&cp);
     if (c < 128) {
         if (c == 9 || c == 10 || c == 12 || c == 13 || c == 32) { return 0; }

@@ -36,6 +36,8 @@
 > a builder outgrows once 6.7.21's stdlib frees them itself, and moved the pin to 6.7.21.
 > 1.11.6 (2026-12-18) had no slot: the user's decision to take PDF out of the full bundle (ADR 0019),
 > for cyrius 6.7.22's fold.
+> 1.11.7 (2026-12-19) had no slot: cyrius 6.7.23 moved its tables to Unicode 18.0.0 and its decoder to strict
+> UTF-8, and markdown's copies of both followed.
 
 ## 1.12.0 — the frozen surface
 
