@@ -653,6 +653,63 @@ var gn_d = pt_parse();
 assert_eq(pt_text_is(gn_d, "ęę"), 1, "names: a /Differences two fonts share reads in both");
 assert_eq(pt_memo(bayan_pdf_obj(gn_d, 7), 0), 1, "names: and its table is made once and kept on the array");
 
+# An /Encoding and a /DecodeParms of sixteen entries or more are searched in key order (1.11.8), and answer
+# as a small one does: the first of two entries with one key, and the default for a key that is not there.
+var DK_PAD = "/A1 0 /A2 0 /A3 0 /A4 0 /A5 0 /A6 0 /A7 0 /A8 0 /Z1 0 /Z2 0 /Z3 0 /Z4 0 /Z5 0 /Z6 0 /Z7 0 /Z8 0 ";
+fn dk_enc(big, rest: cstring): Str {
+    pt_page("/Font << /F1 5 0 R /F2 6 0 R >>", str_from("BT /F1 9 Tf (A\\212) Tj /F2 9 Tf (A) Tj ET"));
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding 7 0 R >>");
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /Y /Encoding 7 0 R >>");
+    pt_obj();
+    pt_put("<< ");
+    if (big == 1) { pt_put(DK_PAD); }
+    pt_put(rest);
+    pt_put(" >>");
+    pt_end();
+    pt_close();
+    return bayan_pdf_extract_text(pt_parse());
+}
+var dk = 0;
+while (dk < 2) {
+    assert_eq(str_eq_cstr(dk_enc(dk, "/Differences [65 /eogonek] /BaseEncoding /MacRomanEncoding"), "ęäę"), 1,
+      "shared: both of an /Encoding's keys");
+    assert_eq(str_eq_cstr(dk_enc(dk, "/Differences [65 /b] /Differences [65 /c]"), "bŠb"), 1,
+      "shared: the first of two /Differences, and no /BaseEncoding");
+    assert_eq(str_eq_cstr(dk_enc(dk, "/BaseEncoding /MacRomanEncoding /BaseEncoding /X"), "AäA"), 1,
+      "shared: the first of two /BaseEncodings, and no /Differences");
+    dk = dk + 1;
+}
+# Two rows of two bytes under PNG's Up predictor: 2 'BT', 2 0 0 is `BTBT`.
+var dk_d = 0;
+fn dk_parms(big, rest: cstring): Str {
+    pt_open();
+    pt_one("<< /Type /Catalog /Pages 2 0 R >>");
+    pt_one("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pt_one("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>");
+    pt_stream("/Filter /AHx /DecodeParms 5 0 R", str_from("024254020000>"));
+    pt_obj();
+    pt_put("<< ");
+    if (big == 1) { pt_put(DK_PAD); }
+    pt_put(rest);
+    pt_put(" >>");
+    pt_end();
+    pt_close();
+    dk_d = pt_parse();
+    return bayan_pdf_page_content(dk_d, bayan_pdf_page(dk_d, 0));
+}
+dk = 0;
+while (dk < 2) {
+    assert_eq(str_eq_cstr(dk_parms(dk, "/Predictor 12 /Columns 2"), "BTBT"), 1, "shared: a /DecodeParms");
+    assert_eq(str_eq_cstr(dk_parms(dk, "/Predictor 12 /Columns 2 /Predictor 1 /Columns 9"), "BTBT"), 1,
+      "shared: the first of two entries again");
+    assert_eq(str_len(dk_parms(dk, "/Columns 2")), 6, "shared: no /Predictor is none");
+    assert_eq(str_len(dk_parms(dk, "/Predictor null")), 6, "shared: and so is a null one");
+    assert_eq(str_len(dk_parms(dk, "/Predictor 99 0 R /Columns 2")), 6, "shared: or one that names no object");
+    assert_eq(str_len(dk_parms(dk, "/Predictor /Up")), 0, "shared: one that is no number");
+    assert_eq(pt_err_has(dk_d, "present but is not a number"), 1, "shared: is refused by name");
+    dk = dk + 1;
+}
+
 # ============================================================================
 test_group("Form XObjects: text in one is not read, and the page says so");
 var fo_im = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray";

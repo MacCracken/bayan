@@ -135,6 +135,36 @@ fn build(f, k): i64 {
         memset(g_buf + g_n, 97, k * 6);
         g_n = g_n + k * 6;
         tail();
+    } elif (f == 1) {                   # k fonts whose /Encoding is one dictionary of 4k entries
+        page("/Resources << /Font 5 0 R >>");
+        whole("<< /Length 21 >>\nstream\nBT /F0 9 Tf (A) Tj ET\nendstream");
+        head();
+        put("<< ");
+        while (i < k) { put("/F"); put_int(i); put(" << /Encoding 6 0 R >> "); i = i + 1; }
+        put(">>");
+        tail();
+        head();
+        put("<< ");
+        keys(k * 4);
+        put(">>");
+        tail();
+    } else {                            # k streams whose /DecodeParms is one dictionary of 10k entries
+        page("");
+        head();
+        put("[");
+        while (i < k) { put_int(6 + i); put(" 0 R "); i = i + 1; }
+        put("]");
+        tail();
+        head();
+        put("<< ");
+        keys(k * 10);
+        put(">>");
+        tail();
+        i = 0;
+        while (i < k) {
+            whole("<< /Length 1 /Filter /AHx /DecodeParms 5 0 R >>\nstream\n>\nendstream");
+            i = i + 1;
+        }
     }
     return finish();
 }
@@ -204,6 +234,8 @@ fn main(): i64 {
     say("bayan's pdf text extraction: time ratio over file ratio, between two sizes of each file\n");
     var slow = 0;
     slow = slow + row(0, "one long glyph name, named k times      ", 2000, 16000);
+    slow = slow + row(1, "one /Encoding dictionary, k fonts       ", 1000, 8000);
+    slow = slow + row(2, "one /DecodeParms dictionary, k streams  ", 1000, 8000);
     return slow;
 }
 
