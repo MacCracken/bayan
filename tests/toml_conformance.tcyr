@@ -851,6 +851,40 @@ while (cf_field(CF_ELS, ed_i, &ed_p, &ed_l) == 1) {
 }
 assert_gt(ed_n, 1300, "toml: the flat parser reads nothing past its input, at over 1,300 prefixes");
 
+test_group("toml: a run of quotes closes where it did, read five bytes at a time (1.11.8)");
+# The last three quotes of a run close a multi-line string and one or two before them are its body's.
+# Counting the run to its end made a run of n cost n^2 (tests/parse_scaling.cyr); past five the count
+# cannot change the answer, whatever follows the run or wherever the input ends.
+var rq_buf[24];
+var rq_bad = 0;
+var rq_q = 34;
+while (rq_q >= 34) {
+    var rq_k = 0;
+    while (rq_k <= 12) {
+        memset(&rq_buf, 120, 24);
+        memset(&rq_buf + 1, rq_q, rq_k);
+        var rq_want = rq_k - 3;
+        if (rq_want > 2) { rq_want = 2; }
+        if (rq_want < 0) { rq_want = 0; }
+        if (_toml_ml_extra(&rq_buf, 1, 24, rq_q) != rq_want) { rq_bad = rq_bad + 1; }           # a byte after it
+        if (_toml_ml_extra(&rq_buf, 1, 1 + rq_k, rq_q) != rq_want) { rq_bad = rq_bad + 1; }     # the input ends there
+        rq_k = rq_k + 1;
+    }
+    if (rq_q == 34) { rq_q = 39; } else { rq_q = 0; }
+}
+assert_eq(rq_bad, 0, "toml: runs of 0 to 12 of either quote leave 0, 1 or 2 to the body");
+# Runs of 6, 7 and 8 are whole strings: tomllib reads '', '"' and '""'.
+fn rq_is(src: cstring, want: cstring): i64 {
+    var el = bayan_toml_get_array_by_cstr(bayan_toml_section_pairs(vec_get(bayan_toml_parse(str_from(src)), 0)), "a");
+    if (vec_len(el) != 2) { return 0; }
+    if (str_eq_cstr(vec_get(el, 1), "z") == 0) { return 0; }
+    return str_eq_cstr(vec_get(el, 0), want);
+}
+assert_eq(rq_is("a = [\"\"\"\"\"\", 'z']\n", ""), 1, "toml: six quotes are the empty string");
+assert_eq(rq_is("a = [\"\"\"\"\"\"\", 'z']\n", "\""), 1, "toml: seven are one quote");
+assert_eq(rq_is("a = [\"\"\"\"\"\"\"\", 'z']\n", "\"\""), 1, "toml: eight are two");
+assert_eq(rq_is("a = ['''''''', 'z']\n", "''"), 1, "toml: and eight literal quotes");
+
 test_group("toml: lookups, readers and a null source when refused (1.11.3)");
 var CF_DV = default_alloc();
 var CF_DV_FN = load64(CF_DV);

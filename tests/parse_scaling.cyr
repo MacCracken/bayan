@@ -7,6 +7,9 @@
 # 1.11.1 through a key set (src/json.cyr, "Duplicate object keys") that answers in O(1), and so
 # does yaml now. The flat toml parser found a dotted key's table by walking every table opened
 # since the header (20,000 dotted keys, 300 KB, took 4.0 s) and indexes them by name from 1.11.1.
+# Its array and inline-table captures, and the array splitter, counted a run of quote bytes to its
+# end once for every eight quotes they stepped over (128 KB took 1.2 s to parse, and 2.2 s more to
+# split) and read at most five of them from 1.11.8.
 # A wrong answer cannot show that a set or an index is gone or broken, only the cost can, so it is
 # checked here by tests/toml_scaling.cyr's method.
 #
@@ -69,6 +72,11 @@ fn build(f, k): i64 {
         while (i < k) { n = put(n, "k"); n = put_int(n, 1000000 + i); n = put(n, ": 1\n"); i = i + 1; }
     } elif (f == 4) {                   # flat toml: k dotted keys, each its own table
         while (i < k) { n = put(n, "k"); n = put_int(n, 1000000 + i); n = put(n, ".x = 1\n"); i = i + 1; }
+    } elif (f == 5 || f == 6) {         # flat toml: an array holding one run of k quotes
+        if (f == 5) { n = put(n, "a = "); }     # 6: the value alone, for the splitter
+        n = put(n, "[");
+        memset(g_buf + n, 34, k);
+        n = put(n + k, "]");
     } else {                            # json: one object of k keys
         n = put(n, "{");
         while (i < k) {
@@ -88,7 +96,8 @@ fn parse(f, n): i64 {
     if (f == 0) { return bayan_yaml_parse_buf(g_buf, n) != 0; }
     if (f == 1) { return bayan_json_v_parse_buf(g_buf, n) != 0; }
     if (f == 2) { return bayan_json_parse(str_new(g_buf, n)) != 0; }
-    if (f == 4) { return bayan_toml_parse(str_new(g_buf, n)) != 0; }
+    if (f == 4 || f == 5) { return bayan_toml_parse(str_new(g_buf, n)) != 0; }
+    if (f == 6) { return bayan_toml_array_parse(str_new(g_buf, n)) != 0; }
     return bayan_json_stream_parse(g_buf, n, g_h) == 0;
 }
 
@@ -155,6 +164,8 @@ fn main(): i64 {
     slow = slow + row(2, "json flat: keys in one object     ", 4000, 32000);
     slow = slow + row(3, "json stream: keys in one object   ", 4000, 32000);
     slow = slow + row(4, "flat toml: dotted keys            ", 2000, 16000);
+    slow = slow + row(5, "flat toml: a run of quotes, parse ", 8000, 64000);
+    slow = slow + row(6, "flat toml: a run of quotes, split ", 8000, 64000);
     return slow;
 }
 

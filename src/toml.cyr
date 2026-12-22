@@ -697,8 +697,13 @@ fn _toml_ml_runlen(buf, p, end, q): i64 {
 # lets a multi-line string end in one or two delimiter chars without escaping
 # them — the closer is the LAST three of the run — so `"""a""""` is `a"` and
 # `'''a''''` is `a'`. bayan used to take the FIRST three, dropping the byte.
+#
+# Past five quotes the answer is 2 whatever follows, so no more are read (1.11.8). A run of n
+# holds n / 8 strings, and each counted the rest of it: 128 KB of quotes in an array took 1.2 s.
 fn _toml_ml_extra(buf, r, end, q): i64 {
-    var extra = _toml_ml_runlen(buf, r, end, q) - 3;
+    var lim = r + 5;
+    if (lim > end) { lim = end; }
+    var extra = _toml_ml_runlen(buf, r, lim, q) - 3;
     if (extra > 2) { extra = 2; }
     if (extra < 0) { extra = 0; }
     return extra;
