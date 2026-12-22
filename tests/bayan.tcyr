@@ -820,9 +820,9 @@ while (vec_len(tnf_secs) < 400) {
 }
 var tnf_ix: i64[3];
 memset(&tnf_ix, 0, 24);
-assert_eq(_toml_dot_build_a(default_alloc(), &tnf_ix, tnf_secs, 0, 1024), 0, "toml dot index: 400 tables indexed");
+assert_eq(_toml_dot_build_a(default_alloc(), &tnf_ix, tnf_secs, 0, 1024, 0), 0, "toml dot index: 400 tables indexed");
 assert_eq(load64(&tnf_ix + 8), 1024, "toml dot index: (in 1024 slots)");
-assert_eq(_toml_dot_find_a(default_alloc(), &tnf_ix, tnf_secs, 0, bayan_toml_section_name(vec_get(tnf_secs, 399))),
+assert_eq(_toml_dot_find_a(default_alloc(), &tnf_ix, tnf_secs, 0, bayan_toml_section_name(vec_get(tnf_secs, 399)), 0),
   vec_get(tnf_secs, 399), "toml dot index: (each found by name)");
 # The longest run of occupied slots, walked twice round so a run that wraps is whole.
 var tnf_slots = load64(&tnf_ix);

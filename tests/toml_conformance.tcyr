@@ -885,6 +885,56 @@ assert_eq(rq_is("a = [\"\"\"\"\"\"\", 'z']\n", "\""), 1, "toml: seven are one qu
 assert_eq(rq_is("a = [\"\"\"\"\"\"\"\", 'z']\n", "\"\""), 1, "toml: eight are two");
 assert_eq(rq_is("a = ['''''''', 'z']\n", "''"), 1, "toml: and eight literal quotes");
 
+test_group("toml: a dotted key under a long header does not write the header's name each time (1.11.8)");
+# The table a dotted key names was looked up by its whole name, `<header>.<prefix>`, joined on the heap
+# for every key though the table was there: 32 KB of this took 88 MB, and 512 KB 7.8 GB and a refusal.
+var lh_h = 16384;
+var lh_b = alloc(65536);
+store8(lh_b, 91);
+memset(lh_b + 1, 97, lh_h);
+memcpy(lh_b + 1 + lh_h, "]\n", 2);
+var lh_n = lh_h + 3;
+var lh_keys = 0;
+while (lh_n < 32768) {
+    memcpy(lh_b + lh_n, "x.y=1\n", 6);
+    lh_n = lh_n + 6;
+    lh_keys = lh_keys + 1;
+}
+var lh_before = alloc_used();
+var lh_doc = bayan_toml_parse(str_new(lh_b, lh_n));
+assert_lt(alloc_used() - lh_before, 4194304, "toml: 32 KB, half of it a header's name, takes under 4 MB");
+assert_eq(vec_len(lh_doc), 3, "toml: the root, the header's table and one below it");
+assert_eq(str_len(bayan_toml_section_name(vec_get(lh_doc, 2))), lh_h + 2, "toml: (named whole)");
+assert_eq(vec_len(bayan_toml_section_pairs(vec_get(lh_doc, 1))), 0, "toml: (no pair is the header's own)");
+assert_eq(vec_len(bayan_toml_section_pairs(vec_get(lh_doc, 2))), lh_keys, "toml: and every pair is the one below's");
+# Below a header each table is found by the part of its name after the header's: a prefix that is also
+# a table of the root, one that repeats the header's name, an empty one and ones that differ at the end,
+# by the walk (up to eight tables) and by the index (past eight).
+fn lh_row(d, i, name: cstring, pairs): i64 {
+    if (str_eq_cstr(bayan_toml_section_name(vec_get(d, i)), name) == 0) { return 1; }
+    return vec_len(bayan_toml_section_pairs(vec_get(d, i))) != pairs;
+}
+fn lh_check(extra): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "b.k = 0\n[a.b]\nb.k = 1\na.b.k = 2\n\"\".k = 3\nb.c.k = 4\nb.d.k = 5\n");
+    var i = 0;
+    while (i < extra) {
+        str_builder_add_cstr(sb, "e");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, ".k = 9\n");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "b.m = 1\na.b.m = 2\n\"\".m = 3\nb.c.m = 4\nb.d.m = 5\n");
+    var d = bayan_toml_parse(str_builder_build(sb));
+    if (vec_len(d) != 8 + extra) { return 0 - 1; }
+    var bad = lh_row(d, 0, "", 0) + lh_row(d, 1, "b", 1) + lh_row(d, 2, "a.b", 0);
+    bad = bad + lh_row(d, 3, "a.b.b", 2) + lh_row(d, 4, "a.b.a.b", 2) + lh_row(d, 5, "a.b.", 2);
+    bad = bad + lh_row(d, 6, "a.b.b.c", 2) + lh_row(d, 7, "a.b.b.d", 2);
+    return bad;
+}
+assert_eq(lh_check(0), 0, "toml: tables below a header, found by the walk");
+assert_eq(lh_check(20), 0, "toml: and by the index");
+
 test_group("toml: lookups, readers and a null source when refused (1.11.3)");
 var CF_DV = default_alloc();
 var CF_DV_FN = load64(CF_DV);
