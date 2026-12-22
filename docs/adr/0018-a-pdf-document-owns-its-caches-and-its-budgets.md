@@ -39,7 +39,7 @@ Both are about what a *document* is responsible for, and each was patched locall
 
    | Constant | Bounds |
    |---|---|
-   | `_PDF_MAX_CELLS` | parsed objects: one cell a value, four an array or dictionary, one per 32 bytes scanned |
+   | `_PDF_MAX_CELLS` | parsed objects: one cell a value, four an array or dictionary, one per 32 bytes scanned; from 1.11.8, one an element of a `/Contents` array each time a page joins it |
    | `_PDF_MAX_WALK` | repeated visits in the page tree, charged by the dictionary's size |
    | `_PDF_MAX_INFTOT` | what the filters read and write, every filter |
    | `_PDF_MAX_CONTENT` | page content handed out, and content read again after malformed tokens |
@@ -47,6 +47,11 @@ Both are about what a *document* is responsible for, and each was patched locall
    | `_PDF_MAX_TEXT` | extracted text |
    | `_PDF_MAX_REFS`, `_PDF_MAX_FILTERS`, `_PDF_MAX_TRAILER` | nesting of resolutions, filters on a stream, trailer keys |
 
+   A charge whose refusal nobody reads bounds nothing (1.11.8): the walk that tells a Form XObject from an
+   image charged its bytes and went on. And a budget counts what is parsed, while a file can name one long
+   object from many places at six bytes a time: what is done at each *naming* is either charged (a
+   `/Contents` element) or made small whatever the object's size (a glyph name, a shared `/Encoding` or
+   `/DecodeParms`). `tests/pdf_scaling.cyr` checks the second kind by time, which is all that shows it.
 5. **A document frees nothing by itself.** The reader's header says so: give it an arena, or another
    allocator you reset as a whole, and reset it after a refused parse too.
 

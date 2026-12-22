@@ -624,6 +624,33 @@ rq_content(0);
 _PDF_MAX_CONTENT = r7_content;
 assert_eq(bayan_pdf_doc_error_count(rd), 12,
   "content charge: ten entries fit a budget of ten and the eleventh is refused (each is reported, and the refusal)");
+# An element costs more than its bytes: it is resolved, looked at twice and joined. Pages that share one
+# /Contents array of empty streams paid a byte an element for that, so 290 KB of them took 10.3 s and
+# 198 MB, 512 million elements short of a refusal. Each is a cell too (1.11.8).
+fn r7_cells(left): i64 {
+    rq_open(rb_classic(""));
+    rq_content(0);
+    store64(rd + 144, 0);
+    var before = load64(rd + 240);
+    rq_content(0);
+    var spent = load64(rd + 240) - before;
+    store64(rd + 240, _PDF_MAX_CELLS - left);
+    rq_content(0);
+    return spent;
+}
+rb_page("/Contents[4 0 R 4 0 R 4 0 R 4 0 R 4 0 R 4 0 R 4 0 R 4 0 R 4 0 R 4 0 R 4 0 R]");
+rb_text(4, "", "");
+assert_eq(r7_cells(11), 11, "content charge: an element of an array is a cell, each time the array is joined");
+assert_eq(bayan_pdf_doc_error_count(rd), 0, "content charge: eleven elements fit eleven cells");
+assert_eq(load64(rd + 240), _PDF_MAX_CELLS, "content charge: (and spend them)");
+r7_cells(10);
+assert_eq(bayan_pdf_doc_error_count(rd), 1, "content charge: and not ten");
+assert_eq(rq_err("parsed objects exceed the per-document limit"), 1, "content charge: the page is refused by name");
+assert_eq(str_len(rq_content(0)), 0, "content charge: and has no content");
+rb_page("/Contents 4 0 R");
+rb_text(4, "", "BT ET");
+assert_eq(r7_cells(0), 0, "content charge: a page of one stream costs none");
+assert_eq(str_len(rq_content(0)), 5, "content charge: and is read when none are left");
 
 test_group("pdf reader: decoded bytes outlive the caller's arena (1.11.3, B9, C1)");
 # Both pages name stream 5. Its bytes are kept on its cell and were allocated from the arena the

@@ -171,7 +171,8 @@ var _PDF_MAX_WALK         = 1048576;
 var _PDF_MAX_CONTENT      = 536870912;   # 512 MiB of page content per document (1.11.1)
 # Objects parsed out of one document: 1 for each value and 3 more for an array or a
 # dictionary, whose empty list is 152 bytes; 1 for each object-stream index pair; 1
-# for each 32 bytes of name, string, number, keyword or white space scanned. That is
+# for each 32 bytes of name, string, number, keyword or white space scanned; 1 for each
+# element of a /Contents array, every time a page joins it (1.11.8). That is
 # 645,000 dictionaries of nine entries, past any document seen, and at most 800 MB.
 # Object-stream entries may all name one offset and strings may overlap, so the
 # file's length bounds nothing: 5 KB came to 1.4 GB (1.11.3).
@@ -4022,6 +4023,11 @@ fn _pdfz_unpredict_a(a, doc, data, len, parms_pred, parms_colors, parms_bpc, par
 fn _pdfl_charge(ps, n): i64 {
     var doc = load64(ps + 48);
     if (doc == 0) { return 1; }
+    return _pdfl_charge_doc(doc, n);
+}
+
+# The same, of a document at hand. The caller records the refusal.
+fn _pdfl_charge_doc(doc, n): i64 {
     var used = load64(doc + 240);
     if (n > _PDF_MAX_CELLS - used) { store64(doc + 240, _PDF_MAX_CELLS); return 0; }
     store64(doc + 240, used + n);
@@ -8089,7 +8095,8 @@ fn bayan_pdf_stream_is_image(doc, st): bool {
 # Every byte handed out is charged to the document's page-content budget
 # (_PDF_MAX_CONTENT, PdfDoc +200; 1.11.1): once it is spent, a page answers ""
 # with "page content bytes exceed the per-document limit" recorded. A shared
-# stream decodes once, but each page naming it was scanned in full again.
+# stream decodes once, but each page naming it was scanned in full again. An
+# array's elements are charged to _PDF_MAX_CELLS too, one each (1.11.8).
 #
 # The join of an array is allocated from `a`. A page with one stream answers that
 # stream's own bytes, which are the document's (bayan_pdf_stream_data_a). No
@@ -8118,6 +8125,12 @@ fn bayan_pdf_page_content_a(a, doc, pg): Str {
     var total = 0;
     var i = 0;
     while (i < n) {
+        # A cell an element, for finding it and looking at it twice (1.11.8). Its bytes are charged below,
+        # but an empty stream has none, and pages that share one array of 44,000 of them took 10 s.
+        if (_pdfl_charge_doc(doc, 1) == 0) {
+            _pdfe_doc_err(doc, "parsed objects exceed the per-document limit", 0 - 1);
+            return _pdfo_empty_bytes();
+        }
         var len = 0;
         var s = _pdfp_resolve_d(doc, vec_get(v, i), 0);
         if (_pdfo_tag(s) == PTAG_STREAM) { len = str_len(bayan_pdf_stream_data_a(a, doc, s)); }
