@@ -7,7 +7,7 @@
 ## Version
 
 **1.11.8** — a patch: the user's review of every folded stdlib before cyrius 6.8.1. ⚠ PDF extraction puts the font back
-at `Q` (text bayan's own writer shows after a `bayan_pdf_grestore` was lost or misread). Five shapes of PDF and two of flat
+at `Q` (text bayan's own writer shows after a `bayan_pdf_grestore` was lost or misread). Six shapes of PDF and two of flat
 TOML that took time or memory by the square of the input are linear, or refused by name (ADR 0018). The Form XObject answers
 kept on a dictionary follow it when the program changes it; ⚠ markdown refuses a negative length. CI's footprint check
 can fail again. No name added, renamed or removed. Pin **6.7.23 → 6.8.0**, a released cyrius.
@@ -481,7 +481,7 @@ Re-measured from the tree 2026-12-22 (1.11.8):
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
-| `src/pdf.cyr` | 13548 | 168 | `bayan_pdf_*` |
+| `src/pdf.cyr` | 13559 | 168 | `bayan_pdf_*` |
 | `src/markdown.cyr` | 3460 | 27 | `bayan_markdown_*` |
 | `src/json.cyr` | 3309 | 90 | `bayan_json_*` |
 | `src/toml.cyr` | 1958 | 45 | `bayan_toml_*` |
@@ -560,7 +560,7 @@ this is mutation-verified.
 
   | Sublib | Lines | Stdlib leaves |
   |---|---|---|
-  | `bayan-pdf`    | 14349 | 8 (`pdf.cyr` and, from 1.11.2, `pdf_flow.cyr` — no `json.cyr`, no `dtoa.cyr`; `syscalls` joined at 1.11.3; the only bundle with either from 1.11.6) |
+  | `bayan-pdf`    | 14360 | 8 (`pdf.cyr` and, from 1.11.2, `pdf_flow.cyr` — no `json.cyr`, no `dtoa.cyr`; `syscalls` joined at 1.11.3; the only bundle with either from 1.11.6) |
   | `bayan-toml-tree` | 5761 | 13 (1.11.0; carries `dtoa.cyr` and `json.cyr`, not `toml.cyr`) |
   | `bayan-yaml`   | 5974 | 13 (carries `json.cyr` — shared value tree / parser state) |
   | `bayan-json`   | 4480 | 13 |
@@ -580,10 +580,10 @@ this is mutation-verified.
 
 ## Tests
 
-**1.11.8: the same 21 test files** (4,314 assertions) and **10 fuzz harnesses**, all green on 6.8.0 on x86_64 and on aarch64
+**1.11.8: the same 21 test files** (4,318 assertions) and **10 fuzz harnesses**, all green on 6.8.0 on x86_64 and on aarch64
 under qemu, and new `tests/pdf_scaling.cyr`: PDF text extraction on files that name one long object many times (a glyph name, an
 `/Encoding`, a `/DecodeParms`), by `tests/parse_scaling.cyr`'s method; 0.9–1.1 measured, 6.8–8.0 on 1.11.7, limit 3.0.
-Grown: `pdf_text` 190 → 237, `pdf_reader` 172 → 180, `pdf_writer` 385 → 388, `toml_conformance` 87 → 99, `markdown` 90 → 94;
+Grown: `pdf_text` 190 → 237, `pdf_reader` 172 → 184, `pdf_writer` 385 → 388, `toml_conformance` 87 → 99, `markdown` 90 → 94;
 `parse_scaling` has two rows of quotes. The rest is budgets, checked by counts with the budget preset, not by time.
 
 **1.11.7: the same 21 test files** (4,240 assertions) and **10 fuzz harnesses**, all green on 6.7.23. `markdown.tcyr`

@@ -4409,6 +4409,14 @@ fn _pdfl_read_hexstr_a(a, ps): Str {
 # where a top-level initialiser reading a later global silently reads 0.
 var _PDFL_DEC_MAX = 922337203685477579;
 
+# The number that starts at `start` is past an i64, seen at `p`. What was read is charged first: any
+# number of zeros may stand before the digits that say so, and every entry of an object stream may
+# name them, so 16,000 entries over 400 KB of zeros took 9.3 s and paid nothing (1.11.8).
+fn _pdfl_too_big(ps, start, p): i64 {
+    if (p - start > 31) { _pdfl_charge_scan(ps, p - start); }
+    return _pdfe_err(ps, "pdf number out of range", start);
+}
+
 # Read a number token. Writes (scaled, places) to the caller's 16-byte `out16`
 # — `store64(out16, scaled)` and `store64(out16 + 8, places)` — where
 # `places == 0 - 1` means the token was an INTEGER and any other value means a
@@ -4444,7 +4452,7 @@ fn _pdfl_read_number(ps, out16): i64 {
     while (p < len) {
         var ci = load8(buf + p);
         if (_pdfe_is_digit(ci) == 0) { break; }
-        if (v > _PDFL_DEC_MAX) { return _pdfe_err(ps, "pdf number out of range", start); }
+        if (v > _PDFL_DEC_MAX) { return _pdfl_too_big(ps, start, p); }
         v = v * 10 + (ci - 48);
         digits = digits + 1;
         p = p + 1;
@@ -4462,7 +4470,7 @@ fn _pdfl_read_number(ps, out16): i64 {
             # five decimal digits, so nine is already generous. Extra
             # precision is not malformed input, so it is not a loud error.
             if (places < 9) {
-                if (v > _PDFL_DEC_MAX) { return _pdfe_err(ps, "pdf number out of range", start); }
+                if (v > _PDFL_DEC_MAX) { return _pdfl_too_big(ps, start, p); }
                 v = v * 10 + (cf - 48);
                 places = places + 1;
             }
@@ -4526,7 +4534,10 @@ fn _pdfl_probe_unsigned(ps, out8): i64 {
     while (p < len) {
         var c = load8(buf + p);
         if (_pdfe_is_digit(c) == 0) { break; }
-        if (v > _PDFL_DEC_MAX) { return 0; }
+        if (v > _PDFL_DEC_MAX) {
+            if (n > 31) { _pdfl_charge_scan(ps, n); }
+            return 0;
+        }
         v = v * 10 + (c - 48);
         n = n + 1;
         p = p + 1;

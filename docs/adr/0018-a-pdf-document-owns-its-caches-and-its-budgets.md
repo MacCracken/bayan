@@ -48,7 +48,8 @@ Both are about what a *document* is responsible for, and each was patched locall
    | `_PDF_MAX_REFS`, `_PDF_MAX_FILTERS`, `_PDF_MAX_TRAILER` | nesting of resolutions, filters on a stream, trailer keys |
 
    A charge whose refusal nobody reads bounds nothing (1.11.8): the walk that tells a Form XObject from an
-   image charged its bytes and went on. And a budget counts what is parsed, while a file can name one long
+   image charged its bytes and went on. Nor does one a refusal returns before: a number past an i64 was not
+   charged for the zeros in front of it. And a budget counts what is parsed, while a file can name one long
    object from many places at six bytes a time: what is done at each *naming* is either charged (a
    `/Contents` element) or made small whatever the object's size (a glyph name, a shared `/Encoding` or
    `/DecodeParms`). `tests/pdf_scaling.cyr` checks the second kind by time, which is all that shows it.

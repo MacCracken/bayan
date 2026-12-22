@@ -20,7 +20,8 @@ took seconds or minutes; `bayan_markdown_parse_buf_a` refuses a negative length.
   came back as `È`. `q` saves the font and `Q` puts it back now (PDF 32000-1 8.4.2), 64 deep; deeper ones are paired but not
   saved, and a `Q` with no `q` does nothing.
 - **PDF: work a file could ask for without paying** ([ADR 0018](docs/adr/0018-a-pdf-document-owns-its-caches-and-its-budgets.md),
-  decision 4). Each of these grew with the square of the file, with an error count of 0. Times are of one text extraction:
+  decision 4). Each of these grew with the square of the file, and all but the last had an error count of 0. Times are of one text
+  extraction:
 
   | A file of | 1.11.7 | 1.11.8 |
   |---|---|---|
@@ -29,10 +30,13 @@ took seconds or minutes; `bayan_markdown_parse_buf_a` refuses a negative length.
   | one `/Encoding` of 40,000 entries, 10,000 fonts (605 KB) | 2.0 s | 31 ms |
   | one `/DecodeParms` of 140,000 entries, 14,000 streams (2.7 MB) | 4.8 s | 91 ms |
   | 4,400 pages sharing a `/Contents` array of 44,000 empty streams (291 KB) | 10.3 s, 198 MB | 0.6 s, 13 MB, refused by name |
+  | 16,000 entries of an object stream, all at one number of 400,000 zeros and 21 nines (778 KB) | 9.3 s | 0.4 s, refused by name |
 
-  The first and the last spend the document's budget of parsed objects, and record "parsed objects exceed the per-document
+  The first and the last two spend the document's budget of parsed objects, and record "parsed objects exceed the per-document
   limit" where it runs out: a page that draws XObjects says so once, and a page whose content is refused has no text. An
-  element of a `/Contents` array is one of 8,388,608 cells each time a page joins it. The other three answer as before.
+  element of a `/Contents` array is one of 8,388,608 cells each time a page joins it. A number too large for an i64 costs a
+  cell for each 32 bytes of it, as every other token does; it was refused before it was charged, which the file above records
+  as an error at each entry. The other three answer as before.
 - **PDF: an entry set on a parsed `/XObject` dictionary between two extractions** (`bayan_pdf_obj_dict_set`) was read past the
   end of what the first had kept, and could be written there; the page did not say that it draws a Form XObject. An entry
   whose value was replaced kept the old one's answer. A file alone cannot reach this.
@@ -49,7 +53,7 @@ took seconds or minutes; `bayan_markdown_parse_buf_a` refuses a negative length.
 ### Changed
 
 - `lib/` is 6.8.0's snapshot (125 files) and `cyrius.lock` is relocked. `dist/` is regenerated. `dist/bayan.cyr` is 750,785
-  bytes (749,635) and `dist/bayan-pdf.cyr` 604,303 (599,651); each names the same stdlib leaves as before. `bayan-toml.deps`
+  bytes (749,635) and `dist/bayan-pdf.cyr` 604,790 (599,651); each names the same stdlib leaves as before. `bayan-toml.deps`
   lists `string` before `hashseed`, the same leaves in another order.
 - `scripts/pdfcheck.py` keeps the font over `q`..`Q` as the reader does; it had the same gap.
 - The comments on `bayan_json_v_obj_get_by_cstr` and ADR 0004 said that cyrius gives no warning for a `Str` passed as a call's
@@ -64,7 +68,7 @@ took seconds or minutes; `bayan_markdown_parse_buf_a` refuses a negative length.
   pass now, and CI also builds a program that has to be refused.
 - `scripts/consumer-check.sh` pins the `Str` warning of every `_by_cstr` lookup for a call's result, a global and a field, where
   it pinned a named local alone.
-- 74 assertions more: `pdf_text` 237 (190), `pdf_reader` 180 (172), `pdf_writer` 388 (385), `toml_conformance` 99 (87),
+- 78 assertions more: `pdf_text` 237 (190), `pdf_reader` 184 (172), `pdf_writer` 388 (385), `toml_conformance` 99 (87),
   `markdown` 94 (90). Every fix has a row that is red on 1.11.7's source.
 
 ## [1.11.7] — 2026-12-19
