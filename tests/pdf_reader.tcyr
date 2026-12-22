@@ -427,6 +427,10 @@ assert_eq(r3_cost("<", 52, "G>"), 101, "cells: refused or not");
 assert_eq(r3_cost("", 48, "7"), 101, "cells: of number");
 assert_eq(r3_cost("", 120, ""), 101, "cells: of a word that is no keyword");
 assert_eq(r3_cost("1 ", 48, " R"), 101, "cells: and of the generation in a reference");
+assert_eq(r3_cost("", 48, "99999999999999999999"), 101, "cells: of a number past an i64 (1.11.8: a cell)");
+assert_eq(rq_err("pdf number out of range"), 1, "cells: (by name)");
+assert_eq(r3_cost("", 48, "922337203685477580.9"), 101, "cells: the same when its fraction is what is too much");
+assert_eq(r3_cost("1 ", 48, "99999999999999999999 R"), 101, "cells: and of a generation past an i64");
 assert_eq(r3_cost("[[][]<<>><<>>", 32, "1 2]"), 100 + 5 * 4 + 2,
   "cells: an array or a dictionary is four, empty or not");
 # So are an object stream's index and a section's trailer.
