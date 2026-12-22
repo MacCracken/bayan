@@ -25,7 +25,8 @@ output = "bayan"
 # lib/hashseed.cyr comes before bayan too.
 # No `unicode` (1.11.2). From 1.9.0 to 1.11.1 markdown called the stdlib's
 # unicode_category and unicode_fold, so the bundles required all seven
-# lib/unicode files, and cyrius's DCE keeps every string literal: ~300 KB of
+# lib/unicode files, and a build without a dead-code pass keeps every string
+# literal (with CYRIUS_DCE=1 too, before cyrius 6.7.21): ~300 KB of
 # tables in every program that included bayan, whatever it called. markdown
 # now reads src/markdown_unicode.cyr, generated from those same files by
 # scripts/gen-md-unicode.py (11 KB of literal, checked against lib/unicode

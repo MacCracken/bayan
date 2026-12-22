@@ -2,10 +2,13 @@
 # (1.11.2; CI's dist job runs it against the regenerated dist/bayan.cyr).
 #
 # From 1.9.0 to 1.11.1 the full bundle began with seven `include "lib/unicode/..."` lines, for
-# markdown, and cyrius's DCE removes unreachable code but no data: every table and string literal
-# of every included module stays in the writable segment, so this program carried about 365 KB
-# there (issue 2026-10-31, archived). From 1.11.2 markdown reads src/markdown_unicode.cyr (ADR 0016)
-# and the bundle includes no lib/unicode file.
+# markdown. A build keeps every table and string literal of every included module in the writable
+# segment, so this program carried about 365 KB there (issue 2026-10-31, archived). From 1.11.2
+# markdown reads src/markdown_unicode.cyr (ADR 0016) and the bundle includes no lib/unicode file.
+#
+# It is built WITHOUT CYRIUS_DCE=1, as most programs are (1.11.8). Until cyrius 6.7.21 a dead-code
+# pass kept data too, and this was built with one; from there the pass drops what only dead code
+# reads, 944 bytes were left whatever the bundle included, and the row below could not fail.
 #
 # Self-proving: the exit code is the number of wrong rows -- 0 when every row is right. The program
 # parses a two-member JSON object with bayan_json_parse and nothing else, then reads its own ELF
@@ -13,16 +16,22 @@
 #
 #   parse (1 row) -- bayan_json_parse returns the two pairs a = 1, b = "x".
 #   data (1 row)  -- the writable PT_LOAD segment (string literals, tables, initialised globals) is
-#     at most 128 KiB. 1.11.1's full bundle put 373,856 bytes there; 1.11.2's puts about 77,000.
+#     at most 128 KiB. 1.11.1's full bundle put 373,856 bytes there; 1.11.8's puts 53,912.
 #
-# Two arms: the default includes "dist/bayan.cyr", the full bundle (the fold); -D BAYAN_JSON_SUBLIB
-# includes "dist/bayan-json.cyr". Build from the repo root with --no-deps, so the program holds only
-# what each bundle's own `# Requires` block includes, and with DCE on:
-#   CYRIUS_DCE=1 cyrius build --no-deps tests/bundle_footprint.cyr build/bundle-footprint
+# Three arms: the default includes "dist/bayan.cyr", the full bundle (the fold); -D BAYAN_JSON_SUBLIB
+# includes "dist/bayan-json.cyr"; -D BAYAN_WITH_UNICODE includes two lib/unicode files before the full
+# bundle, and must exit 1: CI builds it too, so that a data row nothing can turn red is seen (1.11.8).
+# Build from the repo root with --no-deps, so the program holds only what each bundle's own
+# `# Requires` block includes:
+#   cyrius build --no-deps tests/bundle_footprint.cyr build/bundle-footprint
 #   ./build/bundle-footprint; echo "exit=$?"    # 0
 #
 # Linux only: it reads /proc/self/exe.
 
+#ifdef BAYAN_WITH_UNICODE
+include "lib/unicode/categories.cyr"
+include "lib/unicode/casefold.cyr"
+#endif
 #ifdef BAYAN_JSON_SUBLIB
 include "dist/bayan-json.cyr"
 #else

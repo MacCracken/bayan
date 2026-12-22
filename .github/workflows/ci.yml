@@ -867,10 +867,12 @@ jobs:
           ./build/raw-include
 
       # 1.11.2: no bundle requires the stdlib's unicode modules (ADR 0016). From 1.9.0 to 1.11.1
-      # the full bundle included all seven, and cyrius's DCE keeps every literal, so a program
-      # that called only JSON carried ~300 KB of tables. The second step is that program: it
-      # builds against the full bundle with DCE and --no-deps and reads its own writable segment,
-      # which must stay at most 128 KiB (373,856 bytes at 1.11.1, about 77,000 at 1.11.2).
+      # the full bundle included all seven, so a program that called only JSON carried ~300 KB of
+      # tables. The second step is that program: it builds against the full bundle with --no-deps
+      # and reads its own writable segment, which must stay at most 128 KiB (373,856 bytes at
+      # 1.11.1, 53,912 at 1.11.8). No CYRIUS_DCE=1 (1.11.8): from cyrius 6.7.21 a dead-code pass
+      # drops data only dead code reads, and the step could not fail with one. The same program
+      # with two lib/unicode files in it must, and is built here to see that it does.
       - name: No bundle requires lib/unicode
         run: |
           set -euo pipefail
@@ -882,5 +884,8 @@ jobs:
       - name: A JSON-only program on the full bundle carries no Unicode tables
         run: |
           set -euo pipefail
-          CYRIUS_DCE=1 ./scripts/no-warnings.sh cyrius build --no-deps tests/bundle_footprint.cyr build/bundle-footprint
+          ./scripts/no-warnings.sh cyrius build --no-deps tests/bundle_footprint.cyr build/bundle-footprint
           ./build/bundle-footprint
+          ./scripts/no-warnings.sh cyrius build --no-deps -D BAYAN_WITH_UNICODE tests/bundle_footprint.cyr build/bundle-footprint-red
+          set +e; ./build/bundle-footprint-red; rc=$?; set -e
+          test "$rc" -eq 1 || { echo "::error::with two lib/unicode files in it the footprint exits $rc, not 1 — the check cannot fail"; exit 1; }

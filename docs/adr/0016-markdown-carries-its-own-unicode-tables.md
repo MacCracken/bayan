@@ -6,6 +6,12 @@
 > **Update 2026-12-19 (1.11.7)** — the pin moved to cyrius 6.7.23, and the parity program went red as it was meant to:
 > the stdlib's data is Unicode 18.0.0 there and its decoder strict. Both are regenerated or rewritten here (813 class runs, 208
 > delta runs, 105 multi-code-point folds, 11,436 bytes). The figures below are 1.11.2's.
+>
+> **Update 2026-12-22 (1.11.8)** — the cyrius-side fix the text below calls open shipped in cyrius 6.7.21: a build with
+> `CYRIUS_DCE=1` drops the literals and globals that only dead code reads. The decision stands, because a build without it
+> still keeps them all: on 6.8.0 a JSON-only program with two `lib/unicode` files added has 206,024 writable bytes, and
+> 53,912 without. CI's footprint step built with `CYRIUS_DCE=1` and so had stopped being able to fail; it builds without
+> now, and builds the program with the two files too, to see that one fail.
 
 ## Context
 

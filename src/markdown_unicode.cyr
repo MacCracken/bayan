@@ -5,9 +5,10 @@
 # regenerates it and requires no change, and tests/md_unicode_parity.cyr checks every code
 # point against lib/unicode. The record layouts are in the generator's docstring.
 #
-# Why bayan carries these and does not include lib/unicode: cyrius's DCE keeps every string
-# literal of an included file, so the seven lib/unicode files put ~300 KB of tables into
-# every program that included bayan, whatever it called (1.9.0 to 1.11.1). markdown needs a
+# Why bayan carries these and does not include lib/unicode: a build keeps every string literal
+# of an included file (one with CYRIUS_DCE=1 too, before cyrius 6.7.21), so the seven
+# lib/unicode files put ~300 KB of tables into every program that included bayan, whatever it
+# called (1.9.0 to 1.11.1). markdown needs a
 # class per code point and the full case folding: 813 class runs, 208 fold runs and 105
 # multi-code-point folds, 11436 bytes of literal.
 

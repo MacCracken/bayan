@@ -2,7 +2,7 @@
 #
 # Until 1.11.2 src/markdown.cyr called lib/unicode's unicode_category, unicode_fold and
 # _uc_decode_utf8, and the full bundle carried all seven lib/unicode files into every program
-# (cyrius's DCE keeps string literals). src/markdown_unicode.cyr, generated from those same files
+# (a build keeps their literals). src/markdown_unicode.cyr, generated from those same files
 # by scripts/gen-md-unicode.py, now holds only what markdown reads. This program includes both and
 # holds them to each other:
 #

@@ -2,9 +2,10 @@
 """Generate src/markdown_unicode.cyr, the Unicode data markdown reads (1.11.2).
 
 Until 1.11.2 src/markdown.cyr called the stdlib's `unicode_category` and `unicode_fold`, so
-the full bundle's `# Requires` block carried all seven lib/unicode/ files. cyrius's DCE drops
-dead functions but keeps every string literal, so every program that included lib/bayan.cyr
-carried ~300 KB of tables, whatever it called (issue 2026-10-31). markdown needs much less:
+the full bundle's `# Requires` block carried all seven lib/unicode/ files. A build keeps every
+string literal of an included file, and before cyrius 6.7.21 one with CYRIUS_DCE=1 did too, so
+every program that included lib/bayan.cyr carried ~300 KB of tables, whatever it called (issue
+2026-10-31). markdown needs much less:
 
   - a class per code point, from the general category at markdown's three call sites:
       0  other
@@ -163,9 +164,10 @@ def main():
         "# regenerates it and requires no change, and tests/md_unicode_parity.cyr checks every code",
         "# point against lib/unicode. The record layouts are in the generator's docstring.",
         "#",
-        "# Why bayan carries these and does not include lib/unicode: cyrius's DCE keeps every string",
-        "# literal of an included file, so the seven lib/unicode files put ~300 KB of tables into",
-        "# every program that included bayan, whatever it called (1.9.0 to 1.11.1). markdown needs a",
+        "# Why bayan carries these and does not include lib/unicode: a build keeps every string literal",
+        "# of an included file (one with CYRIUS_DCE=1 too, before cyrius 6.7.21), so the seven",
+        "# lib/unicode files put ~300 KB of tables into every program that included bayan, whatever it",
+        "# called (1.9.0 to 1.11.1). markdown needs a",
         "# class per code point and the full case folding: %d class runs, %d fold runs and %d" % (
             len(cruns), len(fruns), len(multi)),
         "# multi-code-point folds, %d bytes of literal." % (len(cls_lit) + len(run_lit) + len(multi_lit)),
