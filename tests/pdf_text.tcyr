@@ -615,6 +615,34 @@ while (load8(GN + gn_at) != 0) {
 }
 assert_eq(gn_n, 125, "names: a hundred added, and the edges of the table");
 assert_eq(gn_bad, 0, "names: each answers the Adobe Glyph List's codepoint, or 0");
+# A name longer than any the table holds answers what its first bytes say, wherever a dot falls in it: the
+# scan for the dot stops at 64 bytes (1.11.8; tests/pdf_scaling.cyr has what it cost).
+var GL = alloc(256);
+fn gl_cp(head: cstring, n, dot): i64 {
+    memset(GL, 97, 256);
+    memcpy(GL, head, strlen(head));
+    if (dot >= 0) { store8(GL + dot, 46); }
+    return _pdfu_glyph_cp(str_new(GL, n));
+}
+var gl_bad = 0;
+var gl_n = 60;
+while (gl_n < 70) {
+    var gl_dot = 0 - 1;
+    while (gl_dot < gl_n) {
+        var gl_a = 0;                                   # what a cut at the dot leaves: `eogonek`, or no name
+        if (gl_dot == 7) { gl_a = 0x119; }
+        if (gl_cp("eogonek", gl_n, gl_dot) != gl_a && gl_dot != 1) { gl_bad = gl_bad + 1; }
+        if (gl_dot < 0 || gl_dot >= 7) {
+            if (gl_cp("uni0119", gl_n, gl_dot) != 0x119) { gl_bad = gl_bad + 1; }
+        }
+        gl_dot = gl_dot + 1;
+    }
+    gl_n = gl_n + 1;
+}
+assert_eq(gl_bad, 0, "names: a dot anywhere in a name of 60 to 69 bytes");
+assert_eq(gl_cp("a.", 200, 0 - 1), 0x61, "names: a long suffix is cut");
+assert_eq(gl_cp(".notdef", 200, 0 - 1), 0, "names: a leading dot is not");
+
 # An array of names is placed once, however many fonts share it.
 pt_page("/Font << /F1 5 0 R /F2 6 0 R >>", str_from("BT /F1 9 Tf (A) Tj /F2 9 Tf (A) Tj ET"));
 pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Differences 7 0 R >> >>");

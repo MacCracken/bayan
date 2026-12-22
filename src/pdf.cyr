@@ -10194,19 +10194,24 @@ fn _pdfu_agl(p, n): i64 {
 #   a `u` prefix on four to six hex digits — the same, variable width
 #   `name.suffix` — a stylistic variant such as `a.sc` or `one.oldstyle`, whose
 #   identity is carried by the part before the dot
+const _PDF_GLYPH_MAX = 64;      # past any name in the table; the longest is 14 bytes (guillemotright)
 fn _pdfu_glyph_cp(s: Str): i64 {
     if (s == 0) { return 0; }
     var p = str_data(s);
     var n = str_len(s);
     if (n <= 0) { return 0; }
+    # The dot is looked for in the first _PDF_GLYPH_MAX bytes. Cut there or not, a name longer than
+    # that is no name in the table and no `u` form, and a `uni` form is read from its first seven bytes,
+    # so the answer is the same (1.11.8). A /Differences array names one long name by reference as often
+    # as it likes, and each naming read all of it: 480 KB took 4.1 s.
     var d = 0;
-    while (d < n) {
+    while (d < n && d < _PDF_GLYPH_MAX) {
         if (load8(p + d) == 46) { break; }
         d = d + 1;
     }
     # A leading dot is a glyph name in its own right (`.notdef`), so only trim
     # when something precedes it.
-    if (d > 0) { n = d; }
+    if (d > 0 && d < _PDF_GLYPH_MAX) { n = d; }
     if (n >= 7) {
         if (memeq(p, "uni", 3) == 1) {
             var v = 0;

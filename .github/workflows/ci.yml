@@ -385,6 +385,15 @@ jobs:
           ./scripts/no-warnings.sh cyrius build tests/parse_scaling.cyr build/parse-scaling
           ./build/parse-scaling
 
+      # And for PDF text extraction (1.11.8): a file that names one long object from many places. The
+      # document's budgets (ADR 0018) count what is parsed, and a shared object is parsed once, so what
+      # reads it again at every naming shows only as time.
+      - name: pdf text extraction cost grows linearly in what a file shares
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build tests/pdf_scaling.cyr build/pdf-scaling
+          ./build/pdf-scaling
+
       # markdown reads its own Unicode tables from 1.11.2 (ADR 0016), not lib/unicode, whose
       # literals every program that included bayan carried. This holds them to lib/unicode for
       # every code point: the class, the full case folding and the UTF-8 decoder. Exit = the
@@ -495,6 +504,13 @@ jobs:
           set -euo pipefail
           ./scripts/no-warnings.sh cyrius build --aarch64 tests/parse_scaling.cyr build/parse-scaling-a64
           qemu-aarch64 build/parse-scaling-a64
+
+      # The aarch64 half of the x86 job's pdf text extraction cost check (1.11.8).
+      - name: pdf text extraction cost grows linearly in what a file shares
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --aarch64 tests/pdf_scaling.cyr build/pdf-scaling-a64
+          qemu-aarch64 build/pdf-scaling-a64
 
       - name: markdown's Unicode tables answer what lib/unicode does
         run: |

@@ -1,0 +1,211 @@
+# tests/pdf_scaling.cyr — PDF text extraction's cost must grow with the file, not with its square, when
+# many places in it share one long thing by reference (1.11.8).
+#
+# A PDF names an object from as many places as it likes at six bytes a time, so what is done per NAMING has
+# to be small whatever the size of the object. The document's budgets (ADR 0018) count what is parsed, and
+# a shared object is parsed once: what reads it again and again is charged nothing. Each family here took
+# time by the square of the file until 1.11.8, with no error. A wrong answer cannot show that; only the
+# cost can, so it is checked by tests/toml_scaling.cyr's method.
+#
+# Each row times one family at two sizes, eight times apart, in the same process: the FASTEST of several
+# runs at each, since load can slow a run down but never speed one up. The row's figure is the time ratio
+# over the input ratio: about 1 for a linear path, about 8 for a quadratic one. A row fails above 3, three
+# attempts running.
+#
+#   cyrius build tests/pdf_scaling.cyr build/pdf-scaling && ./build/pdf-scaling
+#   cyrius build --aarch64 tests/pdf_scaling.cyr build/pdf-scaling-a64
+#   qemu-aarch64 build/pdf-scaling-a64
+#
+# Exit code = the number of rows over the limit.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/mmap.cyr"
+include "lib/chrono.cyr"
+
+include "src/pdf.cyr"
+
+var LIMIT10 = 30;       # the limit, x10: 3.0
+var ROUNDS = 3;
+const CAP = 16777216;
+const OBJS = 65536;
+var g_buf = 0;          # the file
+var g_n = 0;            # its bytes so far
+var g_off = 0;          # each object's offset, by number
+var g_top = 0;          # objects so far
+
+fn say(m: cstring): i64 { print(m, strlen(m)); return 0; }
+
+fn put(s: cstring): i64 {
+    var n = strlen(s);
+    memcpy(g_buf + g_n, s, n);
+    g_n = g_n + n;
+    return 0;
+}
+
+fn put_int(v): i64 {
+    var b[24];
+    var l = fmt_int_buf(v, &b);
+    memcpy(g_buf + g_n, &b, l);
+    g_n = g_n + l;
+    return 0;
+}
+
+# The next object's header. Objects are numbered from 1 in the order they are written.
+fn head(): i64 {
+    g_top = g_top + 1;
+    store64(g_off + g_top * 8, g_n);
+    put_int(g_top);
+    put(" 0 obj\n");
+    return 0;
+}
+fn tail(): i64 { return put("\nendobj\n"); }
+fn whole(s: cstring): i64 { head(); put(s); return tail(); }
+
+# `k` dictionary entries whose keys extraction asks for none of.
+fn keys(k): i64 {
+    var i = 0;
+    while (i < k) { put("/K"); put_int(i); put(" 0 "); i = i + 1; }
+    return 0;
+}
+
+# The one page every family draws: `rest` is what its dictionary holds besides the usual, and its content
+# is object 4.
+fn page(rest: cstring): i64 {
+    g_n = 0;
+    g_top = 0;
+    put("%PDF-1.7\n");
+    whole("<< /Type /Catalog /Pages 2 0 R >>");
+    whole("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    head();
+    put("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R ");
+    put(rest);
+    put(" >>");
+    return tail();
+}
+
+# The cross-reference table and the trailer.
+fn finish(): i64 {
+    var x = g_n;
+    put("xref\n0 ");
+    put_int(g_top + 1);
+    put("\n0000000000 65535 f \n");
+    var i = 1;
+    while (i <= g_top) {
+        var d = 1000000000;
+        while (d > 0) {
+            store8(g_buf + g_n, 48 + (load64(g_off + i * 8) / d) % 10);
+            g_n = g_n + 1;
+            d = d / 10;
+        }
+        put(" 00000 n \n");
+        i = i + 1;
+    }
+    put("trailer\n<< /Size ");
+    put_int(g_top + 1);
+    put(" /Root 1 0 R >>\nstartxref\n");
+    put_int(x);
+    return put("\n%%EOF\n");
+}
+
+# Family f at size k into g_buf[0..g_n).
+fn build(f, k): i64 {
+    var i = 0;
+    if (f == 0) {                       # a /Differences array naming one glyph name of 6k bytes k times
+        page("/Resources << /Font << /F 5 0 R >> >>");
+        whole("<< /Length 20 >>\nstream\nBT /F 9 Tf (A) Tj ET\nendstream");
+        head();
+        put("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Differences [");
+        while (i < k) {
+            if (i % 256 == 0) { put("0 "); }
+            put("6 0 R ");
+            i = i + 1;
+        }
+        put("] >> >>");
+        tail();
+        head();
+        put("/");
+        memset(g_buf + g_n, 97, k * 6);
+        g_n = g_n + k * 6;
+        tail();
+    }
+    return finish();
+}
+
+# Read g_buf[0..g_n) and its text: 1 when it parsed and nothing was reported.
+fn read(): i64 {
+    var d = bayan_pdf_parse_buf(g_buf, g_n);
+    if (d == 0) { return 0; }
+    bayan_pdf_extract_text(d);
+    return bayan_pdf_doc_error_count(d) == 0;
+}
+
+# The fastest of ROUNDS reads, in ns. A file that does not read clean is a failed row.
+fn best(): i64 {
+    var b = 0;
+    var r = 0;
+    while (r < ROUNDS) {
+        alloc_reset();
+        var t0 = clock_now_ns();
+        var ok = read();
+        var dt = clock_now_ns() - t0;
+        if (ok == 0) {
+            say("  the file did not read clean\n");
+            return 0 - 1;
+        }
+        if (r == 0 || dt < b) { b = dt; }
+        r = r + 1;
+    }
+    if (b < 1) { b = 1; }
+    return b;
+}
+
+# One measurement of family f: 1 when over the limit.
+fn attempt(f, label: cstring, k1, k2): i64 {
+    build(f, k1);
+    var n1 = g_n;
+    var t1 = best();
+    build(f, k2);
+    var n2 = g_n;
+    var t2 = best();
+    if (t1 < 0 || t2 < 0) { return 1; }
+    var x10 = (t2 * 10 * n1) / (t1 * n2);       # (t2 / t1) / (n2 / n1), one decimal
+    var over = 0;
+    if (x10 > LIMIT10) { over = 1; }
+    if (over == 1) { say("  SLOW  "); } else { say("  ok    "); }
+    say(label);
+    fmt_int(x10 / 10); say("."); fmt_int(x10 % 10); say(" (");
+    fmt_int(n1); say(" bytes in "); fmt_int(t1 / 1000); say(" us, ");
+    fmt_int(n2); say(" in "); fmt_int(t2 / 1000); say(" us), limit 3.0\n");
+    return over;
+}
+
+fn row(f, label: cstring, k1, k2): i64 {
+    var a = 0;
+    while (a < 3) {
+        if (attempt(f, label, k1, k2) == 0) { return 0; }
+        a = a + 1;
+    }
+    return 1;
+}
+
+fn main(): i64 {
+    alloc_init();
+    g_buf = mmap_anon(CAP);
+    g_off = mmap_anon(OBJS * 8);
+    if (g_buf == 0 || g_off == 0) { say("pdf scaling: mmap failed\n"); return 99; }
+    say("bayan's pdf text extraction: time ratio over file ratio, between two sizes of each file\n");
+    var slow = 0;
+    slow = slow + row(0, "one long glyph name, named k times      ", 2000, 16000);
+    return slow;
+}
+
+var r = main();
+syscall(SYS_EXIT, r);
