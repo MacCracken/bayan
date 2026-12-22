@@ -346,5 +346,15 @@ while (RF_N <= rfn) {
 }
 assert_eq(rfbad, 0, "and a row's render the same way");
 
+test_group("markdown: a negative length is refused, not read as the empty document (1.11.8)");
+# What a failed read hands on. The other parsers of the bundle refuse it; this one answered a document
+# with nothing in it, so a file that could not be read was a page with no text.
+var neg_a = default_alloc();
+assert_eq(bayan_markdown_parse_buf_a(neg_a, "# x\n", 0 - 5, 0), 0, "a length of -5 is refused");
+assert_eq(streq(bayan_markdown_last_error(), "negative length"), 1, "by name, as the toml tree's parser does");
+var neg_d = bayan_markdown_parse_buf_a(neg_a, "", 0, 0);
+assert_eq(bayan_markdown_kind(neg_d), MD_K_DOCUMENT, "0 bytes are the empty document still");
+assert_eq(bayan_markdown_child_count(neg_d), 0, "(with nothing in it)");
+
 var r = assert_summary();
 syscall(SYS_EXIT, r);

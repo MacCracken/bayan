@@ -2957,9 +2957,11 @@ fn _md_depth(root, limit): i64 {
 
 # --- Public: parse -------------------------------------------------------------------------------
 # Parse Markdown text data[0..len) with extension `flags`, allocating through `a`. Returns the
-# document node, or 0 when an allocation is refused or nesting passes 128 levels (the reason is in
-# bayan_markdown_last_error()).
+# document node, or 0 when an allocation is refused, nesting passes 128 levels or `len` is negative,
+# which is what a failed read hands on (1.11.8: it read as the empty document). The reason is in
+# bayan_markdown_last_error().
 fn bayan_markdown_parse_buf_a(a, data, len, flags): i64 {
+    if (len < 0) { _md_last_err = "negative length"; return 0; }
     var p = alloc_via(a, _MP_SIZE);
     if (p == 0) { _md_last_err = "out of memory"; return 0; }
     memset(p, 0, _MP_SIZE);
