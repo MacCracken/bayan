@@ -776,6 +776,45 @@ assert_eq(fo_kind("<</A<</Subtype/Form>>/B[/Subtype/Form]/C(/Subtype/Form)/Subty
 assert_eq(fo_kind("<< /Subtype /FormX >>"), 0, "form: a longer name is not it");
 assert_eq(fo_kind("<< /Subtype"), 0, "form: nor a dictionary that ends there");
 assert_eq(fo_kind("<< /Subtype /Image /Length 99999 >> stream\nxx"), 0, "form: an image whose /Length is wrong puts no error on the page");
+# The answers are kept on the /XObject dictionary, and the program may change it between two extractions
+# (1.11.8). An entry added then was past the end of what was kept: the next extraction read the word after
+# the block, wrote there when it was 0, and did not see the Form.
+fn fo_xobj(d): i64 {
+    var res = bayan_pdf_dict_lookup(d, bayan_pdf_page_dict(bayan_pdf_page(d, 0)), "Resources");
+    return bayan_pdf_dict_lookup(d, res, "XObject");
+}
+# Extract, set entries `name0` .. to object `n`, extract: how often the page says it draws a Form.
+fn fo_later(a, name: cstring, n, count): i64 {
+    pt_page("/XObject << /Im0 5 0 R >>", str_from("/Im0 Do /Fm0 Do /Fm7 Do BT (page) Tj ET"));
+    pt_stream(fo_im, str_from("x"));
+    pt_stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", str_from("BT (hi) Tj ET"));
+    pt_close();
+    fo_d = pt_parse_a(a);
+    bayan_pdf_extract_text_a(a, fo_d);
+    if (bayan_pdf_doc_error_count(fo_d) != 0) { return 0 - 1; }
+    var i = 0;
+    while (i < count) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, name);
+        str_builder_add_int(sb, i);
+        var key = str_cstr(str_builder_build(sb));
+        if (bayan_pdf_obj_dict_set_a(a, fo_xobj(fo_d), key, bayan_pdf_obj_ref_new_a(a, n, 0)) != 0) { return 0 - 2; }
+        i = i + 1;
+    }
+    if (str_eq_cstr(bayan_pdf_extract_text_a(a, fo_d), "page") != 1) { return 0 - 3; }
+    if (bayan_pdf_doc_error_count(fo_d) == 0) { return 0; }
+    if (pt_err_has(fo_d, "Form XObject") == 0) { return 0 - 4; }
+    return bayan_pdf_doc_error_count(fo_d);
+}
+assert_eq(fo_later(default_alloc(), "Fm", 6, 1), 1, "form: one added after an extraction is seen by the next");
+assert_eq(fo_later(default_alloc(), "Fm", 6, 40), 1, "form: and one of forty");
+assert_eq(fo_later(default_alloc(), "Im", 6, 1), 1, "form: and one put in an image's place");
+assert_eq(fo_later(default_alloc(), "Fm", 5, 40), 0, "form: forty images are none");
+pa_clear();
+assert_eq(fo_later(PA, "Fm", 6, 1), 1, "form: the same through an allocator that checks its blocks");
+assert_eq(fo_later(PA, "Fm", 6, 40), 1, "form: (with forty)");
+assert_eq(pa_bad(), 0, "form: none written past its end");
+
 # The bytes walked to tell are paid for out of the document's cells, and none are walked that they cannot
 # pay for (1.11.8). Two XObjects here are dictionaries whose string never closes, so each runs to the end
 # of the file, a hundred cells and more; the third is a Form.

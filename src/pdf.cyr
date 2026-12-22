@@ -9530,7 +9530,7 @@ const _PDF_MEMO_CMAP = 2;       # on a stream's dictionary: the PdfUniMap parsed
 const _PDF_MEMO_DIFF = 3;       # on a /Differences array: its 256 codepoints, or 0 for none
 const _PDF_MEMO_KEYS = 4;       # on a dictionary: its entries in key order
 const _PDF_MEMO_NOMAP = 5;      # on a /Font dictionary: how many fonts in it cannot be decoded
-const _PDF_MEMO_FORMS = 6;      # on an /XObject dictionary: a word an entry, 0 not asked, 1 no Form, 2 a Form
+const _PDF_MEMO_FORMS = 6;      # on an /XObject dictionary: what _pdfu_is_form was told of each entry
 
 # The memo of `kind` on dictionary or array cell `o`, or 0.
 fn _pdfu_memo(o, kind): i64 {
@@ -10836,6 +10836,12 @@ fn _pdfc_last(ops, tag): i64 {
 # 1 when the `Do` operand names a Form XObject of the page's /Resources. The answer
 # is kept on the /XObject dictionary, an entry at a time. 0 - 1 when the document has
 # no cells left to find out with: the page says so and asks no more (1.11.8).
+#
+# What is kept: n, how many entries the dictionary had, then n of {the value the answer
+# is about, 0 while not asked; the answer}. The program may set entries between two
+# extractions, so it is made again when n has changed, and an entry given another value
+# is asked again (1.11.8; it was a word an entry, never made again, and an entry added
+# since was read, and could be written, past its end).
 fn _pdfu_is_form(doc, res, ops): i64 {
     var nm = _pdfc_last(ops, PTAG_NAME);
     if (nm == 0) { return 0; }
@@ -10844,21 +10850,32 @@ fn _pdfu_is_form(doc, res, ops): i64 {
     var i = _pdfu_index(doc, xd, str_data(ns), str_len(ns));
     if (i < 0) { return 0; }
     var n = vec_len(load64(xd + 8));
+    var a = _pdfe_alloc_of(doc);
     var memo = _pdfu_memo(xd, _PDF_MEMO_FORMS);
-    if (memo == 0) {
-        var w = alloc_via(_pdfe_alloc_of(doc), n * 8);
-        if (w == 0) { return 0; }
-        memset(w, 0, n * 8);
-        memo = _pdfu_memo_put(doc, xd, _PDF_MEMO_FORMS, w);
-        if (memo == 0) { free_via(_pdfe_alloc_of(doc), w); return 0; }
+    var w = 0;
+    if (memo != 0) { w = load64(memo + 8); }
+    if (w == 0 || load64(w) != n) {
+        var w2 = alloc_via(a, 8 + n * 16);
+        if (w2 == 0) { return 0; }
+        memset(w2, 0, 8 + n * 16);
+        store64(w2, n);
+        if (memo == 0) {
+            if (_pdfu_memo_put(doc, xd, _PDF_MEMO_FORMS, w2) == 0) { free_via(a, w2); return 0; }
+        } else {
+            store64(memo + 8, w2);
+            free_via(a, w);
+        }
+        w = w2;
     }
-    var slot = load64(memo + 8) + i * 8;
-    if (load64(slot) == 0) {
-        var form = _pdfu_form_at(doc, load64(vec_get(load64(xd + 8), i) + 8));
+    var v = load64(vec_get(load64(xd + 8), i) + 8);
+    var slot = w + 8 + i * 16;
+    if (load64(slot) != v) {
+        var form = _pdfu_form_at(doc, v);
         if (form < 0) { return form; }
-        store64(slot, 1 + form);
+        store64(slot, v);
+        store64(slot + 8, form);
     }
-    return load64(slot) - 1;
+    return load64(slot + 8);
 }
 
 # 1 when the reference `r` is to a Form XObject, read off the bytes of its
