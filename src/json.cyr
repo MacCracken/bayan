@@ -1365,14 +1365,12 @@ fn bayan_json_v_obj_val(v, i): i64 {
 # ⛔ WHY DEPRECATE THE BARE NAME instead of fixing it (issue 2026-08-04):
 #
 #   - 1.4.1 annotated the key `: cstring` so cyrius's Str-to-cstring diagnostic would catch
-#     a Str key. It catches only a NAMED Str-typed local or parameter, and not in a tail
-#     call `return f(o, s)` (one with an integer-literal argument is re-routed through the
-#     ordinary call path and does warn): it types the argument's first identifier, never
-#     a call's result, so
-#     `bayan_json_v_obj_get(o, str_from("k"))` — the filed repro's own spelling — compiles
-#     with ZERO warnings and returns 0, "not found". So do a `Str` global, a `: Str` field
-#     and `return bayan_json_v_obj_get(o, s)` (all re-measured on cyrius 6.6.12, x86_64
-#     and aarch64). A cyrius-side gap.
+#     a Str key. Through cyrius 6.6.12 it caught only a NAMED Str-typed local or parameter:
+#     `bayan_json_v_obj_get(o, str_from("k"))` — the filed repro's own spelling — compiled
+#     with ZERO warnings and returned 0, "not found", and so did a `Str` global, a `: Str`
+#     field and a tail call. cyrius 6.6.13 fixed that from bayan's filing, and each of them
+#     warns (re-measured on 6.8.0). It is a warning: the call still compiles, and a pointer
+#     whose type the compiler does not know still gets none.
 #   - cyrius's overload routing (`foo(Str, ..)` -> `foo_str`) keys on the FIRST argument
 #     only. The key is the SECOND, so no `_str` sibling can route on it.
 #   - The filing's rename (the bare name takes a `Str`, `_cstr` takes the C string) was
@@ -1380,8 +1378,8 @@ fn bayan_json_v_obj_val(v, i): i64 {
 #     break every caller passing a non-literal C string (a cstr variable, a `vec_get`
 #     result). Each would keep compiling and break worse than today: `str_len` on a raw C
 #     string reads its characters 8..15 as the length and characters 0..7 as the pointer.
-#   - `#deprecated` warns at every call site of the bare name WHATEVER the argument is, so
-#     it reaches the inline `str_from(..)` spelling the type check cannot see, and it
+#   - `#deprecated` warns at every call site of the bare name WHATEVER the argument is, a key
+#     the compiler has no type for included, and it
 #     changes nothing at run time: the deprecated names forward to `_by_cstr` and answer
 #     exactly as before. Measured on 6.6.12: a plain, statement, tail (`return f(..)`),
 #     nested-argument or top-level call warns. Three shapes do NOT: a call through
@@ -1392,10 +1390,8 @@ fn bayan_json_v_obj_val(v, i): i64 {
 #     checks each warning and its exact message, so the attribute cannot silently fall out
 #     of `cyrius distlib` or a future toolchain; it also refuses any call of them in src/
 #     or dist/, where one parsed before the definition would not warn.
-#   - The deprecation flags the bare name's call sites; it does not widen the diagnostic.
-#     `_by_cstr` has exactly the old name's reach: a Str-returning call, a Str global or a
-#     `: Str` field passed to it compiles with no warning. A call holding a `Str` key moves
-#     to `_by_str`, however the key is spelled.
+#   - A call holding a `Str` key moves to `_by_str`, however the key is spelled. Moved to
+#     `_by_cstr` it answers 0 as before; from cyrius 6.6.13 it warns too.
 
 # bayan_json_v_obj_get_by_cstr — 1.5.10. The body is the pre-1.5.10 `bayan_json_v_obj_get`
 # plus a null-key guard: a null `key` reached `strlen(0)` and died of SIGSEGV; it returns 0.
@@ -1409,8 +1405,8 @@ fn bayan_json_v_obj_val(v, i): i64 {
 # their parent's bytes), so `strlen` runs past the key and the lookup can match a LONGER
 # stored key — another pair's value. A `Str` key goes to `_by_str`, below.
 #
-# `: cstring` arms cyrius's Str-to-cstring diagnostic for a named Str-typed local (see the
-# banner for the shapes it cannot see) and makes a non-zero integer-literal key a compile
+# `: cstring` arms cyrius's Str-to-cstring diagnostic, for a named local, a call's result, a
+# global and a field alike (see the banner), and makes a non-zero integer-literal key a compile
 # error. It changes no answer: bayan's build is byte-identical with and without it
 # (re-measured on 6.6.12). scripts/consumer-check.sh pins both diagnostics on this name.
 #
@@ -1443,7 +1439,7 @@ fn bayan_json_v_obj_get_by_cstr(v, key: cstring): i64 {
 
 # bayan_json_v_obj_get — the pre-1.5.10 name, which does not say what the key is. Same lookup
 # and same answers (it forwards to `_by_cstr`, null-key guard included); only the call site's
-# warning is new. Keeps `key: cstring` so the named-Str-local diagnostic still fires where
+# warning is new. Keeps `key: cstring` so the Str-to-cstring diagnostic still fires where
 # callers have not migrated yet.
 #
 # DEPRECATED (1.5.10): use bayan_json_v_obj_get_by_cstr (C-string key) or bayan_json_v_obj_get_by_str (Str key).

@@ -3,6 +3,12 @@
 **Status**: Accepted
 **Date**: 2026-10-01
 
+> **Update 2026-12-22 (1.11.8)** — the cyrius-side gap below is closed: cyrius 6.6.13 fixed it from bayan's filing. A `Str`
+> passed to a `: cstring` parameter warns as a call's result, a global, a `: Str` field and in a tail call, as well as a
+> named local (measured on 6.8.0; `scripts/consumer-check.sh` pins each). The decision stands, for a caller whose compiler
+> does not know the key's type, and because a warning is not a refusal. What the text below says of the diagnostic's reach
+> is cyrius 6.6.12's.
+
 ## Context
 
 `bayan_json_v_obj_set(obj, key, val)` stores its key as a `Str` (a 16-byte `{data, len}`

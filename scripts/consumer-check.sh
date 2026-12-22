@@ -409,11 +409,13 @@ done
 # --- The replacement keeps the diagnostics the deprecated name had --------------
 # Every `bayan_json_v_obj_get` call is told to move to `_by_cstr` (a C-string key)
 # or `_by_str` (a Str key). `_by_cstr` carries `key: cstring`, which buys two
-# diagnostics: a Str-typed local passed to it warns, and an integer-literal key is
+# diagnostics: a Str passed to it warns, and an integer-literal key is
 # a compile error. Dropping the annotation leaves every other gate green, and every
 # migrated call then loses both — so they are pinned here, on the name callers
-# are sent to, against each bundle that ships it. The Str-local probe must get
-# EXACTLY the one `passing Str-typed` warning: no deprecation (the replacement is
+# are sent to, against each bundle that ships it. The Str probe passes one as a named
+# local, a call's result, a global and, in a tail call, a field (1.11.8: only the local
+# was pinned; cyrius sees the others from 6.6.13), and must get EXACTLY those four
+# `passing Str-typed` warnings: no deprecation (the replacement is
 # not deprecated) and nothing from inside the bundle.
 #
 # 1.11.0 adds the typed flat lookups' _by_cstr names, pinned the same way in every bundle that
@@ -437,14 +439,19 @@ for row in $TYPED_CSTR; do
     fi
     probe="$OUT/typed_${name}_${fn}.cyr"
     cp "$pre" "$probe"
-    lb=$(( $(wc -l < "$pre") + 5 ))
+    lb=$(( $(wc -l < "$pre") + 8 ))
     cat >> "$probe" <<PROBE
 
+struct CcKey { s: Str; }
+var cc_g: Str = 0;
+fn cc_tail(h: *CcKey): i64 { return ${fn}(0, h.s); }
 fn main(): i64 {
     var sk = str_from("k");
     var a = ${fn}(0, "k");
     var b = ${fn}(0, sk);
-    return a + b;
+    var c = ${fn}(0, str_from("k"));
+    var d = ${fn}(0, cc_g);
+    return a + b + c + d + cc_tail(0);
 }
 var r = main();
 syscall(SYS_EXIT, r);
@@ -455,9 +462,12 @@ PROBE
     else
         warns=$(echo "$out" | grep -o 'warning:.*' || true)
         nw=$(printf '%s\n' "$warns" | grep -c . || true)
-        strw=$(printf '%s\n' "$warns" \
-            | grep -cE "^warning:(<source>|${probe}):${lb}:[0-9]+: passing Str-typed 'sk' to '${fn}' which expects a cstring" || true)
-        [ "$nw" -eq 1 ] && [ "$strw" -eq 1 ] || ok=0
+        [ "$nw" -eq 4 ] || ok=0
+        for want in "$lb:sk" "$((lb + 1)):str_from(..)" "$((lb + 2)):cc_g" "$((lb - 4)):h.s"; do
+            strw=$(printf '%s\n' "$warns" | grep -E "^warning:(<source>|${probe}):${want%%:*}:[0-9]+: " \
+                | grep -cF "passing Str-typed '${want#*:}' to '${fn}' which expects a cstring" || true)
+            [ "$strw" -eq 1 ] || ok=0
+        done
     fi
     lit="$OUT/typed_lit_${name}_${fn}.cyr"
     cp "$pre" "$lit"
@@ -478,11 +488,11 @@ PROBE
         litmsg="refused"
     fi
     if [ "$ok" -eq 1 ]; then
-        echo "ok      ${name} — ${fn} warns on a Str local (and only that), refuses an integer key"
+        echo "ok      ${name} — ${fn} warns on a Str local, call result, global and field (and only those), refuses an integer key"
     else
-        echo "FAIL    ${name} — ${fn} lost a diagnostic of its \`key: cstring\`: want exactly one"
-        echo "        'passing Str-typed' warning at line ${lb} and an integer-literal key refused;"
-        echo "        integer-literal key: ${litmsg}; Str-local probe warnings:"
+        echo "FAIL    ${name} — ${fn} lost a diagnostic of its \`key: cstring\`: want exactly four"
+        echo "        'passing Str-typed' warnings, at lines $((lb - 4)) and ${lb} to $((lb + 2)), and an integer-literal key refused;"
+        echo "        integer-literal key: ${litmsg}; Str probe warnings:"
         printf '%s\n' "${warns:-(none)}" | sed 's/^/          /'
         drc=1
     fi
