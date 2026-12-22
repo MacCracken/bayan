@@ -2,6 +2,71 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.8] — 2026-12-22
+
+Repairs from a review of every bayan module that reads a document, before cyrius 6.8.1. **Pin: cyrius 6.8.0** (was
+6.7.23), a released cyrius, so nothing holds the tag back. No public name is added, renamed or removed, and no signature
+changes. Nothing here needs 6.8.0: the bundles compile without a warning on 6.7.15 too.
+
+⚠ What a program can see: PDF text shown after a `Q` is read in the right font; a hostile PDF is refused by name where it
+took seconds or minutes; `bayan_markdown_parse_buf_a` refuses a negative length.
+
+### Fixed
+
+- ⚠ **PDF: text after a `Q` was read in the font of inside the `q`..`Q`.** Extraction ignored both operators and carried the
+  last `Tf` forward, on the ground that real files write one before every run. bayan's own writer does not: after
+  `bayan_pdf_grestore` a run in a standard-14 face writes none. So `first`, then a TrueType `AB` between `gsave` and
+  `grestore`, then `third` extracted as `first` and `AB`, with an error count of 0; and a WinAnsi `é` after a MacRoman run
+  came back as `È`. `q` saves the font and `Q` puts it back now (PDF 32000-1 8.4.2), 64 deep; deeper ones are paired but not
+  saved, and a `Q` with no `q` does nothing.
+- **PDF: work a file could ask for without paying** ([ADR 0018](docs/adr/0018-a-pdf-document-owns-its-caches-and-its-budgets.md),
+  decision 4). Each of these grew with the square of the file, with an error count of 0. Times are of one text extraction:
+
+  | A file of | 1.11.7 | 1.11.8 |
+  |---|---|---|
+  | 16,000 `Do`s of XObjects whose dictionaries never close (996 KB) | 10.4 s | 0.3 s, refused by name |
+  | one glyph name of 240 KB, named 40,000 times by `/Differences` (481 KB) | 4.1 s | 12 ms |
+  | one `/Encoding` of 40,000 entries, 10,000 fonts (605 KB) | 2.0 s | 31 ms |
+  | one `/DecodeParms` of 140,000 entries, 14,000 streams (2.7 MB) | 4.8 s | 91 ms |
+  | 4,400 pages sharing a `/Contents` array of 44,000 empty streams (291 KB) | 10.3 s, 198 MB | 0.6 s, 13 MB, refused by name |
+
+  The first and the last spend the document's budget of parsed objects, and record "parsed objects exceed the per-document
+  limit" where it runs out: a page that draws XObjects says so once, and a page whose content is refused has no text. An
+  element of a `/Contents` array is one of 8,388,608 cells each time a page joins it. The other three answer as before.
+- **PDF: an entry set on a parsed `/XObject` dictionary between two extractions** (`bayan_pdf_obj_dict_set`) was read past the
+  end of what the first had kept, and could be written there; the page did not say that it draws a Form XObject. An entry
+  whose value was replaced kept the old one's answer. A file alone cannot reach this.
+- **Flat TOML: a run of quotes in an array or an inline table took time by its square.** `a = [` and 512 KB of quotes took
+  22 s in `bayan_toml_parse`, and `bayan_toml_array_parse` twice that again. Both are linear. No answer changes.
+- **Flat TOML: a dotted key under a header wrote its table's whole name on the heap before it looked for it.** 512 KB, half of
+  it one header's name and the rest `x.y=1`, took 7.8 GB and was then refused; it takes 16 MB. No answer changes: 400,000
+  random documents give the same sections, pairs and elements. A document whose tables are all different still holds
+  each one's whole name, since the flat API names a table by one string: 128 KB of those under a header of 64 KB takes
+  421 MB (858 MB before). `bayan_toml_v_parse`, the tree parser, has none of this.
+- ⚠ **`bayan_markdown_parse_buf_a` read a negative length as the empty document.** It is what a failed read hands on, and the
+  bundle's other parsers refuse it. It answers 0 now, with "negative length" in `bayan_markdown_last_error()`.
+
+### Changed
+
+- `lib/` is 6.8.0's snapshot (125 files) and `cyrius.lock` is relocked. `dist/` is regenerated. `dist/bayan.cyr` is 750,785
+  bytes (749,635) and `dist/bayan-pdf.cyr` 604,303 (599,651); each names the same stdlib leaves as before. `bayan-toml.deps`
+  lists `string` before `hashseed`, the same leaves in another order.
+- `scripts/pdfcheck.py` keeps the font over `q`..`Q` as the reader does; it had the same gap.
+- The comments on `bayan_json_v_obj_get_by_cstr` and ADR 0004 said that cyrius gives no warning for a `Str` passed as a call's
+  result, a global or a field. It has since cyrius 6.6.13.
+
+### Tests
+
+- New `tests/pdf_scaling.cyr`, run by CI on x86_64 and under qemu: the cost of text extraction on files that name one long
+  object many times. `tests/parse_scaling.cyr` gains the two rows of quotes.
+- **CI's footprint check could not fail.** It built with `CYRIUS_DCE=1`, and from cyrius 6.7.21 the dead-code pass drops the
+  tables it was there to find: a bundle that included `lib/unicode` again read 944 bytes and passed. It is built without the
+  pass now, and CI also builds a program that has to be refused.
+- `scripts/consumer-check.sh` pins the `Str` warning of every `_by_cstr` lookup for a call's result, a global and a field, where
+  it pinned a named local alone.
+- 74 assertions more: `pdf_text` 237 (190), `pdf_reader` 180 (172), `pdf_writer` 388 (385), `toml_conformance` 99 (87),
+  `markdown` 94 (90). Every fix has a row that is red on 1.11.7's source.
+
 ## [1.11.7] — 2026-12-19
 
 markdown reads Unicode 18.0.0 and strict UTF-8, as the stdlib does from cyrius 6.7.23. **Pin: cyrius 6.7.23** (was

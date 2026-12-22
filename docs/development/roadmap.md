@@ -38,6 +38,8 @@
 > for cyrius 6.7.22's fold.
 > 1.11.7 (2026-12-19) had no slot: cyrius 6.7.23 moved its tables to Unicode 18.0.0 and its decoder to strict
 > UTF-8, and markdown's copies of both followed.
+> 1.11.8 (2026-12-22) had no slot: the user's review of every folded stdlib before cyrius 6.8.1. It read both TOML
+> parsers for cost on hostile input, which closes half of the audit item below, and moved the pin to 6.8.0.
 
 ## 1.12.0 — the frozen surface
 
@@ -46,8 +48,15 @@ reference-coverage floor of 100 in CI, the benchmarks, the fuzz harnesses, and a
 
 - **The security audit, finished.** 1.11.3's ([2026-12-10](../audit/2026-12-10-audit.md)) read every
   parser of untrusted input but TOML's two, whose auditor stopped before it reported. They got a
-  conformance and refusal check instead (2.5 million documents against `tomllib`). What is left is the
-  reading the others had: cost on hostile input, memory under mutation, limits.
+  conformance and refusal check instead (2.5 million documents against `tomllib`), and at 1.11.8 the
+  reading for cost on hostile input, which found two defects in the flat parser and none in the tree.
+  What is left:
+  - memory under mutation, for the flat parser: `tests/toml.fcyr` puts the tree parser's input against a
+    PROT_NONE page and does not call the flat one (a scratch harness that did read 3 million inputs at 1.11.8
+    with no fault; it is not in the tree);
+  - a limit for the flat parser. Tables that are all different, under one long header, each hold their whole
+    name, so 128 KB of valid TOML takes 421 MB. **The user's decision**: may `bayan_toml_parse` answer 0 past a
+    budget of joined name bytes (64 MiB, say), as ADR 0018 has the PDF reader do?
 - **What that audit left open**, each with the reason in its report:
   - PDF: extract text drawn through a Form XObject. Scan the form's stream with its own `/Resources`
     (else the page's), with a depth cap, a cycle check and its bytes charged to `_PDF_MAX_CONTENT`; then
@@ -57,16 +66,15 @@ reference-coverage floor of 100 in CI, the benchmarks, the fuzz harnesses, and a
     measures what will be drawn (the flow layer does).
   - `_a` forms of the flat TOML parser, of the json, toml and cyml file readers, and of
     `bayan_json_build`. yaml, csv, cyml and the JSON stream got theirs at 1.11.3.
+- **The SAX callbacks and the Flate hooks as traits, or not. The user's decision**, and it is due before the
+  surface is frozen, since a trait handler is new public API. Both are hand-rolled fn-pointer dispatch, and
+  [ADR 0001](../adr/0001-flate-via-hooks-not-a-sankoch-dependency.md) explains why Flate is a hook. It waited for a
+  checked `dyn`, which cyrius has shipped since 6.7.8 (tried on 6.8.0 with a handler trait called twice through a
+  `dyn` parameter: no warning, the right answer).
 - **Every exported symbol documented and tested.** Then the public API is called frozen, and later
   changes follow the deprecate-then-remove path.
 - (Not bayan's work, but part of the criterion: one downstream consumer green on the frozen
   surface.)
-
-## Gated on cyrius — no slot until the gate opens
-
-- **The SAX callbacks and the Flate hooks → traits**, once cyrius ships checked `dyn`. Today both
-  are hand-rolled fn-pointer dispatch, and [ADR 0001](../adr/0001-flate-via-hooks-not-a-sankoch-dependency.md)
-  explains why Flate is a hook.
 
 ## Out of scope
 

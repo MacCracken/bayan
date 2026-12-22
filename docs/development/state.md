@@ -2,11 +2,17 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-19.
+> Last refreshed: 2026-12-22.
 
 ## Version
 
-**1.11.7** — a patch: markdown reads Unicode 18.0.0 and strict UTF-8, as the stdlib does from cyrius 6.7.23. ⚠ Answers
+**1.11.8** — a patch: the user's review of every folded stdlib before cyrius 6.8.1. ⚠ PDF extraction puts the font back
+at `Q` (text bayan's own writer shows after a `bayan_pdf_grestore` was lost or misread). Five shapes of PDF and two of flat
+TOML that took time or memory by the square of the input are linear, or refused by name (ADR 0018). The Form XObject answers
+kept on a dictionary follow it when the program changes it; ⚠ markdown refuses a negative length. CI's footprint check
+can fail again. No name added, renamed or removed. Pin **6.7.23 → 6.8.0**, a released cyrius.
+
+Before it, **1.11.7** — a patch: markdown reads Unicode 18.0.0 and strict UTF-8, as the stdlib does from cyrius 6.7.23. ⚠ Answers
 change on text that is not UTF-8, and for the letters 18.0.0 added; no name added, renamed or removed. Pin **6.7.21 →
 6.7.23**, a released cyrius.
 
@@ -353,6 +359,11 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
 
 ## Toolchain
 
+- **1.11.8 moved the pin 6.7.23 → 6.8.0**, both released. `lib/` is the 6.8.0 slot's, file for file (125 files, `deps
+  --verify`: 125 verified; the slot's `SOURCE_COMMIT` is the tag's), synced in an isolated home. The 1.11.7 sources passed
+  every `ci.yml` step on it unchanged, and `distlib --all` left `dist/` byte-identical, before any fix went in. **On 6.7.15**
+  (the oldest slot this box holds) the bundles compile without a warning and the suite fails the seven files 1.11.7 fails
+  there, with the same counts: the buffers 6.7.21's stdlib gives back, and the floats 6.7.20 reads.
 - **1.11.7 moved the pin 6.7.21 → 6.7.23**, both released. `lib/` is the 6.7.23 slot's, file for file (124 files,
   `deps --verify`: 124 verified), synced in an isolated home. `distlib --all` lists `str` earlier in six
   sidecars, the same leaves. `tests/dtoa.fcyr` calls a private stdlib function that gained a parameter.
@@ -448,7 +459,8 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
   2026-08-10, **undocumented**) → 6.5.28 (1.4.2) → 6.5.33 (1.5.0) → 6.5.36
   (1.5.3) → 6.6.0 (1.5.5) → 6.6.2 (1.5.6) → 6.6.6 (1.5.7) → 6.6.9 (1.5.8) → 6.6.11 (1.5.9)
   → 6.6.12 (1.5.10) → 6.6.18 (1.5.12) → 6.7.5 (1.5.13) → 6.7.9 (1.5.14) → 6.7.11 (1.6.0)
-  → 6.7.12 (1.6.1) → 6.7.16 (1.10.0) → 6.7.18 (1.11.2).
+  → 6.7.12 (1.6.1) → 6.7.16 (1.10.0) → 6.7.18 (1.11.2) → 6.7.20 (1.11.4) → 6.7.21 (1.11.5)
+  → 6.7.23 (1.11.7) → 6.8.0 (1.11.8).
 - **Caveat on the local snapshot — still live.** `~/.cyrius/versions/<pin>/lib`
   on a machine that also develops cyrius can carry unreleased in-flight edits at
   the same version number: at 6.5.28 its `freelist.cyr` had been edited in place
@@ -465,25 +477,25 @@ is convention rather than necessity), `pdf_flow` (1.11.2 — the flow and table 
 `markdown_entities.cyr`, and from 1.11.2 its generated Unicode tables, `markdown_unicode.cyr`,
 before it), `toml_tree` (1.11.0 — strict TOML into json's value tree; after `json.cyr`, sharing
 nothing with `toml.cyr`) and `tz` (1.11.2 — from darshini 1.8.3; references no other module).
-Re-measured from the tree 2026-12-10 (1.11.3):
+Re-measured from the tree 2026-12-22 (1.11.8):
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
-| `src/pdf.cyr` | 13454 | 168 | `bayan_pdf_*` |
+| `src/pdf.cyr` | 13548 | 168 | `bayan_pdf_*` |
 | `src/markdown.cyr` | 3460 | 27 | `bayan_markdown_*` |
-| `src/json.cyr` | 3298 | 90 | `bayan_json_*` |
-| `src/toml.cyr` | 1933 | 45 | `bayan_toml_*` |
-| `src/toml_tree.cyr` | 1303 | 11 | `bayan_toml_v_*` |
+| `src/json.cyr` | 3309 | 90 | `bayan_json_*` |
+| `src/toml.cyr` | 1958 | 45 | `bayan_toml_*` |
+| `src/toml_tree.cyr` | 1278 | 11 | `bayan_toml_v_*` |
 | `src/dtoa.cyr` | 1145 | 7 | `bayan_f64_*` / `bayan_f32_*` |
-| `src/yaml.cyr` | 1493 | 15 | `bayan_yaml_*` |
+| `src/yaml.cyr` | 1491 | 15 | `bayan_yaml_*` |
 | `src/u128.cyr` | 859 | 35 | `bayan_u128_*` / `bayan_u64_*` |
 | `src/tz.cyr` | 944 | 14 | `bayan_tz_*` |
-| `src/cyml.cyr` | 833 | 19 | `bayan_cyml_*` |
+| `src/cyml.cyr` | 834 | 19 | `bayan_cyml_*` |
 | `src/pdf_flow.cyr` | 780 | 21 | `bayan_pdf_flow_*` / `bayan_pdf_table_*` |
 | `src/bigint.cyr` | 480 | 20 | `bayan_u256_*` |
 | `src/base64.cyr` | 414 | 15 | `bayan_base64_*` / `bayan_base64url_*` |
-| `src/csv.cyr` | 271 | 6 | `bayan_csv_*` |
-| `src/markdown_unicode.cyr` | 130 | 0 | generated (`scripts/gen-md-unicode.py`): markdown's class and fold tables |
+| `src/csv.cyr` | 270 | 6 | `bayan_csv_*` |
+| `src/markdown_unicode.cyr` | 137 | 0 | generated (`scripts/gen-md-unicode.py`): markdown's class and fold tables |
 | `src/markdown_entities.cyr` | 51 | 0 | generated (`scripts/gen-md-entities.py`): the 2,125 HTML5 entities |
 
 1.11.3 grew `pdf` 11,553 → 13,454 lines (the budgets, the object-stream table, the run leaves of a
@@ -530,8 +542,8 @@ this is mutation-verified.
 
 - `src/_compat.cyr` — 155 back-compat aliases (legacy names → `bayan_*`; 1.11.2 added darshini's
   `tz_init` and `tz_offset`; yaml and the 1.5.3 toml escape helpers are new API, no aliases).
-- `dist/bayan.cyr` — **16,859**-line bundle at 1.11.7, every module but `pdf.cyr` and `pdf_flow.cyr` (ADR 0019),
-  regenerated by 6.7.23's distlib (16,855 at 1.11.6, 31,098 at 1.11.5 with them, 31,107 at 1.11.3, 27,814 at 1.11.2, 23,019 at
+- `dist/bayan.cyr` — **16,883**-line bundle at 1.11.8, every module but `pdf.cyr` and `pdf_flow.cyr` (ADR 0019),
+  regenerated by 6.8.0's distlib (16,859 at 1.11.7, 16,855 at 1.11.6, 31,098 at 1.11.5 with them, 31,107 at 1.11.3, 27,814 at 1.11.2, 23,019 at
   1.11.1, 22,475 at 1.11.0, 21,104 at 1.10.0, 21,076 at 1.9.0, 17,664 at 1.8.0, 17,459 at 1.7.1, 17,446 at 1.7.0, 17,272 at 1.6.2, 17,146 at 1.6.1, 17,117 at 1.6.0, 17,098 at 1.5.14, 17,567 at 1.5.13),
   regenerated via `cyrius distlib --all` at 1.11.0 on the 6.7.16 pin (a second run is byte-identical). This is the artifact folded into
   `cyrius/lib/bayan.cyr`, with `dist/bayan-pdf.cyr` beside it as `cyrius/lib/bayan-pdf.cyr` from cyrius
@@ -542,18 +554,18 @@ this is mutation-verified.
   sidecar. Canonical `bayan_*` names only. Every sidecar is complete:
   `scripts/consumer-check.sh` builds all 12 bundles from their declared leaves
   alone, and goes red when a needed one is deleted (checked at 1.5.7). Lines and
-  leaf counts below are measured at 1.11.7 (6.7.23's distlib); the base bundle
+  leaf counts below are measured at 1.11.8 (6.8.0's distlib); the base bundle
   declares 13 (1.5.14 added `math`, 1.11.1 `slice` and `hashseed`; 1.11.2 dropped the `unicode`
   family 1.9.0 had added, so no bundle includes a `lib/unicode` file, and CI refuses one that does).
 
   | Sublib | Lines | Stdlib leaves |
   |---|---|---|
-  | `bayan-pdf`    | 14258 | 8 (`pdf.cyr` and, from 1.11.2, `pdf_flow.cyr` — no `json.cyr`, no `dtoa.cyr`; `syscalls` joined at 1.11.3; the only bundle with either from 1.11.6) |
-  | `bayan-toml-tree` | 5765 | 13 (1.11.0; carries `dtoa.cyr` and `json.cyr`, not `toml.cyr`) |
-  | `bayan-yaml`   | 5978 | 13 (carries `json.cyr` — shared value tree / parser state) |
-  | `bayan-json`   | 4484 | 13 |
-  | `bayan-markdown` | 3666 | 5 (carries `markdown_entities.cyr` and `markdown_unicode.cyr`; no `unicode` from 1.11.2) |
-  | `bayan-toml`   | 1951 | 8 |
+  | `bayan-pdf`    | 14349 | 8 (`pdf.cyr` and, from 1.11.2, `pdf_flow.cyr` — no `json.cyr`, no `dtoa.cyr`; `syscalls` joined at 1.11.3; the only bundle with either from 1.11.6) |
+  | `bayan-toml-tree` | 5761 | 13 (1.11.0; carries `dtoa.cyr` and `json.cyr`, not `toml.cyr`) |
+  | `bayan-yaml`   | 5974 | 13 (carries `json.cyr` — shared value tree / parser state) |
+  | `bayan-json`   | 4480 | 13 |
+  | `bayan-markdown` | 3669 | 5 (carries `markdown_entities.cyr` and `markdown_unicode.cyr`; no `unicode` from 1.11.2) |
+  | `bayan-toml`   | 1976 | 8 |
   | `bayan-u128`   | 870 | 1 |
   | `bayan-tz`     | 958 | 4 (1.11.2; syscalls, alloc, string, io) |
   | `bayan-cyml`   | 850 | 6 |
@@ -567,6 +579,12 @@ this is mutation-verified.
   same kind of reason.
 
 ## Tests
+
+**1.11.8: the same 21 test files** (4,314 assertions) and **10 fuzz harnesses**, all green on 6.8.0 on x86_64 and on aarch64
+under qemu, and new `tests/pdf_scaling.cyr`: PDF text extraction on files that name one long object many times (a glyph name, an
+`/Encoding`, a `/DecodeParms`), by `tests/parse_scaling.cyr`'s method; 0.9–1.1 measured, 6.8–8.0 on 1.11.7, limit 3.0.
+Grown: `pdf_text` 190 → 237, `pdf_reader` 172 → 180, `pdf_writer` 385 → 388, `toml_conformance` 87 → 99, `markdown` 90 → 94;
+`parse_scaling` has two rows of quotes. The rest is budgets, checked by counts with the budget preset, not by time.
 
 **1.11.7: the same 21 test files** (4,240 assertions) and **10 fuzz harnesses**, all green on 6.7.23. `markdown.tcyr`
 gains 12 rows (90): strict UTF-8 in labels, emphasis and autolinks, and a letter of Unicode 18.0.0.
@@ -823,7 +841,10 @@ on aarch64 under qemu; the test files are green on x86_64 on the 6.7.9 floor too
   a REPEATED corpus at 1.11.1 (duplicate keys refuse).
 - `tests/parse_scaling.cyr` — **new at 1.11.1**, its own CI step on x86_64 and qemu-aarch64:
   yaml mapping keys, the json tree / flat / stream object keys and flat-toml dotted keys at two sizes
-  8× apart, failing above 3.0 (yaml and flat toml measured 7.1–7.7 at 1.11.0, 1.0 now).
+  8× apart, failing above 3.0 (yaml and flat toml measured 7.1–7.7 at 1.11.0, 1.0 now). 1.11.8 adds a run of
+  quotes in a flat-toml array, parsed and split (7.6–8.1 on 1.11.7, 0.9 now).
+- `tests/pdf_scaling.cyr` — **new at 1.11.8**, its own CI step on x86_64 and qemu-aarch64; see 1.11.8's entry
+  at the head of this section.
 - `tests/json_slice_trap.cyr` — **new at 1.11.1**, its own CI step: each mode reads past the input
   through one of json's readers and must trap (exit 134, "slice bounds violation").
 - `tests/markdown.fcyr` — **new at 1.9.0**: 25,028 parses a run of generated, edited, edge
@@ -877,10 +898,10 @@ parallel jobs** (it was one 32-step job), each installing the pin through
 |---|---|
 | `toolchain` | version consistency · `cyrius.lock` verifies · `cyrius deps` changes nothing · `lib/` == the pinned snapshot |
 | `static` | format · lint · include audit · nothing reaches the vendored fold (1.6.1) · pdf naming hazards · no `*_by` base beside a typed lookup (every one from 1.11.0) · typed public names: constants `const`, predicates `: bool` (1.10.0) · mulmod and divmod arch arms (divmod 1.6.2) |
-| `x86_64` | build · smoke 42 · suite · fuzz, plain and under allocator poison (1.11.3) · bench · `coverage --min 100` · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · markdown's Unicode tables against `lib/unicode` (1.11.2) |
-| `aarch64` | cross-built, run under qemu: build + smoke · suite · all fuzz harnesses · bench · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · the Unicode tables (1.11.2) · pdf output byte-identical to x86_64's · the full bundle and `bayan-pdf` side by side (1.11.6) |
+| `x86_64` | build · smoke 42 · suite · fuzz, plain and under allocator poison (1.11.3) · bench · `coverage --min 100` · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · pdf text extraction cost (1.11.8) · markdown's Unicode tables against `lib/unicode` (1.11.2) |
+| `aarch64` | cross-built, run under qemu: build + smoke · suite · all fuzz harnesses · bench · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · pdf text extraction cost (1.11.8) · the Unicode tables (1.11.2) · pdf output byte-identical to x86_64's · the full bundle and `bayan-pdf` side by side (1.11.6) |
 | `oracles` | pdf writer through `pdfcheck.py` · pdfcheck's text against bayan's reader's (1.11.2) · the test fonts regenerate (1.11.2) · fixture polarity · font metrics (+ regeneration where groff exists) · the PDF glyph-name table (1.11.3) · numeric (u256 from 1.11.3), TOML, CSV (1.7.0), YAML (1.8.0), markdown (1.9.0), TOML tree (1.11.0) and fmtf (1.11.2, cargo) vectors regenerate · the markdown entity (1.9.0) and Unicode (1.11.2) tables regenerate · tz against GNU date and zdump (1.11.2) |
-| `dist` | `distlib --check` · regeneration changes nothing · consumer-check, each bundle from its sidecar alone (1.11.3), incl. the deprecation gate · the full bundle and `bayan-pdf` share no name and run side by side (1.11.6) · the raw include · no bundle includes `lib/unicode`, and a JSON-only program's writable segment stays under 128 KiB (1.11.2) |
+| `dist` | `distlib --check` · regeneration changes nothing · consumer-check, each bundle from its sidecar alone (1.11.3), incl. the deprecation gate · the full bundle and `bayan-pdf` share no name and run side by side (1.11.6) · the raw include · no bundle includes `lib/unicode`, and a JSON-only program's writable segment stays under 128 KiB (1.11.2; built without `CYRIUS_DCE=1`, and beside one that must fail, from 1.11.8) |
 
 Only `toolchain` runs `cyrius deps`; the other jobs build the committed `lib/`,
 which `toolchain` proves resolving would not change. Every build/test/fuzz/bench
@@ -962,7 +983,7 @@ The 1.5.0 gate lessons still hold and generalise:
 ## Known gaps
 
 Each open gap below that is bayan's to close has a slot in [`roadmap.md`](roadmap.md), cited there
-by number. Gap 12 is not: the fix is a `cycc_cx` in cyrius's release tarball.
+by number. Gap 12 is not: what is left of it is the guest heap of cyrius's `cxvm`.
 
 1. ~~**The TOML parser is a documented SUBSET, and seven structural gaps
    degrade silently.**~~ **Fixed in 1.5.4** — all seven.
@@ -1101,11 +1122,12 @@ by number. Gap 12 is not: the fix is a `cycc_cx` in cyrius's release tarball.
    x86 included, and cx divides bit by bit. On x86, mulmod with a modulus ≥ 2^63 takes the
    hardware-divide wide path at ~13× a plain call; the speed gate's 50× limit does not see that
    path.
-12. **CI cannot compile cx** — possibly no longer: the **6.7.12** release tarball, installed at
+12. **CI has no cx track**, and could have a partial one. The **6.7.12** release tarball, installed at
    1.6.1 through `install.sh` (checksum and Ed25519 signature verified), ships `bin/cycc_cx`, and
-   so does 6.7.16's (installed the same way at 1.10.0).
-   Unexplored: whether a cx build of bayan's suite runs under its `cxvm`, and so whether CI can
-   gain a cx track. Until 6.7.12 the release tarball shipped `cxvm` but no `cycc_cx`,
+   so does 6.7.16's (installed the same way at 1.10.0). Measured at 1.11.8 with the local 6.8.0 slot:
+   `cyrius build --target=cx` compiles the suite's files, and `cxvm < file` passes `base64_alloc` (51 of
+   51) and `json_serde` (200 of 200); `toml_conformance` and `json_hardening` end in "cx heap exhausted"
+   at 6.5 MB, and a row that needs `mprotect` gets ENOSYS. The rest were not run. Until 6.7.12 the release tarball shipped `cxvm` but no `cycc_cx`,
    so the cx arm of `bayan_u64_mulmod` is checked only structurally
    (`scripts/check-arch-arms.py`); the 1.5.10 cx measurements (1.5.9: 67/335
    mulmod and 209/302 powmod oracle rows wrong; 1.5.10: 0) used a local
@@ -1142,7 +1164,8 @@ by number. Gap 12 is not: the fix is a `cycc_cx` in cyrius's release tarball.
 
 - `scripts/consumer-check.sh` — compiles a throwaway consumer against every
   `dist/` bundle from exactly the leaves its `.deps` sidecar declares. Since
-  1.5.10 it is also the deprecation gate (the DEPRECATED and TYPED_CSTR blocks).
+  1.5.10 it is also the deprecation gate (the DEPRECATED and TYPED_CSTR blocks; from 1.11.8 the second pins the
+  warning for a call's result, a global and a field, not a named local alone).
   From 1.9.0 a family leaf (a directory, `unicode` until 1.11.2) brings its files, in the order
   distlib's `# Requires` block lists them; no sidecar names one from 1.11.2.
 - `scripts/bundle-split.sh` — **new at 1.11.6** (ADR 0019). No bundle but `bayan-pdf` declares a PDF
@@ -1230,11 +1253,12 @@ No sibling `[deps.NAME]` entries. Since 1.5.10 there is a `cyrius.lock` anyway:
 cyrius ≥ 6.6.9 locks every vendored stdlib file of a stdlib-only project (111
 entries). CI verifies it before resolving.
 
-18. **TOML has not had the audit.** The 1.11.3 audit's TOML auditor stopped before it reported. Both
+18. **TOML has had half of the audit.** The 1.11.3 audit's TOML auditor stopped before it reported. Both
    parsers had a conformance check (2,523,223 documents against `tomllib`, no disagreement in the tree)
-   and a sweep of refused allocations, which found and fixed ten defects; nobody has read them for cost
-   on hostile input or memory under mutation beyond `tests/toml.fcyr` and `tests/toml_scaling.cyr`.
-   Roadmap 1.12.0, first item.
+   and a sweep of refused allocations, which found and fixed ten defects. **1.11.8 read both for cost on
+   hostile input**: two defects in the flat parser, fixed, none in the tree. Left: a guard-page fuzz of the
+   flat parser in the tree, and a limit on the names it joins (distinct tables under one long header: 421 MB
+   from 128 KB). Roadmap 1.12.0, first item.
 19. **Text drawn through a PDF Form XObject is not extracted** (1.11.3: the page now says so). Roadmap.
 20. **A PDF document cannot be given back on an allocator that frees.** The reader asks for an arena;
    `bayan_pdf_free` is on the roadmap.
@@ -1242,7 +1266,7 @@ entries). CI verifies it before resolving.
 ## Consumers
 
 - **cyrius** — folds `dist/bayan.cyr` → `lib/bayan.cyr`, and from 6.7.22 `dist/bayan-pdf.cyr` →
-  `lib/bayan-pdf.cyr`. The 6.7.23 snapshot carries **1.11.6**. Any consumer of `bayan_u256_mulmod` should recompute what it made
+  `lib/bayan-pdf.cyr`. The 6.8.0 snapshot carries **1.11.7**. Any consumer of `bayan_u256_mulmod` should recompute what it made
   with an earlier one. (At 1.10.0 no other file in 6.7.16's `lib/` declared any of the
   99 constant names, as the roadmap asked.)
 - **prakash** (optics; filed the 1.5.7 issue). ⚠ **Action on re-pin:**
@@ -1273,6 +1297,7 @@ entries). CI verifies it before resolving.
 
 ## Next
 
-[`roadmap.md`](roadmap.md) holds the sequence. **1.12.0** comes next: the audit's reading of the two TOML
-parsers, what the 1.11.3 audit left open, and every exported symbol documented and tested, after which
-the surface is frozen.
+[`roadmap.md`](roadmap.md) holds the sequence. **1.12.0** comes next: what is left of the TOML
+audit, what the 1.11.3 audit left open, and every exported symbol documented and tested, after which
+the surface is frozen. Two of its items wait on the user: a limit on the flat TOML parser's joined names, and whether
+the SAX and Flate callbacks become traits.

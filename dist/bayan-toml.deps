@@ -3,8 +3,8 @@
 str
 alloc
 vec
-hashseed
 string
+hashseed
 io
 result
 syscalls
