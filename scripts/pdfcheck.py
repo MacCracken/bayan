@@ -748,6 +748,7 @@ class Pdf:
         fonts = self.resolve(res.get("Font")) if isinstance(res, dict) else None
         decoders = {}
         dec = lambda raw: raw.decode("latin-1")
+        saved = []      # the font each open q saved (PDF 32000-1 8.4.2; bayan 1.11.8)
         out = []
         lx = Lexer(content, 0)
         stack = []
@@ -799,6 +800,10 @@ class Pdf:
                         break
             elif op in (b"Td", b"TD", b"T*", b"ET"):
                 out.append("\n")
+            elif op == b"q":
+                saved.append(dec)
+            elif op == b"Q" and saved:
+                dec = saved.pop()
             stack.clear()
         text = "".join(out)
         text = re.sub(r"\n{3,}", "\n\n", text)

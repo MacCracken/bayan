@@ -892,6 +892,22 @@ assert_eq(str_contains_cstr(rfc, "(A) Tj"), 0, "font: and writes no WinAnsi byte
 var rfb = bayan_pdf_to_bytes(rf);
 assert_eq(str_eq_cstr(bayan_pdf_extract_text(bayan_pdf_parse(rfb)), "AB\n\nBA\n\ndeep\n\nA"), 1,
   "font: the page reads back");
+# A standard-14 face shown after the Q writes no Tf of its own, so the reader has to put it back too
+# (1.11.8: it read the run in the TrueType font of inside the q, where its bytes are no codes, and
+# `third` was gone with no error).
+var rs = bayan_pdf_new();
+var rsp = pw_page(rs);
+bayan_pdf_text_at(rsp, PDF_FONT_HELVETICA, 12000, 72000, 700000, str_from("first"));
+bayan_pdf_gsave(rsp);
+bayan_pdf_text_at(rsp, SANS, 12000, 72000, 680000, str_from("AB"));
+bayan_pdf_grestore(rsp);
+bayan_pdf_text_begin(rsp);
+bayan_pdf_text_pos(rsp, 72000, 660000);
+assert_eq(bayan_pdf_text_show(rsp, str_from("third")), 0, "font: Helvetica after the Q, with no text_font");
+bayan_pdf_text_end(rsp);
+var rsd = bayan_pdf_parse(bayan_pdf_to_bytes(rs));
+assert_eq(str_eq_cstr(bayan_pdf_extract_text(rsd), "first\n\nAB\n\nthird"), 1, "font: reads back in Helvetica");
+assert_eq(bayan_pdf_doc_error_count(rsd), 0, "font: (nothing to report)");
 # A font selected only inside q..Q is gone after it.
 var gf = bayan_pdf_new();
 var gfp = pw_page(gf);

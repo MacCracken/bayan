@@ -10994,12 +10994,16 @@ fn _pdfu_form_dict(ps): i64 {
 # different variable name, reachable the moment two threads extract from one
 # document.
 #
-# The font deliberately does NOT reset at `BT` or unwind at `Q`. PDF says text
-# state survives BT/ET and that `q`/`Q` save and restore it, so a fully correct
-# model needs a graphics-state stack; what real content streams do is emit `Tf`
-# before every run that needs one. Carrying the last `Tf` forward is right for
-# those and no worse than the alternative for the rest — and the alternative,
-# resetting to "no font", would silently re-Latin-1 a Type0 run.
+# The font does not reset at `BT`: text state survives BT and ET. `q` saves it and
+# `Q` puts it back (PDF 32000-1 8.4.2; 1.11.8). Through 1.11.7 a `Q` was ignored, on
+# the ground that real content streams emit a `Tf` before every run that needs one.
+# bayan's own do not: after bayan_pdf_grestore a run in a standard-14 face writes
+# none, and it was read in the font of inside the q: gone when that was a TrueType
+# font, other letters when it was another encoding, and no error either way.
+#
+# _PDF_Q_MAX saved fonts are kept. A `q` past them is counted, not saved, so every
+# `Q` still ends its own; the font inside the 65th is then the one in force after it,
+# as all of them were. PDF's own limit is 28. A `Q` with no `q` does nothing.
 #
 # NO `N G R` LOOKAHEAD. Content streams contain no indirect references, and
 # running the reference probe here would try to read an `R` out of the middle
@@ -11029,9 +11033,12 @@ fn _pdfu_form_dict(ps): i64 {
 # Returns 0, 1 when the document's text is spent (recorded; the page's text so
 # far stands), or 0 - 1 on OOM, which the caller records: text with a hole in it
 # is not an answer, so a refused allocation ends the extraction.
+const _PDF_Q_MAX = 64;
 fn _pdfu_scan_a(a, s, doc, ps, sb, res): i64 {
     var ops: i64[_PDF_OPS_MAX + 1];
     store64(&ops, 0);
+    var saved: i64[_PDF_Q_MAX];
+    var depth = 0;                      # q's open
     var fdict = _pdfu_lookup(doc, res, "Font", 4);
     var formed = 0;
     var kw16[16];
@@ -11154,7 +11161,15 @@ fn _pdfu_scan_a(a, s, doc, ps, sb, res): i64 {
             # ' and " both show a run on a NEW line. " takes `aw ac string "` —
             # the string is not necessarily the only operand, merely the last
             # one that is bytes.
-            if (load8(kp) == 39 || load8(kp) == 34) {
+            if (load8(kp) == 113) {
+                if (depth < _PDF_Q_MAX) { store64(&saved + depth * 8, fmap); }
+                depth = depth + 1;
+            } elif (load8(kp) == 81) {
+                if (depth > 0) {
+                    depth = depth - 1;
+                    if (depth < _PDF_Q_MAX) { fmap = load64(&saved + depth * 8); }
+                }
+            } elif (load8(kp) == 39 || load8(kp) == 34) {
                 var e = _pdfc_last(&ops, PTAG_STR);
                 if (e != 0) {
                     rc = _pdfu_put_cp(a, sb, 10);

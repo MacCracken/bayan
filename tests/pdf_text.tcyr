@@ -711,6 +711,38 @@ while (dk < 2) {
 }
 
 # ============================================================================
+test_group("fonts: q saves the font and Q puts it back (PDF 32000-1 8.4.2; 1.11.8)");
+# Code 0xE9 is é in F1's WinAnsi, È in F2's MacRoman and Ø in F3's Standard, so each run says which font read it.
+fn sq_is(content: cstring, want: cstring): i64 {
+    pt_page("/Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R >>", str_from(content));
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>");
+    pt_one("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /StandardEncoding >>");
+    pt_close();
+    var d = pt_parse();
+    if (str_eq_cstr(bayan_pdf_extract_text(d), want) == 0) { return 0; }
+    return bayan_pdf_doc_error_count(d) == 0;
+}
+assert_eq(sq_is("/F1 9 Tf (\\351) Tj q /F2 9 Tf (\\351) Tj Q (\\351) Tj", "éÈé"), 1, "q: the outer font is back after the Q");
+assert_eq(sq_is("/F1 9 Tf q /F2 9 Tf q /F3 9 Tf (\\351) Tj Q (\\351) Tj Q (\\351) Tj", "ØÈé"), 1, "q: each level its own");
+assert_eq(sq_is("/F2 9 Tf q (\\351) Tj Q (\\351) Tj", "ÈÈ"), 1, "q: and the font of before it goes on inside");
+assert_eq(sq_is("q /F2 9 Tf (\\351) Tj Q (\\351) Tj", "Èé"), 1, "q: with none before it, none after: read as WinAnsi");
+assert_eq(sq_is("/F2 9 Tf Q (\\351) Tj Q q /F1 9 Tf Q (\\351) Tj", "ÈÈ"), 1, "q: a Q with no q changes nothing");
+assert_eq(sq_is("BT /F1 9 Tf q /F2 9 Tf ET BT Q (\\351) Tj ET", "é"), 1, "q: BT and ET have no part in it");
+# A page may open more than the 64 the scan keeps; those past them are counted, so the Qs still pair.
+fn sq_deep(n): i64 {
+    var sb = str_builder_new();
+    var i = 0;
+    str_builder_add_cstr(sb, "/F1 9 Tf ");
+    while (i < n) { str_builder_add_cstr(sb, "q "); i = i + 1; }
+    str_builder_add_cstr(sb, "/F2 9 Tf (\\351) Tj ");
+    while (i > 0) { str_builder_add_cstr(sb, "Q "); i = i - 1; }
+    str_builder_add_cstr(sb, "(\\351) Tj Q (\\351) Tj");
+    return sq_is(str_cstr(str_builder_build(sb)), "Èéé");
+}
+assert_eq(sq_deep(63) + sq_deep(64) + sq_deep(65) + sq_deep(5000), 4, "q: 63, 64, 65 and 5,000 deep");
+
+# ============================================================================
 test_group("Form XObjects: text in one is not read, and the page says so");
 var fo_im = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray";
 pt_page("/XObject << /Fm0 5 0 R /Im0 6 0 R >>", str_from("q /Im0 Do Q BT (page) Tj ET q /Fm0 Do Q q /Fm0 Do Q"));

@@ -187,6 +187,19 @@ fn main(): i64 {
     bayan_pdf_table_end(t);
     if (bayan_pdf_flow_finish(fl) != 0) { return die(doc, "the flow refused a line"); }
 
+    # --- a font selected inside q..Q: after the Q the writer shows in the one of before it and writes no
+    # Tf, so both readers have to put it back (1.11.8) ---
+    var pq = bayan_pdf_add_page(doc, w, h);
+    if (pq == 0) { return die(doc, "add_page q"); }
+    bayan_pdf_text_at(pq, PDF_FONT_HELVETICA, 11000, LEFT, 780000, str_from("Helvetica: é"));
+    bayan_pdf_gsave(pq);
+    bayan_pdf_text_at(pq, sans, 11000, LEFT, 760000, str_from("in q: Привет"));
+    bayan_pdf_grestore(pq);
+    bayan_pdf_text_begin(pq);
+    bayan_pdf_text_pos(pq, LEFT, 740000);
+    if (bayan_pdf_text_show(pq, str_from("after Q: Helvetica again, é")) != 0) { return die(doc, "show after Q"); }
+    bayan_pdf_text_end(pq);
+
     # --- serialise ---
     var r = bayan_pdf_write_file(doc, out);
     if (r != 0) { return die(doc, "write_file"); }
