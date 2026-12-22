@@ -10802,7 +10802,8 @@ fn _pdfc_last(ops, tag): i64 {
 }
 
 # 1 when the `Do` operand names a Form XObject of the page's /Resources. The answer
-# is kept on the /XObject dictionary, an entry at a time.
+# is kept on the /XObject dictionary, an entry at a time. 0 - 1 when the document has
+# no cells left to find out with: the page says so and asks no more (1.11.8).
 fn _pdfu_is_form(doc, res, ops): i64 {
     var nm = _pdfc_last(ops, PTAG_NAME);
     if (nm == 0) { return 0; }
@@ -10820,7 +10821,11 @@ fn _pdfu_is_form(doc, res, ops): i64 {
         if (memo == 0) { free_via(_pdfe_alloc_of(doc), w); return 0; }
     }
     var slot = load64(memo + 8) + i * 8;
-    if (load64(slot) == 0) { store64(slot, 1 + _pdfu_form_at(doc, load64(vec_get(load64(xd + 8), i) + 8))); }
+    if (load64(slot) == 0) {
+        var form = _pdfu_form_at(doc, load64(vec_get(load64(xd + 8), i) + 8));
+        if (form < 0) { return form; }
+        store64(slot, 1 + form);
+    }
     return load64(slot) - 1;
 }
 
@@ -10832,9 +10837,13 @@ fn _pdfu_is_form(doc, res, ops): i64 {
 # of the time spent on a paper full of figures, and one damaged image put an error
 # on a page whose text was whole. So this looks for the key /Subtype at the top of
 # the dictionary and for /Form after it. A name spelled with #xx escapes is not
-# recognised, which costs a warning and no text. The bytes walked are charged to the
-# document's cells like any scan. An object in an object stream is never a stream
-# (PDF 32000-1 7.5.7), so it is no XObject.
+# recognised, which costs a warning and no text. An object in an object stream is never
+# a stream (PDF 32000-1 7.5.7), so it is no XObject.
+#
+# The bytes walked are charged to the document's cells like any scan, and no more are
+# walked than the cells left pay for: 0 - 1 when they ran out first (1.11.8). No value is
+# parsed here to refuse at, so the charge alone bounded nothing: 32,000 entries whose
+# dictionaries never close, each walked to the end of a 2 MB file, took 53 s.
 fn _pdfu_form_at(doc, r): i64 {
     if (_pdfo_tag(r) != PTAG_REF) { return 0; }
     var num = load64(r + 8);
@@ -10845,21 +10854,37 @@ fn _pdfu_form_at(doc, r): i64 {
     var src = load64(doc + 80);
     var off = load64(e + 8);
     if (off < 0 || off >= str_len(src)) { return 0; }
+    var end = str_len(src);
+    var room = (_PDF_MAX_CELLS - load64(doc + 240)) * 32;
+    var cut = 0;
+    if (room < end - off) { end = off + room; cut = 1; }
     var ps[_PDF_STATE_SIZE];
-    _pdfe_state_init(&ps, str_data(src), str_len(src), 0);
+    _pdfe_state_init(&ps, str_data(src), end, 0);
     store64(&ps + 48, doc);
     store64(&ps + 16, off);
+    var form = _pdfu_form_obj(&ps);
+    # Within a token of the cut, the longest being `/Subtype`, the answer was in what was not read.
+    if (form == 0 && cut == 1 && load64(&ps + 16) + 8 > end) {
+        store64(doc + 240, _PDF_MAX_CELLS);
+        return 0 - 1;
+    }
+    return form;
+}
+
+# The object the cursor is at, header first: 1 when it is a Form XObject. The cursor ends
+# where the reading did, and what the walk read is charged.
+fn _pdfu_form_obj(ps): i64 {
     var o8[8];
-    _pdfl_skip_ws(&ps);
-    if (_pdfl_probe_unsigned(&ps, &o8) == 0) { return 0; }
-    _pdfl_skip_ws(&ps);
-    if (_pdfl_probe_unsigned(&ps, &o8) == 0) { return 0; }
-    _pdfl_skip_ws(&ps);
-    if (_pdfl_at(&ps, "obj", 3) == 0) { return 0; }
-    store64(&ps + 16, load64(&ps + 16) + 3);
-    var from = load64(&ps + 16);
-    var form = _pdfu_form_dict(&ps);
-    _pdfl_charge_scan(&ps, load64(&ps + 16) - from);
+    _pdfl_skip_ws(ps);
+    if (_pdfl_probe_unsigned(ps, &o8) == 0) { return 0; }
+    _pdfl_skip_ws(ps);
+    if (_pdfl_probe_unsigned(ps, &o8) == 0) { return 0; }
+    _pdfl_skip_ws(ps);
+    if (_pdfl_at(ps, "obj", 3) == 0) { return 0; }
+    store64(ps + 16, load64(ps + 16) + 3);
+    var from = load64(ps + 16);
+    var form = _pdfu_form_dict(ps);
+    _pdfl_charge_scan(ps, load64(ps + 16) - from);
     return form;
 }
 
@@ -11080,6 +11105,8 @@ fn _pdfu_scan_a(a, s, doc, ps, sb, res): i64 {
                     formed = _pdfu_is_form(doc, res, &ops);
                     if (formed == 1) {
                         _pdfe_doc_warn(doc, "page draws a Form XObject (Do); text inside it is not extracted");
+                    } elif (formed < 0) {
+                        _pdfe_doc_err(doc, "parsed objects exceed the per-document limit", pos);
                     }
                 }
             } elif (memeq(kp, "BI", 2) == 1) {
