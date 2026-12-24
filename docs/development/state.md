@@ -964,7 +964,8 @@ Properties worth remembering when editing it:
 Every gate is in the job table above. Two are the deprecation gate inside
 consumer-check (exact warnings and advice at a caller, none from a bundle, no
 reference to a deprecated name in `src/` or `dist/`, `_by_cstr`'s own
-diagnostics) and the arch-arm check, which is the only gate that sees the cx arm.
+diagnostics) and the arch-arm check, which is the only gate that sees the cx and
+riscv64 arms, and the f64 table's fence.
 
 The 1.5.0 gate lessons still hold and generalise:
 
@@ -983,7 +984,7 @@ The 1.5.0 gate lessons still hold and generalise:
 ## Known gaps
 
 Each open gap below that is bayan's to close has a slot in [`roadmap.md`](roadmap.md), cited there
-by number. Gap 12 is not: what is left of it is the guest heap of cyrius's `cxvm`.
+by number. Gap 12's cx track is not: what is left of it is the guest heap of cyrius's `cxvm`.
 
 1. ~~**The TOML parser is a documented SUBSET, and seven structural gaps
    degrade silently.**~~ **Fixed in 1.5.4** — all seven.
@@ -1119,9 +1120,10 @@ by number. Gap 12 is not: what is left of it is the guest heap of cyrius's `cxvm
    7.3–7.9× a plain division under qemu, gated by `tests/mulmod_speed.cyr`'s new rows. (It was
    the 2026-09-30 mulmod issue's "third route", not taken at 1.5.10, when no aarch64 mulmod path
    reached it any more.) What stays: a divisor of 2^64 or more is shift-subtract on every target,
-   x86 included, and cx divides bit by bit. On x86, mulmod with a modulus ≥ 2^63 takes the
-   hardware-divide wide path at ~13× a plain call; the speed gate's 50× limit does not see that
-   path.
+   x86 included, and riscv64 and cx divide bit by bit (riscv64: 473–513× a plain call on an
+   Orange Pi RV2, 1.11.9; a hardware block is in the roadmap). On x86, mulmod with a modulus ≥ 2^63
+   takes the hardware-divide wide path at ~13× a plain call; the speed gate's 50× limit does not
+   see that path.
 12. **CI has no cx track**, and could have a partial one. The **6.7.12** release tarball, installed at
    1.6.1 through `install.sh` (checksum and Ed25519 signature verified), ships `bin/cycc_cx`, and
    so does 6.7.16's (installed the same way at 1.10.0). Measured at 1.11.8 with the local 6.8.0 slot:
@@ -1131,7 +1133,8 @@ by number. Gap 12 is not: what is left of it is the guest heap of cyrius's `cxvm
    so the cx arm of `bayan_u64_mulmod` is checked only structurally
    (`scripts/check-arch-arms.py`); the 1.5.10 cx measurements (1.5.9: 67/335
    mulmod and 209/302 powmod oracle rows wrong; 1.5.10: 0) used a local
-   install's `cycc_cx`.
+   install's `cycc_cx`. **There is no riscv64 job either**: 6.8.1's archive has no riscv64
+   compiler (roadmap).
 13. ~~**`src/u128.cyr`'s comment above `_u128_lshr64` says cyrius `>>` sign-extends.**~~
    **Fixed in 1.6.1**: re-measured logical on 6.7.12 (x86_64, aarch64, cx), and the comment says so
    and why the mask stays. The history:
@@ -1251,7 +1254,7 @@ naming exactly its sidecar's leaves, so a consumer includes the bundle alone; `a
 
 No sibling `[deps.NAME]` entries. Since 1.5.10 there is a `cyrius.lock` anyway:
 cyrius ≥ 6.6.9 locks every vendored stdlib file of a stdlib-only project (111
-entries). CI verifies it before resolving.
+entries then, 126 at 1.11.9). CI verifies it before resolving.
 
 18. **TOML has had half of the audit.** The 1.11.3 audit's TOML auditor stopped before it reported. Both
    parsers had a conformance check (2,523,223 documents against `tomllib`, no disagreement in the tree)

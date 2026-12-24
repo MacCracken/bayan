@@ -40,6 +40,23 @@
 > UTF-8, and markdown's copies of both followed.
 > 1.11.8 (2026-12-22) had no slot: the user's review of every folded stdlib before cyrius 6.8.1. It read both TOML
 > parsers for cost on hostile input, which closes half of the audit item below, and moved the pin to 6.8.0.
+> 1.11.9 (2026-12-23) had no slot: cyrius 6.8.2's work on riscv64. It gave the f64 table's readers their fence there, said what
+> divides in `src/u128.cyr`, and moved the pin to 6.8.1. What it left for riscv64 is the next section.
+
+## riscv64 — at the first cyrius pin that can build bayan for it
+
+cyrius 6.8.1 has a riscv64 backend, but its archive has no riscv64 compiler, and the backend cannot compile bayan's 128-bit and
+float code yet. cyrius 6.8.2 is to bring both. With 1.11.9, a trial build of that backend passes the 20 test files and the 10
+fuzz harnesses under qemu, and the test files on an Orange Pi RV2.
+
+- **A riscv64 job in CI**: the aarch64 job's steps, cross-built and run under qemu. Done when it is green and `release.yml`
+  waits for it. Its division-cost step (`tests/mulmod_speed.cyr`) comes with the next item: it is red there until then.
+- **A hardware division for riscv64.** `bayan_u128_divmod` by a divisor below 2^64 and `bayan_u64_mulmod` divide bit by bit
+  there. The answers are right, and a call costs 473 to 513 times a plain `(a * b) % m` on that board (613 to 686 under qemu), as
+  aarch64's did through 1.5.9 and 1.6.1. riscv64 has `divu`, `remu` and `mulhu`; RV64GC has no instruction that counts leading
+  zeros, which aarch64's block starts with, so the block is that one (Knuth's Algorithm D in two 32-bit digits) with the shift
+  found another way. Done when `tests/mulmod_speed.cyr` is under its limit of 50 on riscv64, the u128 vectors and
+  `tests/u128_fastpath.tcyr` pass there, and `scripts/check-arch-arms.py` wants an asm block on riscv64.
 
 ## 1.12.0 — the frozen surface
 
