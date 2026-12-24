@@ -52,6 +52,7 @@ include "lib/slice.cyr"
 #ifndef CYRIUS_TARGET_WIN
 #ifndef CYRIUS_TARGET_MACOS
 include "lib/process.cyr"
+include "lib/freelist.cyr"   # fork_safe (async_timeout)
 # A park's deadline (async_wait_fd_ms) is read on chrono's monotonic clock. CHANGELOG [6.7.21]
 include "lib/chrono.cyr"
 #endif
@@ -1303,21 +1304,8 @@ fn _async_process_end(rt, pctx): i64 {
     store64(ctx + _AK_WAITED, 0);
     store64(ctx + _AK_RT, rt);
     store64(ctx + _AK_PARKED, 0);
-    _proc_kill_begin(ctx, pid, 0);
-    # The /proc snapshot lives in process.cyr's one shared buffer, which the next snapshot —
-    # any process verb another task runs during the grace — overwrites. Keep a copy.
-    var n = load64(ctx + 24);                     # the kill state's own n @24 / snap @32
-    var kt = 0;
-    if (n > 0) {
-        var cp = alloc_via(a, n * 8);
-        if (cp != 0) {
-            memcpy(cp, load64(ctx + 32), n * 8);
-            store64(ctx + 32, cp);
-            kt = async_spawn(rt, &_async_kill_task, ctx);
-        }
-    } else {
-        kt = async_spawn(rt, &_async_kill_task, ctx);
-    }
+    _proc_kill_begin(ctx, pid, 0);                # its /proc snapshot is this kill's own (6.8.1)
+    var kt = async_spawn(rt, &_async_kill_task, ctx);
     if (kt == 0) {
         _proc_kill_wait(ctx, ctx + _AK_STATUS, 0);   # no task: finish it here, blocking
         _async_kill_close(ctx);
@@ -1333,6 +1321,9 @@ fn _async_process_end(rt, pctx): i64 {
 # combinator). 6.6.11: the kill moved into async_with_timeout's retire of the handle (a kill
 # task, no longer a blocking proc_kill_tree here), which is also what ends the child of a
 # plain async_with_timeout on an async_spawn_process handle. CHANGELOG [6.6.11]
+# On Linux the child stays in the caller's process group, so it keeps the terminal (Ctrl-C, /dev/tty). What
+# it starts while the TERM is ending it, and leaves behind by exiting first, is then not found and lives on;
+# under lib/process.cyr's time limit (proc_set_timeout_ms) a command leads its own group and that is ended too.
 fn async_run_process(rt, path, argv, envp, ms): i64 {
     var h = async_spawn_process(rt, path, argv, envp);
     if (h == 0) { return 0 - 1; }
@@ -1422,7 +1413,8 @@ fn async_timeout(fp, arg, ms): i64 {
     if (sys_pipe(&pipefd) < 0) { return 0 - 1; }      # no fd was made: close none
     var rfd = load32(&pipefd);
     var wfd = load32(&pipefd + 4);
-    var pid = sys_fork();
+    # fork_safe: the body may allocate, and another thread may hold an allocator lock now. CHANGELOG [6.8.1]
+    var pid = fork_safe();
     if (pid < 0) {
         syscall(SYS_CLOSE, rfd);
         syscall(SYS_CLOSE, wfd);
