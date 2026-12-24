@@ -826,7 +826,7 @@ fn bayan_u64_mulmod(a, b, m): i64 {
     # this arm was `#ifdef CYRIUS_ARCH_AARCH64`, so on cx neither arm compiled
     # and every call with a, b and m below 2^63 returned the 0 `result` starts
     # at: mulmod(3, 5, 7) said 0, and so did every powmod with 1 < m < 2^63
-    # and exp > 0 (cxvm, cyrius 6.6.12). CI cannot build cx, so
+    # and exp > 0 (cxvm, cyrius 6.6.12). CI never builds cx, so
     # scripts/check-arch-arms.py checks that this arm is still here.
     result = _u64_mulmod_wide(a, b, m);
     #endif

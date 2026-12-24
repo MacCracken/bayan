@@ -3,8 +3,8 @@
 a target that defines no CYRIUS_ARCH_* macro at all.
 
 WHY THIS EXISTS. CI compiles x86_64 and aarch64. The cx bytecode backend
-predefines CYRIUS_TARGET_CX and no CYRIUS_ARCH_* macro, and its compiler is not
-in the release toolchain CI installs, so no test ever compiles what cx
+predefines CYRIUS_TARGET_CX and no CYRIUS_ARCH_* macro, and CI has no job for it
+(docs/development/state.md, known gap 12), so no test ever compiles what cx
 compiles. Through 1.5.9 bayan_u64_mulmod had an `#ifdef CYRIUS_ARCH_X86` arm,
 an `#ifdef CYRIUS_ARCH_AARCH64` arm and nothing else. On cx neither arm
 compiled, and every call with a, b and m below 2^63 returned the 0 that

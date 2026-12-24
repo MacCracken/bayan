@@ -241,7 +241,7 @@ moves the pin to cyrius 6.6.12:
   (`{"a":"b":2}` gave a = `b`; `{"GBP":0.7:9}` gave GBP = 0.7), and fixing mulmod surfaced two
   wrong answers nobody had reported. A tested patch is evidence, not a verdict.
 - **A target CI cannot build needs a structural gate.** The cx arm of mulmod was dead on both CI
-  targets, and the release toolchain ships no `cycc_cx`, so no test could see it.
+  targets, and the release toolchain of the time had no `cycc_cx`, so no test could see it.
   `scripts/check-arch-arms.py` applies the conditionals as each target would instead — and it is
   red on 1.5.9 twice over (cx has no arm; aarch64 has no hardware arm).
 
@@ -450,8 +450,8 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
   `dlopen-helper.c`, which the release does not; `cycc` is identical. (At 6.6.6
   the wrapper was identical.) So every 1.5.10 gate and the `dist/` regeneration
   ran on the release toolchain in an isolated `CYRIUS_HOME` — the recipe under CI
-  below. **The release has no `cycc_cx`**, so cx can be compiled only with a
-  local install; CI cannot (see Known gaps).
+  below. **The 6.6.12 release had no `cycc_cx`**, so cx could be compiled only with a
+  local install, not in CI (shipped from 6.7.12, known gap 12).
 
   **Verify by comparing the trees, not by trusting the sync's exit code.** At
   1.4.0 a green `cyrius lib sync --full` still left five files behind.

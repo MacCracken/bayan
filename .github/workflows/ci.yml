@@ -229,9 +229,9 @@ jobs:
           echo "typed public names: $(grep -cE '^const [A-Z]' src/*.cyr | awk -F: '{s+=$2} END {print s}') public consts," \
                "$(grep -cE '^fn [a-z][a-z0-9_]*\(.*\)[[:space:]]*:[[:space:]]*bool' src/*.cyr | awk -F: '{s+=$2} END {print s}') bool fns"
 
-      # CI compiles x86_64 and aarch64, and the cx compiler is not in the
-      # release toolchain, so no test compiles what a target with no
-      # CYRIUS_ARCH_* macro compiles. Through 1.5.9 bayan_u64_mulmod had an x86
+      # CI compiles x86_64 and aarch64 and has no cx job (state.md, known gap
+      # 12), so no test compiles what a target with no CYRIUS_ARCH_* macro
+      # compiles. Through 1.5.9 bayan_u64_mulmod had an x86
       # arm and an aarch64 arm and nothing else: on cx every call with a, b and
       # m below 2^63 returned 0, and both suites stayed green. This applies the
       # fn's conditionals as each target would and fails when one of them is
