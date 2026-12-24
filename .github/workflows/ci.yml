@@ -243,8 +243,16 @@ jobs:
       # every target compiles, so `:asm` checks only the asm blocks: one on
       # x86_64 and on aarch64, none on cx (whose bytes would be some other
       # machine's). A misspelt or a widened aarch64 gate each turn it red.
+      # 1.11.9 reads both functions as riscv64 too (no asm block of its own, so none may survive).
       - name: u64 mulmod and u128 divmod — every target compiles the right arms
         run: python3 scripts/check-arch-arms.py src/u128.cyr bayan_u64_mulmod bayan_u128_divmod:asm
+
+      # The f64 table is built once and then read without a lock. The reader needs a fence between
+      # the flag and the table on every target but x86_64. Through 1.11.8 only aarch64 had it:
+      # riscv64 may run the table's loads first, and a second thread could then print a wrong
+      # float. No suite can see that (an emulator does not reorder loads), so the source is checked.
+      - name: The f64 table's readers fence on every target but x86_64
+        run: python3 scripts/check-arch-arms.py src/dtoa.cyr _d_once_acquired:fence
 
   # --- x86_64: the host target ---------------------------------------------
   x86_64:

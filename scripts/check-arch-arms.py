@@ -11,25 +11,35 @@ compiled, and every call with a, b and m below 2^63 returned the 0 that
 `result` starts at, while both CI targets stayed green.
 
 What it does: for each named function, it applies cyrius's conditional
-directives to the body three times, as x86 (CYRIUS_ARCH_X86), as aarch64
-(CYRIUS_ARCH_AARCH64) and as a target with neither (cx). Each time, the code
-that survives must set `result`, through an `asm { }` block or a
-`result = ...` statement. With neither macro it must also contain no `asm`
-block, because those bytes would belong to some other machine. On x86_64 and
-aarch64 it must contain one: a misspelt macro (`#ifdef CYRIUS_ARCH_X86_64`)
-would otherwise drop the hardware arm, leave the portable arm setting `result`,
-and pass every suite at several times the cost.
+directives to the body four times, as x86 (CYRIUS_ARCH_X86), as aarch64
+(CYRIUS_ARCH_AARCH64), as riscv64 (CYRIUS_ARCH_RISCV64, 1.11.9) and as a target
+with none of them (cx, or an architecture nobody has ported yet). Each time,
+the code that survives must set `result`, through an `asm { }` block or a
+`result = ...` statement. On the last two it must also contain no `asm` block:
+bayan has no riscv64 arm, so those bytes would belong to some other machine.
+On x86_64 and aarch64 it must contain one: a misspelt macro (`#ifdef
+CYRIUS_ARCH_X86_64`) would otherwise drop the hardware arm, leave the portable
+arm setting `result`, and pass every suite at several times the cost.
 
 A directive it cannot evaluate (`#if` with a comparison, a `#define` inside
 the body) fails the check rather than being guessed at.
 
 `FN:asm` checks the asm blocks only (1.6.2): one survives on x86_64 and on
-aarch64, none with neither macro. That is for a function whose hardware arms
-are fast paths in front of portable code that every target compiles, as in
+aarch64, none on the others. That is for a function whose hardware arms are
+fast paths in front of portable code that every target compiles, as in
 bayan_u128_divmod, so there is no `result` for an arm to set.
 
-Usage:  check-arch-arms.py FILE FN[:asm] [FN[:asm] ...]
+`FN:fence` checks `atomic_fence();` instead (1.11.9): it survives on every
+target but x86_64, and there it does not, because x86 never moves a load before
+an earlier one. That is for the reader's half of a table that is built once and
+then read without a lock (src/dtoa.cyr's _d_once_acquired). Through 1.11.8 the
+fence stood under `#ifdef CYRIUS_ARCH_AARCH64`, so riscv64, which may move the
+table's loads before the flag's, had none. No suite can see that: every answer
+is right until two threads race, and an emulator does not reorder loads.
+
+Usage:  check-arch-arms.py FILE FN[:asm|:fence] [FN[:asm|:fence] ...]
         e.g. check-arch-arms.py src/u128.cyr bayan_u64_mulmod bayan_u128_divmod:asm
+             check-arch-arms.py src/dtoa.cyr _d_once_acquired:fence
 Exit 0 when every named function passes on every target, 1 otherwise.
 """
 import re
@@ -38,11 +48,13 @@ import sys
 TARGETS = (   # (name, predefined macros, must the surviving code hold an asm block?)
     ("x86_64", {"CYRIUS_ARCH_X86"}, True),
     ("aarch64", {"CYRIUS_ARCH_AARCH64"}, True),
+    ("riscv64", {"CYRIUS_ARCH_RISCV64"}, False),
     ("no CYRIUS_ARCH_* (cx)", set(), False),
 )
-PLAT = {"x86": "CYRIUS_ARCH_X86", "aarch64": "CYRIUS_ARCH_AARCH64"}
+PLAT = {"x86": "CYRIUS_ARCH_X86", "aarch64": "CYRIUS_ARCH_AARCH64", "riscv64": "CYRIUS_ARCH_RISCV64"}
 SETS_RESULT = re.compile(r"^\s*(asm\s*\{|result\s*=(?!=))")
 ASM = re.compile(r"^\s*asm\s*\{")
+FENCE = re.compile(r"^\s*atomic_fence\s*\(\s*\)\s*;")
 
 
 class Unsupported(Exception):
@@ -119,7 +131,7 @@ def main():
     bad = 0
     for spec in fns:
         fn, _, mode = spec.partition(":")
-        if mode not in ("", "asm"):
+        if mode not in ("", "asm", "fence"):
             print(f"FAIL {path}: {spec}: unknown check `{mode}`")
             bad += 1
             continue
@@ -127,6 +139,16 @@ def main():
             body = body_of(lines, fn)
             for name, defs, needs_asm in TARGETS:
                 code = surviving(body, defs)
+                if mode == "fence":
+                    want = "CYRIUS_ARCH_X86" not in defs
+                    if any(FENCE.match(l) for l in code) == want:
+                        print(f"ok   {path}: {fn}: {name} " + ("keeps its fence" if want else "needs no fence and has none"))
+                    else:
+                        print(f"FAIL {path}: {fn}: on {name} " +
+                              ("no `atomic_fence();` survives, so a table's loads may run before its flag's" if want
+                               else "an `atomic_fence();` survives; x86 does not need one"))
+                        bad += 1
+                    continue
                 has_asm = any(ASM.match(l) for l in code)
                 if mode == "" and not any(SETS_RESULT.match(l) for l in code):
                     print(f"FAIL {path}: {fn}: on {name} no arm sets `result`, "
