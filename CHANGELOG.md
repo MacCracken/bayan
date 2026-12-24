@@ -2,6 +2,41 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.9] — 2026-12-23
+
+What bayan gives riscv64, before cyrius 6.8.2 can build it there. **Pin: cyrius 6.8.1** (was 6.8.0), a released cyrius, so
+nothing holds the tag back. No public name is added, renamed or removed, no signature changes, and no answer changes.
+Nothing here needs 6.8.1: on 6.7.15 the bundles compile without a warning too.
+
+A program over any of the thirteen bundles is 1.11.8's byte for byte on x86_64, aarch64, Windows, macOS (both) and agnos.
+
+### Fixed
+
+- **The f64 table had no fence for its readers on riscv64.** `bayan_f64_to_json` builds its table of powers once, and every
+  later call reads it without a lock: read the flag, fence, read the table. The fence stood under
+  `#ifdef CYRIUS_ARCH_AARCH64`, so an architecture that is neither aarch64 nor x86_64 had none, and no message. riscv64 may
+  read the table before the flag, and a second thread could then print a wrong float. That is read from the code; it was not
+  seen to happen. The fence is there on every target but x86_64 now, which does not need it.
+
+### Changed
+
+- **`bayan_u128_divmod` and `bayan_u64_mulmod` say what divides on an architecture with no block of its own.** riscv64 fell
+  through both without a word. Nothing was wrong: the loop below them takes every input. It is slow, though. A call costs
+  473 to 513 times a plain `(a * b) % m` on an Orange Pi RV2, and a hardware division for riscv64 is in the roadmap. Comments
+  and `#else` lines only; three comments that said aarch64 takes the loop, or that cx alone does, are corrected.
+- `lib/` is 6.8.1's snapshot (126 files, `syscalls_riscv64_linux.cyr` the new one) and `cyrius.lock` is relocked. `dist/` is
+  regenerated. `dist/bayan.cyr` is 751,203 bytes (750,785), all of it comments and the fence's `#ifndef`; each bundle names
+  the same stdlib leaves as before.
+
+### Tests
+
+- `scripts/check-arch-arms.py` reads the source as riscv64 too, and has a new mode, `FN:fence`: the fence is there on every
+  target but x86_64. A CI step runs it on `_d_once_acquired`. It is red twice on 1.11.8's source. No test that runs can see a
+  missing fence, because an emulator does not reorder loads.
+- The suite passes for riscv64: the 20 test files (4,318 assertions) and the 10 fuzz harnesses under qemu, and the test files
+  on the Orange Pi RV2. The released 6.8.1 cannot compile bayan's 128-bit and float code for riscv64 yet, so this used a trial
+  build of the backend cyrius 6.8.2 is to ship, and CI has no riscv64 job until the pin has it (roadmap).
+
 ## [1.11.8] — 2026-12-22
 
 Repairs from a review of every bayan module that reads a document, before cyrius 6.8.1. **Pin: cyrius 6.8.0** (was
