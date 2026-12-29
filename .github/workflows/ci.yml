@@ -878,8 +878,9 @@ jobs:
       # the full bundle included all seven, so a program that called only JSON carried ~300 KB of
       # tables. The second step is that program: it builds against the full bundle with --no-deps
       # and reads its own writable segment, which must stay at most 128 KiB (373,856 bytes at
-      # 1.11.1, 53,912 at 1.11.8). No CYRIUS_DCE=1 (1.11.8): from cyrius 6.7.21 a dead-code pass
-      # drops data only dead code reads, and the step could not fail with one. The same program
+      # 1.11.1, 53,912 at 1.11.8). CYRIUS_DCE=0 (1.11.10): from cyrius 6.7.21 a dead-code
+      # pass drops data only dead code reads, so the step could not fail with one, and from 6.8.6
+      # `cyrius build` runs it unless it is told not to. The same program
       # with two lib/unicode files in it must, and is built here to see that it does.
       - name: No bundle requires lib/unicode
         run: |
@@ -892,6 +893,7 @@ jobs:
       - name: A JSON-only program on the full bundle carries no Unicode tables
         run: |
           set -euo pipefail
+          export CYRIUS_DCE=0
           ./scripts/no-warnings.sh cyrius build --no-deps tests/bundle_footprint.cyr build/bundle-footprint
           ./build/bundle-footprint
           ./scripts/no-warnings.sh cyrius build --no-deps -D BAYAN_WITH_UNICODE tests/bundle_footprint.cyr build/bundle-footprint-red
