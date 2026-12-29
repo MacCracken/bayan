@@ -12,6 +12,9 @@
 > still keeps them all: on 6.8.0 a JSON-only program with two `lib/unicode` files added has 206,024 writable bytes, and
 > 53,912 without. CI's footprint step built with `CYRIUS_DCE=1` and so had stopped being able to fail; it builds without
 > now, and builds the program with the two files too, to see that one fail.
+>
+> **Update 2026-12-29 (1.11.10)** — from cyrius 6.8.6 `cyrius build` runs that pass by default, so CI's step says
+> `CYRIUS_DCE=0` for both programs. The decision stands for a build without the pass, and for one on an older cyrius.
 
 ## Context
 

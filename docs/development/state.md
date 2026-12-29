@@ -1300,7 +1300,7 @@ entries then, 126 at 1.11.9, 129 at 1.11.10). CI verifies it before resolving.
 ## Consumers
 
 - **cyrius** — folds `dist/bayan.cyr` → `lib/bayan.cyr`, and from 6.7.22 `dist/bayan-pdf.cyr` →
-  `lib/bayan-pdf.cyr`. The 6.8.1 snapshot carries **1.11.8**. Any consumer of `bayan_u256_mulmod` should recompute what it made
+  `lib/bayan-pdf.cyr`. The 6.8.6 snapshot carries **1.11.9**, whose code 1.11.10 has. Any consumer of `bayan_u256_mulmod` should recompute what it made
   with an earlier one. (At 1.10.0 no other file in 6.7.16's `lib/` declared any of the
   99 constant names, as the roadmap asked.)
 - **prakash** (optics; filed the 1.5.7 issue). ⚠ **Action on re-pin:**
