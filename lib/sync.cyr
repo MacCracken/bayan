@@ -82,12 +82,22 @@ include "lib/chrono.cyr"
 
 var MUTEX_SIZE = 8;
 
-# Make the MUTEX_SIZE bytes at `m` an unlocked mutex: 0 on every backend below. For a mutex inside
-# another block (a channel's, lib/thread.cyr), whose storage may hold an earlier owner's bytes. It
-# lives here so that this file stays the one owner of what a cell is. CHANGELOG [6.7.22]
+# Make the MUTEX_SIZE bytes at `m` an unlocked mutex: 0 on every backend below. For _mutex_new_cell, and for a mutex
+# inside another block (a channel's, lib/thread_chan.cyr), whose storage may hold an earlier owner's bytes. It lives
+# here so that this file stays the one owner of what a cell is. CHANGELOG [6.7.22]
 fn _mutex_cell_init(m): i64 {
     store64(m, 0);
     return 0;
+}
+
+# mutex_new, of every backend below: an unlocked mutex on the heap, or 0 when the allocation is refused. The public fn
+# stays in each arm, one line, beside the lock it belongs to. CHANGELOG [6.8.4]
+fn _mutex_new_cell(): i64 {
+    alloc_init();
+    var m = alloc(MUTEX_SIZE);
+    if (m == 0) { return 0; }
+    _mutex_cell_init(m);
+    return m;
 }
 
 #ifdef CYRIUS_TARGET_WIN
@@ -132,13 +142,7 @@ include "lib/sync_macos.cyr"
 # SYS_FUTEX + FUTEX_* are the constants of each architecture's syscall peer, the
 # lib/syscalls_<arch>_linux.cyr that lib/syscalls.cyr includes: compile-time literals, so the
 # lock below is one text for every architecture that has a peer.
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Blocking acquire. Uncontended: one CAS, no syscall.
 fn mutex_lock(m): i64 {
@@ -182,15 +186,21 @@ fn mutex_timedlock(m, deadline_ns): i64 {
 # and we simply retry — the value-recheck inside the kernel is what makes this lost-wakeup-free.
 # FUTEX_WAIT's timeout is RELATIVE, so it is recomputed from the deadline on every pass; on Linux
 # clock_now_ns is CLOCK_MONOTONIC, the clock FUTEX_WAIT measures. The deadline is compared, never
-# subtracted first, so a deadline far in the past (INT64_MIN) cannot wrap into a long wait.
+# subtracted first, so a deadline far in the past (INT64_MIN) cannot wrap into a long wait. A clock
+# that cannot be read answers 0 (6.8.3) and no deadline passes on it: there the end of the kernel's own
+# timed wait is the deadline, and a wait that ended before it (a signal, a wake that lost the race) goes on
+# for half its time, so that signals which keep coming cannot hold it for ever.
 fn _mutex_wait(m, timed, deadline): i64 {
     var ts[16];
     var tp = 0;                 # 0 = no timeout
     var parked = 0;
+    var ran_out = 0;            # 1: the last FUTEX_WAIT ran its whole time
+    var now = 0;                # this pass's clock (timed 1); 0 where it cannot be read
     while (atomic_cas(m, 0, 2) == 0) {
         var expired = 0;
         if (timed == 1) {
-            var now = clock_now_ns();
+            now = clock_now_ns();
+            if (now == 0 && ran_out == 1) { expired = 1; }
             if (deadline <= now) {
                 if (parked == 0) { return 0; }    # took no wake: a plain trylock's answer
                 expired = 1;
@@ -202,7 +212,9 @@ fn _mutex_wait(m, timed, deadline): i64 {
             }
         }
         if (expired == 0) {
-            syscall(SYS_FUTEX, m, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 2, tp, 0, 0);
+            var fr = syscall(SYS_FUTEX, m, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 2, tp, 0, 0);
+            if (fr == 0 - 110) { ran_out = 1; }   # -ETIMEDOUT
+            elif (timed == 1 && now == 0 && fr != 0 - 11) { deadline = deadline / 2; }   # -EAGAIN did not wait
             parked = 1;
         }
         # If the cell is held-without-waiters, upgrade it to 2 before parking again —
@@ -245,13 +257,7 @@ fn mutex_unlock(m): i64 {
 #   caller, and neither can release it before the caller returns. So nothing waits: mutex_lock takes
 #   the held cell, and mutex_trylock / mutex_timedlock answer 0 at once.
 # Either way the uncontended lock and unlock are one CAS and make no system call. CHANGELOG [6.7.21] [6.8.1]
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Blocking acquire. Uncontended: one CAS, no syscall.
 fn mutex_lock(m): i64 {
@@ -317,13 +323,7 @@ fn mutex_unlock(m): i64 {
 # for cx. The cell is still allocated so a caller's null check behaves. CHANGELOG [6.6.11]
 # The cell records the hold (lock 1, unlock 0), so trylock and timedlock answer 0 for a held one, at once.
 # CHANGELOG [6.7.21]
-fn mutex_new(): i64 {
-    alloc_init();
-    var m = alloc(MUTEX_SIZE);
-    if (m == 0) { return 0; }
-    store64(m, 0);
-    return m;
-}
+fn mutex_new(): i64 { return _mutex_new_cell(); }
 
 # Acquire — never waits on cx (single guest thread, no contender).
 fn mutex_lock(m): i64 { store64(m, 1); return 0; }

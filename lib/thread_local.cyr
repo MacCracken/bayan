@@ -16,8 +16,8 @@
 #   thread_local_get(slot)          → i64 at slot
 #   thread_local_set(slot, val)     → void
 #
-# Slot range: 0 .. _TLOCAL_MAX_SLOTS-1 (128 slots x 8B). No bounds
-# check in the hot path — caller is trusted.
+# Slot range: 0 .. _TLOCAL_MAX_SLOTS-1 (128 slots x 8B), on every target. Any other slot
+# ends the program by name: one line on stderr, exit 70 (6.8.3; `_tlocal_bad_slot`).
 #
 # === SLOT NAMESPACE + ALLOCATOR (v6.3.25 registry; v6.4.65 allocator) ===
 # A SHARED integer slot space addressed by thread_local_get/set. Two libs
@@ -97,9 +97,8 @@ include "lib/alloc.cyr"
 # The Linux and Windows slot blocks are private anonymous mappings (mmap_anon). CHANGELOG [6.7.19]
 include "lib/mmap.cyr"
 
-# Write the refusal `m` (NUL-terminated) to stderr; the caller then exits 70. The one body the
-# three refusals below (an unregistered thread, a foreign-TLS stranger, no TlsAlloc index) each
-# open-coded with their own strlen loop.
+# Write the refusal `m` (NUL-terminated) to stderr; the caller then exits 70. The one body of every
+# refusal below.
 fn _tlocal_say(m): i64 {
     var n = 0;
     while (load8(m + n) != 0) { n += 1; }
@@ -107,15 +106,18 @@ fn _tlocal_say(m): i64 {
     return 0;
 }
 
-# `n` zeroed bytes for slot blocks: a private anonymous mapping, 0 when refused. Never alloc():
-# alloc_reset() zeroes the bump heap and issues it again while the thread register (or
-# TlsGetValue) still names the block, so a slot read the program's next allocation and a store to
-# it wrote there (issues/2026-12-10-sigil-thread-local-block-does-not-survive-alloc-reset). The
-# heap's single-allocation bound, ALLOC_MAX, still applies, as it did to the heap block.
-# CHANGELOG [6.7.19]
-fn _tlocal_map(n): i64 {
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
+# thread_local_get or _set was given a slot outside 0 .. _TLOCAL_MAX_SLOTS-1. The program ends here,
+# from any thread. The usual way to such a slot is thread_local_alloc's -1, used without a look. Both
+# took it until 6.8.3: on Windows the word before a thread's block is its pool's "held" flag, so a 0
+# stored at slot -1 gave the block to another thread; on macOS and agnos it is another variable, and
+# before a Linux block it is the thread's own stack, another mapping of the program's, or no memory at
+# all. Slots 128 to 511 fit the 4 KB block Linux maps, and nothing the other targets have.
+# CHANGELOG [6.8.3]
+fn _tlocal_bad_slot(): i64 {
+    #assert _TLOCAL_MAX_SLOTS == 128, "the text below names the last slot, 127";
+    _tlocal_say("thread_local: refused: a slot outside 0 .. 127 (thread_local_alloc answers -1 when none is left)\n");
+    sys_exit_group(70);
+    return 0;
 }
 
 # The thread machinery's small blocks: `n` zeroed bytes, 16-aligned, carved from private mappings
@@ -570,7 +572,7 @@ fn thread_local_alloc(): i64 {
 # Install `tls` as the current thread's thread-pointer register base.
 # x86_64: syscall(158, ARCH_SET_FS=0x1002, tls)
 # aarch64: msr TPIDR_EL0, tls
-# riscv64: mv tp, tls (an ordinary register: no compiled code ever writes it)
+# riscv64: mv tp, tls (an ordinary register: compiled code writes it once, 0 at a program's start)
 # Returns 0 on success, non-zero on failure (x86 only; aarch64 never
 # fails at EL0, and riscv64's is one move).
 # v6.6.8: never called on macOS (thread_local_init returns before it; the slots live in a
@@ -625,8 +627,10 @@ fn _tlocal_install(tls): i64 {
 # thread. Worker threads spawned via `thread_create` get a block
 # installed automatically by CLONE_SETTLS, so they do NOT need to
 # call this. Returns 1 on success, 0 on failure.
-# The block is a private mapping (`_tlocal_map`), so its slots survive alloc_reset(). A second
-# call installs a fresh zeroed block (the old one is abandoned, as before). CHANGELOG [6.7.19]
+# The block is a private mapping (_mmap_anon_upto, lib/mmap.cyr), never alloc(): alloc_reset() zeroes the bump heap and
+# issues it again while the thread register (or TlsGetValue) still names the block, so a slot read the program's next
+# allocation and a store to it wrote there (issues/2026-12-10-sigil-thread-local-block-does-not-survive-alloc-reset).
+# A second call installs a fresh zeroed block (the old one is abandoned, as before). CHANGELOG [6.7.19]
 fn thread_local_init(): i64 {
     #ifdef CYRIUS_TARGET_MACOS
     return 1;     # process-global _tlocal_macos is zero-init .bss; nothing to install
@@ -641,7 +645,7 @@ fn thread_local_init(): i64 {
     # Foreign host (glibc) owns %fs — do NOT arch_prctl-clobber it; the
     # fallback array is zero-init and ready. See thread_local_use_foreign_tls.
     if (_tlocal_foreign == 1) { return 1; }
-    var tls = _tlocal_map(TLOCAL_BLOCK_SIZE);     # zero-filled
+    var tls = _mmap_anon_upto(TLOCAL_BLOCK_SIZE, ALLOC_MAX);     # zero-filled
     if (tls == 0) { return 0; }
     var rc = _tlocal_install(tls);
     if (rc != 0) {
@@ -654,6 +658,7 @@ fn thread_local_init(): i64 {
 # Read the i64 value at `slot`. Returns 0 on fresh slots.
 fn thread_local_get(slot): i64 {
     var ret = 0;
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     #ifdef CYRIUS_TARGET_MACOS
     return load64(_tlocal_base() + slot * 8);
     #endif
@@ -707,6 +712,7 @@ fn thread_local_get(slot): i64 {
 
 # Write `val` into `slot`.
 fn thread_local_set(slot, val): i64 {
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     #ifdef CYRIUS_TARGET_MACOS
     store64(_tlocal_base() + slot * 8, val);
     return 0;
@@ -845,11 +851,13 @@ fn thread_local_init(): i64 {
 
 # Read the i64 at `slot` (0 on a fresh slot).
 fn thread_local_get(slot): i64 {
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     return load64(_tlocal_win_block() + slot * 8);
 }
 
 # Write `val` into `slot`.
 fn thread_local_set(slot, val): i64 {
+    if (slot < 0 || slot >= _TLOCAL_MAX_SLOTS) { _tlocal_bad_slot(); }
     store64(_tlocal_win_block() + slot * 8, val);
     return 0;
 }

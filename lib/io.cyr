@@ -19,6 +19,7 @@ include "lib/string.cyr"
 # `_env_load` keeps the environment block in a private anonymous mapping (mmap_anon /
 # cyr_munmap), off the heap alloc_reset() rewinds. CHANGELOG [6.7.19]
 include "lib/mmap.cyr"
+include "lib/atomic.cyr"      # _io_keep_file's lock, and a kept text's length
 # agnos has no /proc/self/environ, so `getenv` below delegates to args_agnos.cyr's
 # `_agnos_getenv` (it reads the r15-parked init stack). That was a bare forward reference —
 # fine when a program happened to include lib/args.cyr, `warning: undefined function
@@ -804,10 +805,15 @@ fn file_read_all(path, buf, maxlen): i64 {
 # file_write_all(p, buf, 4096) returned 1024 and left a 1024-byte file. Anything promising
 # "all" loops HERE; the fd-level file_write / file_write_r keep the raw one-shot semantics
 # and say so. CHANGELOG [6.6.6] Each request is at most 1 GiB (_io_rw_chunk). CHANGELOG [6.7.19]
+# A negative `len` is -EINVAL: it was the answer itself, so -1 read as "not permitted". CHANGELOG [6.8.3]
+# ⛔ 6.8.3 — a write a handled signal interrupts (-EINTR) has written nothing and is made again: the rest of the text
+# was lost to a signal that came while a pipe was full. CHANGELOG [6.8.3]
 fn _io_write_full(fd, buf, len): i64 {
+    if (len < 0) { return 0 - 22; }
     var off = 0;
     while (off < len) {
         var w = file_write(fd, buf + off, _io_rw_chunk(len - off));
+        if (w == 0 - 4) { continue; }    # -EINTR: a signal came first; write it again
         if (w < 0) { return w; }         # negative errno from the kernel
         if (w == 0) { return -5; }       # no forward progress → -EIO
         off += w;
@@ -1086,6 +1092,40 @@ fn _io_read_whole(a, rb, path, max): i64 {
     return total;
 }
 
+# ── What lib/process.cyr and lib/regression.cyr do alike for a child they start: here, for both include this file and
+# neither the other. Each had its own copy until 6.8.4. CHANGELOG [6.8.4] ──
+
+# How a child ended, into `status_out`'s two i64 slots: [0] = exit code (0..255), 128+sig on a signal death, -2 when
+# `reaped` == 0 (the DEADLINE killed it: not the 137 of its own SIGKILL — "it never finished" is not "it crashed",
+# 6.6.6), -1 when `reaped` < 0 (waitpid never reaped the child, so `st` is not a status and is NOT decoded, 6.6.7);
+# [1] = 1 iff a signal killed the child (a crash — `exit(139)` and SIGSEGV both read 139 in slot 0).
+fn _io_store_status(status_out, reaped, st): i64 {
+    var code = 0 - 1;
+    var sig = 0;
+    if (reaped == 1) {
+        if (WIFEXITED(st) == 1) { code = WEXITSTATUS(st); }
+        if (WIFSIGNALED(st) == 1) { code = 128 + WTERMSIG(st); sig = 1; }
+    }
+    if (reaped == 0) { code = 0 - 2; }
+    store64(status_out, code);
+    store64(status_out + 8, sig);
+    return 0;
+}
+
+# (agnos has no dup2: a child's fds are set when it is spawned there.)
+#ifndef CYRIUS_TARGET_AGNOS
+# In a CHILD: point `target` (0 / 1 / 2) at `fd` and drop `fd` — unless `fd` already IS `target`. A parent
+# that started with a std fd closed hands that number to the next pipe or open (fds 0 and 1
+# closed: the capture pipe is (0, 1); fd 2 closed: the child's /dev/null opens at 2), and
+# `dup2(fd, fd)` is a no-op: closing `fd` then closed the redirect it had just made, so the
+# exec'd program started with that std fd closed and a capture read 0 bytes. CHANGELOG [6.7.15]
+fn _io_redirect(fd, target): i64 {
+    sys_dup2(fd, target);
+    if (fd != target) { sys_close(fd); }
+    return 0;
+}
+#endif
+
 # ── v6.4.57: portable crash-safe atomic write (thoth's model edit/create tools).
 # file_write_all is NOT crash-safe (O_TRUNC empties the target at open, so a short
 # write / crash leaves the user's file truncated). file_write_atomic writes to a
@@ -1108,25 +1148,17 @@ fn _io_pid(): i64 {
     #endif
 }
 
-# Append the decimal digits of a non-negative value to `buf` at `pos`; return the
-# new pos. No `%` (division-based; reverse-then-emit).
-fn _io_append_dec(buf, pos, val): i64 {
-    if (val == 0) { store8(buf + pos, 48); return pos + 1; }
-    var tmp[24];
+# Write `v` (>= 0; nothing for a negative one) in decimal at `p`, no NUL after it; the byte after its last digit. For
+# the temp name below, and for the /proc paths and messages of lib/process.cyr and lib/regression.cyr, each of which had
+# its own until 6.8.4. CHANGELOG [6.8.4]
+fn _io_put_dec(p, v): i64 {
+    var t[24];
     var n = 0;
-    var v = val;
-    while (v > 0) {
-        var q = v / 10;
-        store8(&tmp + n, 48 + (v - q * 10));
-        n += 1;
-        v = q;
-    }
-    while (n > 0) {
-        n -= 1;
-        store8(buf + pos, load8(&tmp + n));
-        pos += 1;
-    }
-    return pos;
+    if (v == 0) { store8(&t, 48); n = 1; }
+    while (v > 0) { store8(&t + n, 48 + v % 10); v = v / 10; n += 1; }
+    var i = 0;
+    while (i < n) { store8(p + i, load8(&t + n - 1 - i)); i += 1; }
+    return p + n;
 }
 
 # Build "<path>.cyrtmp.<pid>.<ctr>" into a freshly alloc'd, NUL-terminated buffer.
@@ -1138,13 +1170,11 @@ fn _io_tmp_name(path): i64 {
     if (buf == 0) { return 0; }   # v6.6.8: was memcpy'd through unchecked
     memcpy(buf, path, plen);
     memcpy(buf + plen, ".cyrtmp.", 8);
-    var pos = plen + 8;
-    pos = _io_append_dec(buf, pos, _io_pid());
-    store8(buf + pos, 46);   # '.'
-    pos += 1;
+    var p = _io_put_dec(buf + plen + 8, _io_pid());
+    store8(p, 46);   # '.'
     _io_atomic_ctr += 1;
-    pos = _io_append_dec(buf, pos, _io_atomic_ctr);
-    store8(buf + pos, 0);
+    p = _io_put_dec(p + 1, _io_atomic_ctr);
+    store8(p, 0);
     return buf;
 }
 
@@ -1733,6 +1763,7 @@ fn file_append_locked(path, buf, len): i64 {
 # either (flock#59 is -1 off ext2), so only ONE process may append to it at a time: of four, each close
 # replaces what the others wrote, and every call answers `len`. CHANGELOG [6.8.1]
 fn _io_append_seek(path, buf, len): i64 {
+    if (len < 0) { return 0 - 22; }        # _io_write_full's answer: it was `len` itself here. CHANGELOG [6.8.3]
     var old[4096];
     var k = 0;
     var rd = file_open(path, O_RDONLY, 0);
@@ -1781,15 +1812,22 @@ fn file_exists(path): i64 {
     return 1;
 }
 
-# Write string to stdout
+# Write the `len` bytes at `msg` to stdout, all of them. Returns 0 when every byte went out, else a negative errno:
+# -28 on a full disk, -32 on a pipe nobody reads (SIGPIPE ends the program first unless it ignores it), -9 on a closed
+# stdout, -11 (macOS -35) when a non-blocking one takes no more. Some of the bytes may have gone out before it. A
+# signal the program handles is no failure: the write goes on after it.
+# ⛔ 6.8.3 — it made one write and answered 0 whatever came back, so output that was lost, or cut short, read as
+# written. CHANGELOG [6.8.3]
 fn print(msg, len): i64 {
-    file_write(STDOUT, msg, len);
+    var n = _io_write_full(STDOUT, msg, len);
+    if (n < 0) { return n; }
     return 0;
 }
 
-# Write string to stderr
+# Write the `len` bytes at `msg` to stderr: `print`'s contract.
 fn eprint(msg, len): i64 {
-    file_write(STDERR, msg, len);
+    var n = _io_write_full(STDERR, msg, len);
+    if (n < 0) { return n; }
     return 0;
 }
 
@@ -1950,8 +1988,7 @@ fn _io_keep(n): i64 {
     #endif
     #ifndef CYRIUS_TARGET_CX
     #ifndef CYRIUS_TARGET_AGNOS
-    if (n > ALLOC_MAX) { return 0; }
-    return mmap_anon(n);
+    return _mmap_anon_upto(n, ALLOC_MAX);
     #endif
     #endif
 }
@@ -1972,10 +2009,200 @@ fn _io_keep_resets(): i64 {
     #endif
 }
 
+# ── The files a module keeps: /etc/passwd, /etc/group and /etc/shadow (lib/pwd.cyr, grp.cyr, shadow.cyr) ──
+# Each module has one `slot`, four i64 that start at 0:
+#   +0   the block the text is in, from `_io_keep` (0: none yet)
+#   +8   the block's size
+#   +16  the text's length (0: not read yet, or dropped)
+#   +24  `_io_keep_resets` when the block was last known good
+# The text is the WHOLE file or nothing. Each module read at most 128 KiB with file_read_all, which answers the first
+# 128 KiB of a longer file as if they were all of it: the group a user was listed in past the cut was gone, and a line
+# cut inside a name was another user's. And the bytes a slot no longer holds as text are 0: /etc/shadow's are password
+# hashes. CHANGELOG [6.8.3]
+
+# The length of the text in `slot`, 0 when it has none (a reset that took the block back took the text too). It writes
+# nothing and takes no lock. A thread that sees a length sees the block and all of the text: `_io_keep_read` stores the
+# length last.
+fn _io_kept_len(slot): i64 {
+    if (load64(slot + 24) != _io_keep_resets()) { return 0; }
+    return atomic_load_acquire(slot + 16);
+}
+
+# One thread at a time reads a file into a slot, or drops one: 1 while it does. Two first lookups at the same time each
+# took a block, and one cleared and unmapped the block the other was reading into. The wait lasts as long as one read of
+# a file. It is a lock like alloc()'s: no signal handler may take it, nor the child of a fork made while another thread
+# held it. CHANGELOG [6.8.3]
+var _io_keep_lock = 0;
+
+fn _io_keep_enter(): i64 {
+    while (atomic_cas(&_io_keep_lock, 0, 1) == 0) { sys_sched_yield(); }
+    return 0;
+}
+
+fn _io_keep_leave(): i64 { return atomic_store_release(&_io_keep_lock, 0); }
+
+# Where a reset took the block back (cx, agnos) the memory is the program's again: the slot forgets it. The count is
+# stored last: `_io_kept_len` reads the length only once it matches. The caller holds the lock.
+fn _io_keep_forget(slot): i64 {
+    var resets = _io_keep_resets();
+    if (load64(slot + 24) == resets) { return 0; }
+    store64(slot, 0);
+    store64(slot + 8, 0);
+    store64(slot + 16, 0);
+    store64(slot + 24, resets);
+    return 0;
+}
+
+# Drop the text: its bytes are 0 and the next `_io_keep_file` reads the file again. The block stays the slot's.
+# ⚠ Not while another thread looks something up in this slot: the text it is reading becomes 0.
+fn _io_keep_drop(slot): i64 {
+    _io_keep_enter();
+    _io_keep_forget(slot);
+    var n = load64(slot + 16);
+    if (n > 0) { memset(load64(slot), 0, n); }
+    store64(slot + 16, 0);
+    _io_keep_leave();
+    return 0;
+}
+
+# Give `slot` a block of `cap` bytes, holding what its full old one held. The old one is cleared before it is given
+# back: cx and agnos keep it on the heap. 0, or -12 with the slot as it was.
+fn _io_keep_grow(slot, cap): i64 {
+    var nb = _io_keep(cap);
+    if (nb == 0) { return 0 - 12; }
+    var old = load64(slot);
+    if (old != 0) {
+        var n = load64(slot + 8);
+        memcpy(nb, old, n);
+        memset(old, 0, n);
+        _env_unmap(old, n);
+    }
+    store64(slot, nb);
+    store64(slot + 8, cap);
+    return 0;
+}
+
+# The whole file at `path`, read into `slot` unless its text is there already. Returns the text's length (0: an empty
+# file), or a negative errno with the slot holding no text: -27 for a file over `max` bytes, -12 without memory, or the
+# open's / read's own. The block starts at 128 KiB (`max` + 1 when that is less) and grows to the size the open file
+# reports, so 16 MiB are never asked of a cx heap for a file of 2 KiB. It never passes `max` + 1 bytes: that one byte
+# more is what tells a file of `max` bytes from a longer one. Threads may call it at the same time: one reads the file,
+# and the others wait and find the text. CHANGELOG [6.8.3]
+fn _io_keep_file(path, slot, max): i64 {
+    _io_keep_enter();
+    var n = _io_keep_read(path, slot, max);
+    _io_keep_leave();
+    return n;
+}
+
+# `_io_keep_file`'s work, with the lock held. A failed read's bytes are cleared; its length was never stored.
+fn _io_keep_read(path, slot, max): i64 {
+    _io_keep_forget(slot);
+    var n = load64(slot + 16);
+    if (n > 0) { return n; }
+    if (load64(slot) == 0) {
+        var cap = 131072;
+        if (cap > max) { cap = max + 1; }
+        n = _io_keep_grow(slot, cap);
+        if (n < 0) { return n; }
+    }
+    var fd = file_open(path, 0, 0);
+    if (fd < 0) { return fd; }
+    var left = _io_size_left(fd);
+    if (left < 0) { return _io_rw_fail(fd, left); }
+    var total = 0;
+    loop {
+        if (total > max) { n = 0 - 27; break; }                          # -EFBIG
+        if (total == load64(slot + 8)) {
+            n = _io_keep_grow(slot, _io_grow_cap(total, left, max + 1));
+            if (n < 0) { break; }
+        }
+        n = file_read(fd, load64(slot) + total, _io_rw_chunk(load64(slot + 8) - total));
+        if (n <= 0) { break; }
+        total += n;
+    }
+    file_close(fd);
+    if (n < 0) { memset(load64(slot), 0, total); return n; }
+    atomic_store_release(slot + 16, total);                              # last: who sees it may read the text
+    return total;
+}
+
+# 1 when the `n` bytes at `p`, one field of such a file, are the C string `s`. It stops at the first byte that
+# differs and at `s`'s end, so it reads no byte past either: a NUL inside the field ends nothing. CHANGELOG [6.8.3]
+fn _io_span_is(p, n, s): i64 {
+    for (var i = 0; i < n; i += 1) {
+        var c = load8(s + i);
+        if (c == 0 || c != load8(p + i)) { return 0; }
+    }
+    if (load8(s + n) != 0) { return 0; }
+    return 1;
+}
+
+# What the three readers do alike with a field. Each of lib/pwd.cyr, grp.cyr and shadow.cyr had its own copy until
+# 6.8.4. CHANGELOG [6.8.4]
+
+# Parse a uid or gid field [p, end): one optional '-', then decimal digits that run to `end`.
+# Writes the value to `out` and returns 1; returns 0 — `out` untouched — for a field that is not
+# one number end to end (empty, a lone '-', any other byte), and the caller skips the line.
+# ⛔ 6.7.12 — this read a digit run and stopped at the first non-digit, unchecked, so Darwin's
+# first record `nobody:*:-2:-2:…` parsed as uid 0 gid 0 and answered `pwd_getpwuid(0)` on both
+# Macs, and its group `nobody:*:-2:` answered `grp_getgrgid(0)` ahead of `wheel`; nobody keeps its
+# own -2 now (`id -u nobody` there). The value travels through `out`: the old packed
+# `(v << 32) | span` return could not carry a negative value. CHANGELOG [6.7.12]
+# ⛔ 6.8.3 — a number that is no id is no field either: an id is 0 .. 4294967295, or down to -2147483648 in the signed
+# form. 18446744073709551616 (2^64) wrapped to 0, so the user of such a line was who pwd_getpwuid(0) answered, and
+# 4294967296 is what a 32-bit id of 0 reads as. CHANGELOG [6.8.3]
+fn _io_id_field(p, end, out): i64 {
+    var i = 0;
+    var neg = 0;
+    if (p < end) {
+        if (load8(p) == 45) { neg = 1; i = 1; }     # '-'
+    }
+    var v = 0;
+    var nd = 0;
+    while (p + i < end) {
+        var c = load8(p + i);
+        if (c < 48) { return 0; }                   # '0'
+        if (c > 57) { return 0; }                   # '9'
+        v = v * 10 + (c - 48);
+        if (v > 4294967295) { return 0; }
+        nd = nd + 1;
+        i = i + 1;
+    }
+    if (nd == 0) { return 0; }
+    if (neg == 1) {
+        if (v > 2147483648) { return 0; }
+        v = 0 - v;
+    }
+    store64(out, v);
+    return 1;
+}
+
+# Copy the `n` bytes at `p` into the caller's `strbuf` at the offset in `soff_ptr`, end them with a NUL and move the
+# offset past it. The copy's address, or -1 when it does not fit in `strbufsz` bytes.
+fn _io_stash(p, n, strbuf, soff_ptr, strbufsz): i64 {
+    var soff = load64(soff_ptr);
+    if (soff + n + 1 > strbufsz) { return 0 - 1; }
+    var dst = strbuf + soff;
+    memcpy(dst, p, n);
+    store8(dst + n, 0);
+    store64(soff_ptr, soff + n + 1);
+    return dst;
+}
+
+# A lookup's test of one record, lib/pwd.cyr's and grp.cyr's: 1 when the record's id is `ctx` ...
+fn _io_match_id(name, n, id, ctx): i64 {
+    if (id == ctx) { return 1; }
+    return 0;
+}
+
+# ... and 1 when its name, the `n` bytes at `name`, is the C string `ctx`.
+fn _io_match_name(name, n, id, ctx): i64 { return _io_span_is(name, n, ctx); }
+
 # `n` bytes for the environment block.
 fn _env_map(n): i64 { return _io_keep(n); }
 
-# Give back a block `_env_map(n)` answered (the growth path's outgrown buffer, a failed load's).
+# Give back a block `_io_keep(n)` answered (the growth path's outgrown buffer, a failed load's).
 # On cx it is heap, which the bump allocator never frees one block of. CHANGELOG [6.7.19]
 fn _env_unmap(p, n): i64 {
     #ifndef CYRIUS_TARGET_CX
