@@ -25,15 +25,16 @@
 # through a canonical name and through a _compat alias. Each exits 42 when every answer is right: a
 # compile that failed leaves an empty file, which runs as an empty script and exits 0.
 #
-# Usage: scripts/bundle-split.sh [--aarch64] [workdir]     (default: build/.bundle-split)
+# Usage: scripts/bundle-split.sh [--aarch64|--riscv64] [workdir]     (default: build/.bundle-split)
 #
-# CI runs it in the `dist` job, and with --aarch64, under qemu, in the `aarch64` job.
+# CI runs it in the `dist` job, and with --aarch64 and --riscv64, under qemu, in the jobs of those names.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ARCH=""
 RUNNER=""
 if [ "${1:-}" = "--aarch64" ]; then ARCH="--aarch64"; RUNNER="qemu-aarch64"; shift; fi
+if [ "${1:-}" = "--riscv64" ]; then ARCH="--riscv64"; RUNNER="qemu-riscv64"; shift; fi
 OUT="${1:-build/.bundle-split}"
 mkdir -p "$OUT"
 rc=0
@@ -216,7 +217,7 @@ check_program() {
         rc=1
         return 0
     fi
-    echo "ok      ${what} — compiles without a warning and answers right${ARCH:+ (aarch64)}"
+    echo "ok      ${what} — compiles without a warning and answers right${ARCH:+ (${ARCH#--})}"
 }
 
 full='include "dist/bayan.cyr"'

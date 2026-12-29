@@ -10,18 +10,19 @@
 # allowance: one warning per call of a deprecated name, on that call's line,
 # carrying the exact advice — and no other warning at all.
 #
-# Usage: scripts/deprecated-lookup.sh [--aarch64] [outdir]    (default: build)
+# Usage: scripts/deprecated-lookup.sh [--aarch64|--riscv64] [outdir]    (default: build)
 #
 set -euo pipefail
 
 ARCH=""
 RUNNER=""
 if [ "${1:-}" = "--aarch64" ]; then ARCH="--aarch64"; RUNNER="qemu-aarch64"; shift; fi
+if [ "${1:-}" = "--riscv64" ]; then ARCH="--riscv64"; RUNNER="qemu-riscv64"; shift; fi
 OUT="${1:-build}"
 mkdir -p "$OUT"
 
 SRC=tests/deprecated_lookup.cyr
-BIN="$OUT/deprecated-lookup${ARCH:+-a64}"
+BIN="$OUT/deprecated-lookup${ARCH:+-${ARCH#--}}"
 # Each deprecated name and the exact advice its warning must carry: the typed names to use.
 declare -A MSG=(
     [bayan_json_v_obj_get]="use bayan_json_v_obj_get_by_cstr for a C-string/literal key, bayan_json_v_obj_get_by_str for a Str key"

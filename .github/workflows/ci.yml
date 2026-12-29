@@ -18,7 +18,7 @@ defaults:
   run:
     shell: bash
 
-# Six independent jobs, run in parallel (1.5.10; until then one 32-step job ran
+# Seven independent jobs, run in parallel (1.5.10; until then one 32-step job ran
 # everything in series, so a lint slip was reported only after the whole x86
 # suite, and aarch64 sat in the middle of the x86 steps). Each job checks out,
 # installs the pinned toolchain through .github/actions/setup-cyrius (which also
@@ -28,6 +28,7 @@ defaults:
 #   static     format, lint, include audit, and the source-level naming checks
 #   x86_64     build, smoke, suite, fuzz, bench, coverage, mulmod + divmod cost
 #   aarch64    the same program cross-built for aarch64 and run under qemu, and the two-bundle check
+#   riscv64    the same for riscv64 (1.11.10), without the division's cost
 #   oracles    independent oracles: the PDF validator, font metrics, vectors (u128, f64, toml, csv, yaml,
 #              markdown, the toml tree, the f64/f32 printers), the markdown entity and Unicode
 #              tables, and tz against GNU date and zdump
@@ -36,7 +37,7 @@ defaults:
 #
 # The committed lib/ is what every job builds against; only `toolchain` runs
 # `cyrius deps`, and it proves that resolving changes nothing, so the other jobs
-# skipping it measure the same tree. release.yml needs ALL six.
+# skipping it measure the same tree. release.yml needs ALL seven.
 
 jobs:
   # --- the pin, the manifest, the lock, the vendored stdlib ----------------
@@ -229,8 +230,8 @@ jobs:
           echo "typed public names: $(grep -cE '^const [A-Z]' src/*.cyr | awk -F: '{s+=$2} END {print s}') public consts," \
                "$(grep -cE '^fn [a-z][a-z0-9_]*\(.*\)[[:space:]]*:[[:space:]]*bool' src/*.cyr | awk -F: '{s+=$2} END {print s}') bool fns"
 
-      # CI compiles x86_64 and aarch64 and has no cx job (state.md, known gap
-      # 12), so no test compiles what a target with no CYRIUS_ARCH_* macro
+      # CI compiles x86_64, aarch64 and riscv64 and has no cx job (state.md, known
+      # gap 12), so no test compiles what a target with no CYRIUS_ARCH_* macro
       # compiles. Through 1.5.9 bayan_u64_mulmod had an x86
       # arm and an aarch64 arm and nothing else: on cx every call with a, b and
       # m below 2^63 returned 0, and both suites stayed green. This applies the
@@ -547,6 +548,107 @@ jobs:
       # and bayan-pdf, in each order, and bayan-pdf alone, run under qemu.
       - name: The full bundle and bayan-pdf work side by side
         run: ./scripts/bundle-split.sh --aarch64 "${RUNNER_TEMP}/bundle-split"
+
+  # --- riscv64 (1.11.10): the aarch64 job's steps, but for the division's cost ------------------
+  # The first pin whose release has cycc_riscv64 and whose backend compiles bayan's 128-bit and float code
+  # is past 6.8.1. `tests/mulmod_speed.cyr` is not run here: bayan divides bit by bit on riscv64 (the
+  # roadmap's "A hardware division for riscv64"), so it is red until that ships.
+  riscv64:
+    name: riscv64 — cross-built, run under qemu
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-cyrius
+
+      - name: Install qemu-user
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          test -x /usr/bin/qemu-riscv64 || {
+            echo "::error::qemu-user did not install /usr/bin/qemu-riscv64, the path cyrius runs --riscv64 binaries through"; exit 1; }
+          /usr/bin/qemu-riscv64 --version | head -1
+
+      - name: Build — zero compiler warnings; smoke entry exits 42
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ./scripts/no-warnings.sh cyrius build --riscv64 src/main.cyr build/bayan-rv
+          set +e; qemu-riscv64 build/bayan-rv; rc=$?; set -e
+          test "$rc" -eq 42 || { echo "::error::riscv64 smoke exited $rc, expected 42"; exit 1; }
+          echo "riscv64 smoke ok (exit 42)"
+
+      - name: Test
+        run: ./scripts/no-warnings.sh cyrius test --riscv64
+
+      - name: Deprecated lookups still answer — exact expected warnings
+        run: ./scripts/deprecated-lookup.sh --riscv64 build
+
+      - name: Fuzz
+        run: |
+          set -euo pipefail
+          for h in tests/*.fcyr; do
+            n=$(basename "$h" .fcyr)
+            ./scripts/no-warnings.sh cyrius build --riscv64 "$h" "build/fuzz-${n}-rv"
+            echo "--- ${h} under qemu-riscv64"
+            timeout 1200 qemu-riscv64 "build/fuzz-${n}-rv" || {
+              echo "::error file=${h}::fuzz harness failed on riscv64"; exit 1; }
+          done
+
+      - name: Bench harness compiles and runs
+        run: |
+          set -euo pipefail
+          for b in tests/*.bcyr; do
+            n=$(basename "$b" .bcyr)
+            ./scripts/no-warnings.sh cyrius build --riscv64 "$b" "build/bench-${n}-rv"
+            qemu-riscv64 "build/bench-${n}-rv"
+          done
+
+      - name: markdown cost grows linearly on pathological inputs
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/markdown_scaling.cyr build/md-scaling-rv
+          qemu-riscv64 build/md-scaling-rv
+
+      - name: toml tree cost grows linearly
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/toml_scaling.cyr build/toml-scaling-rv
+          qemu-riscv64 build/toml-scaling-rv
+
+      - name: yaml, json and flat toml cost grows linearly in a table's keys
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/parse_scaling.cyr build/parse-scaling-rv
+          qemu-riscv64 build/parse-scaling-rv
+
+      - name: pdf text extraction cost grows linearly in what a file shares
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/pdf_scaling.cyr build/pdf-scaling-rv
+          qemu-riscv64 build/pdf-scaling-rv
+
+      - name: markdown's Unicode tables answer what lib/unicode does
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/md_unicode_parity.cyr build/md-unicode-parity-rv
+          qemu-riscv64 build/md-unicode-parity-rv
+
+      - name: PDF — writer output is byte-identical across targets
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build tests/pdf_fixture.cyr build/pdf-fixture
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/pdf_fixture.cyr build/pdf-fixture-rv
+          ./build/pdf-fixture "${RUNNER_TEMP}/x86_64.pdf"
+          qemu-riscv64 build/pdf-fixture-rv "${RUNNER_TEMP}/riscv64.pdf"
+          cmp "${RUNNER_TEMP}/x86_64.pdf" "${RUNNER_TEMP}/riscv64.pdf" || {
+            echo "::error::the pdf fixture differs between x86_64 and riscv64"; exit 1; }
+          python3 scripts/pdfcheck.py "${RUNNER_TEMP}/riscv64.pdf" --text
+          echo "pdf fixture byte-identical across targets ($(stat -c%s "${RUNNER_TEMP}/riscv64.pdf") bytes)"
+
+      - name: The full bundle and bayan-pdf work side by side
+        run: ./scripts/bundle-split.sh --riscv64 "${RUNNER_TEMP}/bundle-split"
 
   # --- independent oracles: answers checked against something not bayan ----
   oracles:
