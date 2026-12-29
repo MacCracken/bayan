@@ -2,6 +2,33 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.10] — 2026-12-29
+
+A patch for the pin. **Pin: cyrius 6.8.6** (was 6.8.1), a released cyrius, so nothing holds the tag back. Each of the thirteen
+bundles is 1.11.9's but for its version line: no name, signature or answer changes, and nothing here needs 6.8.6.
+
+### Changed
+
+- `lib/` is 6.8.6's snapshot (129 files; `sbi.cyr`, `thread_chan.cyr` and `utf16.cyr` are new) and `cyrius.lock` is relocked.
+  `dist/` is regenerated.
+- **bayan builds for riscv64 Linux with a released cyrius.** cyrius has a riscv64 compiler in its releases since 6.8.2
+  (`cyrius build --riscv64`), and every bayan module compiles with it. One thing is slow there: `bayan_u64_mulmod`, and the
+  u128 divisions by a divisor below 2^64, divide bit by bit and cost about 600 times a plain `(a * b) % m`. The answers are
+  right. A hardware division is in the roadmap.
+- **What cyrius 6.8.6 does for a program that includes bayan**: `cyrius build` leaves out what the program does not use,
+  without being asked. A program that parses one JSON document through the full bundle is a file of 42 KB. With
+  `CYRIUS_DCE=0`, the default before, it is one of 501 KB.
+
+### Tests
+
+- **CI has a riscv64 job.** It takes the aarch64 job's steps, under qemu: the 21 test files (4,318 assertions, as on x86_64 and
+  aarch64), the 10 fuzz harnesses, the bench, the scaling checks, the Unicode tables, the PDF writer's bytes against x86_64's,
+  and the full bundle beside `bayan-pdf`. `tests/mulmod_speed.cyr` is not in it: its six rows are over their limit there until
+  bayan divides in hardware. `release.yml` waits for this job too.
+- **The check that a JSON-only program carries no Unicode tables can fail again.** It builds one program that must be over the
+  limit, and 6.8.6's default dead-code pass took the tables out of it, so the step went red with nothing wrong. Both of its
+  builds say `CYRIUS_DCE=0` now.
+
 ## [1.11.9] — 2026-12-23
 
 What bayan gives riscv64, before cyrius 6.8.2 can build it there. **Pin: cyrius 6.8.1** (was 6.8.0), a released cyrius, so
