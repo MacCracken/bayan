@@ -194,6 +194,30 @@ because a batch yields a single sample.
 - **A divisor of 2^64 or more is still bit-serial on every target.** Nothing in bayan divides by
   one; the u64 helpers and the vectors' 64-bit-divisor rows are what the fast paths serve.
 
+## u64 mulmod and u128 divmod on riscv64 (1.11.11)
+
+- **Host**: Orange Pi RV2 (SpacemiT X60), Linux 6.18 · **Toolchain**: cyrius 6.8.7 · **bayan**: 1.11.10 vs 1.11.11 ·
+  `tests/mulmod_speed.cyr`, three runs of the new one, pinned to one core. The floor, a plain `(a * b) % m` call, is 29 ns.
+
+| Call | Modulus or divisor | 1.11.10 | 1.11.11 |
+|---|---|---:|---:|
+| `bayan_u64_mulmod` | 31-bit | 419× (12.1 µs) | 2.1× (63 ns) |
+| `bayan_u64_mulmod` | 62-bit | 437× (12.6 µs) | 2.3–2.4× (69 ns) |
+| `bayan_u64_mulmod` | 64-bit | 416× (12.0 µs) | 2.5× (73 ns) |
+| `bayan_u128_divmod` | 31-bit | 450× (13.0 µs) | 5.6× (164 ns) |
+| `bayan_u128_divmod` | 62-bit | 432× (12.5 µs) | 5.7× (165 ns) |
+| `bayan_u128_divmod` | 64-bit | 411× (11.9 µs) | 5.7× (166 ns) |
+| `bayan_u64_powmod` | 64-bit, 64-bit exponent | 1,165 µs | 7.0 µs |
+
+### Reading these
+
+- **The routine is aarch64's**, with the leading zeros counted by halves, six tests. They branch the same way at every step of
+  a powmod, where the modulus stays, and this core predicts them. A version without branches cost 6 to 8 ns a call more there,
+  and 6 ns less when every call has a modulus of another width. (These three points were measured on the mulmod block alone,
+  called from C, on the same board.)
+- **Zbb's `clz` would save 4 to 5 ns a call.** bayan does not use it: the base of 64-bit RISC-V Linux is RV64GC, which has no Zbb.
+- **`remu` behind `divu` beats `mul` and `sub`** by 3 ns a call on this core, for the two digits together.
+
 ## Markdown — `bayan_markdown_*` (1.9.0)
 
 - **Toolchain**: cyrius 6.7.12 · **bayan**: 1.9.0 · `tests/bayan.bcyr`, two runs each. The document

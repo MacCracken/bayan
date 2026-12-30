@@ -43,18 +43,9 @@
 > 1.11.9 (2026-12-23) had no slot: cyrius 6.8.2's work on riscv64. It gave the f64 table's readers their fence there, said what
 > divides in `src/u128.cyr`, and moved the pin to 6.8.1.
 > 1.11.10 (2026-12-29) had no slot: the pin moved to 6.8.6, whose release has the riscv64 compiler, and CI got the riscv64 job
-> 1.11.9 had left. What is still open for riscv64 is the next section.
-
-## riscv64 — a hardware division
-
-CI builds bayan for riscv64 and runs it under qemu since 1.11.10. 1.11.9's test files also passed on an Orange Pi RV2.
-
-- **A hardware division for riscv64.** `bayan_u128_divmod` by a divisor below 2^64 and `bayan_u64_mulmod` divide bit by bit
-  there. The answers are right, and a call costs 473 to 513 times a plain `(a * b) % m` on that board (591 to 658 under qemu), as
-  aarch64's did through 1.5.9 and 1.6.1. riscv64 has `divu`, `remu` and `mulhu`; RV64GC has no instruction that counts leading
-  zeros, which aarch64's block starts with, so the block is that one (Knuth's Algorithm D in two 32-bit digits) with the shift
-  found another way. Done when `tests/mulmod_speed.cyr` is under its limit of 50 on riscv64 and a step of the riscv64 job, the u128
-  vectors and `tests/u128_fastpath.tcyr` pass there, and `scripts/check-arch-arms.py` wants an asm block on riscv64.
+> 1.11.9 had left.
+> 1.11.11 (2026-12-30) shipped the riscv64 slot whole and removed it: a hardware division, so nothing is open for riscv64.
+> The pin moved to 6.8.7.
 
 ## 1.12.0 — the frozen surface
 

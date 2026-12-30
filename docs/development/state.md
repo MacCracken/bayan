@@ -2,11 +2,16 @@
 
 > Refreshed every release. CLAUDE.md is preferences/process/procedures
 > (durable); this file is **state** (volatile).
-> Last refreshed: 2026-12-29.
+> Last refreshed: 2026-12-30.
 
 ## Version
 
-**1.11.10** — a patch, for the pin: **6.8.1 → 6.8.6**, a released cyrius. Every bundle is 1.11.9's but for its version line. CI has
+**1.11.11** — a patch, the roadmap's riscv64 slot whole: `bayan_u64_mulmod` and `bayan_u128_divmod` by a divisor below 2^64 divide
+in hardware on riscv64, each in an asm block of its own, where they divided bit by bit. On an Orange Pi RV2 a mulmod is
+63–73 ns (12.0–12.6 µs before) and a divmod 164–166 ns (11.9–13.0 µs). No answer changes. On every other target a program over
+each bundle is 1.11.10's byte for byte. No name added, renamed or removed. Pin **6.8.6 → 6.8.7**, a released cyrius.
+
+Before it, **1.11.10** — a patch, for the pin: **6.8.1 → 6.8.6**, a released cyrius. Every bundle is 1.11.9's but for its version line. CI has
 a riscv64 job, and its check that a JSON-only program carries no Unicode tables can fail again: 6.8.6's default dead-code pass
 had made it blind.
 
@@ -368,6 +373,11 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
 
 ## Toolchain
 
+- **1.11.11 moved the pin 6.8.6 → 6.8.7**, both released. `lib/` is the 6.8.7 slot's, file for file (129 files, `deps
+  --verify`: 129 verified; none is new), synced in an isolated home. The 1.11.10 sources needed no change, and `distlib --all`
+  left `dist/` byte-identical, before the division went in. None of what 6.8.7 changes for a program meets bayan: no test
+  loses its `assert_summary()`, no function ends without the value its caller reads, and bayan declares no struct. The new
+  code gives the same answers on 6.8.6, without a warning.
 - **1.11.10 moved the pin 6.8.1 → 6.8.6**, both released. `lib/` is the 6.8.6 slot's, file for file, which is the tag's (129
   files, `deps --verify`: 129 verified; `sbi`, `thread_chan` and `utf16` are new), synced in an isolated home. The 1.11.9
   sources passed the suite, the fuzz harnesses and the coverage floor on it unchanged, and `distlib --all` left `dist/`
@@ -481,7 +491,8 @@ diagnostic; 1.4.0 completed the `_a` JSON surface. Carved from cyrius stdlib at
   (1.5.3) → 6.6.0 (1.5.5) → 6.6.2 (1.5.6) → 6.6.6 (1.5.7) → 6.6.9 (1.5.8) → 6.6.11 (1.5.9)
   → 6.6.12 (1.5.10) → 6.6.18 (1.5.12) → 6.7.5 (1.5.13) → 6.7.9 (1.5.14) → 6.7.11 (1.6.0)
   → 6.7.12 (1.6.1) → 6.7.16 (1.10.0) → 6.7.18 (1.11.2) → 6.7.20 (1.11.4) → 6.7.21 (1.11.5)
-  → 6.7.23 (1.11.7) → 6.8.0 (1.11.8) → 6.8.1 (1.11.9) → 6.8.6 (1.11.10).
+  → 6.7.23 (1.11.7) → 6.8.0 (1.11.8) → 6.8.1 (1.11.9) → 6.8.6 (1.11.10)
+  → 6.8.7 (1.11.11).
 - **Caveat on the local snapshot — still live.** `~/.cyrius/versions/<pin>/lib`
   on a machine that also develops cyrius can carry unreleased in-flight edits at
   the same version number: at 6.5.28 its `freelist.cyr` had been edited in place
@@ -498,7 +509,7 @@ is convention rather than necessity), `pdf_flow` (1.11.2 — the flow and table 
 `markdown_entities.cyr`, and from 1.11.2 its generated Unicode tables, `markdown_unicode.cyr`,
 before it), `toml_tree` (1.11.0 — strict TOML into json's value tree; after `json.cyr`, sharing
 nothing with `toml.cyr`) and `tz` (1.11.2 — from darshini 1.8.3; references no other module).
-Re-measured from the tree 2026-12-23 (1.11.9; 1.11.10 changes no module):
+Re-measured from the tree 2026-12-23 (1.11.9), and `u128` at 1.11.11, the only module changed since:
 
 | Module | Lines | Public fns | Canonical prefix |
 |--------|-------|-----------|------------------|
@@ -509,7 +520,7 @@ Re-measured from the tree 2026-12-23 (1.11.9; 1.11.10 changes no module):
 | `src/toml_tree.cyr` | 1278 | 11 | `bayan_toml_v_*` |
 | `src/dtoa.cyr` | 1146 | 7 | `bayan_f64_*` / `bayan_f32_*` |
 | `src/yaml.cyr` | 1491 | 15 | `bayan_yaml_*` |
-| `src/u128.cyr` | 866 | 35 | `bayan_u128_*` / `bayan_u64_*` |
+| `src/u128.cyr` | 1083 | 35 | `bayan_u128_*` / `bayan_u64_*` |
 | `src/tz.cyr` | 944 | 14 | `bayan_tz_*` |
 | `src/cyml.cyr` | 834 | 19 | `bayan_cyml_*` |
 | `src/pdf_flow.cyr` | 780 | 21 | `bayan_pdf_flow_*` / `bayan_pdf_table_*` |
@@ -543,7 +554,8 @@ the derivation of the window in the comment that sets it. It shrank 933 ->
 (`bayan_f64_to_json`), its table, and the lenient parse front.
 
 `u128` grew 692 -> **818** lines at 1.6.2 with no new public function: the aarch64 divmod
-block and the proof in its comment, as 1.5.10's mulmod block did before it (567 -> 688).
+block and the proof in its comment, as 1.5.10's mulmod block did before it (567 -> 688). 1.11.11
+adds riscv64's two blocks (866 -> **1083**), whose comments lean on those proofs.
 
 `json` grew 1922 -> **2153** lines and 69 -> **71** public functions at 1.5.10:
 the flat parser's four scanners and its header contract, `bayan_json_parse_a`,
@@ -563,8 +575,8 @@ this is mutation-verified.
 
 - `src/_compat.cyr` — 155 back-compat aliases (legacy names → `bayan_*`; 1.11.2 added darshini's
   `tz_init` and `tz_offset`; yaml and the 1.5.3 toml escape helpers are new API, no aliases).
-- `dist/bayan.cyr` — **16,891**-line bundle at 1.11.9 and 1.11.10, every module but `pdf.cyr` and `pdf_flow.cyr` (ADR 0019),
-  regenerated by 6.8.6's distlib (16,883 at 1.11.8, 16,859 at 1.11.7, 16,855 at 1.11.6, 31,098 at 1.11.5 with them, 31,107 at 1.11.3, 27,814 at 1.11.2, 23,019 at
+- `dist/bayan.cyr` — **17,108**-line bundle at 1.11.11, every module but `pdf.cyr` and `pdf_flow.cyr` (ADR 0019),
+  regenerated by 6.8.7's distlib (16,891 at 1.11.9 and 1.11.10, 16,883 at 1.11.8, 16,859 at 1.11.7, 16,855 at 1.11.6, 31,098 at 1.11.5 with them, 31,107 at 1.11.3, 27,814 at 1.11.2, 23,019 at
   1.11.1, 22,475 at 1.11.0, 21,104 at 1.10.0, 21,076 at 1.9.0, 17,664 at 1.8.0, 17,459 at 1.7.1, 17,446 at 1.7.0, 17,272 at 1.6.2, 17,146 at 1.6.1, 17,117 at 1.6.0, 17,098 at 1.5.14, 17,567 at 1.5.13),
   regenerated via `cyrius distlib --all` at 1.11.0 on the 6.7.16 pin (a second run is byte-identical). This is the artifact folded into
   `cyrius/lib/bayan.cyr`, with `dist/bayan-pdf.cyr` beside it as `cyrius/lib/bayan-pdf.cyr` from cyrius
@@ -575,7 +587,7 @@ this is mutation-verified.
   sidecar. Canonical `bayan_*` names only. Every sidecar is complete:
   `scripts/consumer-check.sh` builds all 12 bundles from their declared leaves
   alone, and goes red when a needed one is deleted (checked at 1.5.7). Lines and
-  leaf counts below are measured at 1.11.9 (6.8.1's distlib; the same with 6.8.6's at 1.11.10); the base bundle
+  leaf counts below are measured at 1.11.9 (6.8.1's distlib; the same since, but for `bayan-u128`'s lines); the base bundle
   declares 13 (1.5.14 added `math`, 1.11.1 `slice` and `hashseed`; 1.11.2 dropped the `unicode`
   family 1.9.0 had added, so no bundle includes a `lib/unicode` file, and CI refuses one that does).
 
@@ -587,7 +599,7 @@ this is mutation-verified.
   | `bayan-json`   | 4481 | 13 |
   | `bayan-markdown` | 3669 | 5 (carries `markdown_entities.cyr` and `markdown_unicode.cyr`; no `unicode` from 1.11.2) |
   | `bayan-toml`   | 1976 | 8 |
-  | `bayan-u128`   | 877 | 1 |
+  | `bayan-u128`   | 1094 | 1 |
   | `bayan-tz`     | 958 | 4 (1.11.2; syscalls, alloc, string, io) |
   | `bayan-cyml`   | 850 | 6 |
   | `bayan-bigint` | 492 | 2 |
@@ -600,6 +612,17 @@ this is mutation-verified.
   same kind of reason.
 
 ## Tests
+
+**1.11.11: the same 21 test files** (4,321 assertions) and **10 fuzz harnesses**, all green on 6.8.7 on x86_64, and on aarch64 and
+riscv64 under qemu. CI's riscv64 job runs `tests/mulmod_speed.cyr` too: 2.1–2.5× (mulmod) and 5.6–5.7× (divmod) the floor on an
+Orange Pi RV2, about 2× and 8× under qemu, limit 50; 1.11.10 is over it in all 6 rows (411–450× and 475–545×).
+`u128_fastpath` 7 → 10: divmod by a divisor of every width, 1 to 64 bits, against a bit-by-bit reference, with q and r
+written over a and b. `u128.vec` has 786 rows more: every normalising shift (its divisors had 36 of the 64 widths, its moduli
+28), and rows whose first digit is right only when the correction's comparison reads its low half. A mutation pass over the
+153 encoded words (336 mutants) asked for the last ones; aarch64's mulmod had the same gap. The 31 that still survive change
+no answer: the two tests kept for fidelity, one of mulmod's two reductions, its first back-edge, unsigned compares of numbers
+below 2^63, and a shift search that stops one bit short, which costs a correction more and is exact all the same. Not in the tree: 321,220 divisions and 289,923 mulmods, all equal to Python's answers and to 1.11.10's, under qemu
+and on the board.
 
 **1.11.10: the same 21 test files** (4,318 assertions) and **10 fuzz harnesses**, all green on 6.8.6 on x86_64, and on aarch64 and
 riscv64 under qemu, the last in a CI job of its own. No test file changed. `tests/mulmod_speed.cyr` is over its limit in all 6
@@ -930,7 +953,7 @@ guards are what check answers.
 | `static` | format · lint · include audit · nothing reaches the vendored fold (1.6.1) · pdf naming hazards · no `*_by` base beside a typed lookup (every one from 1.11.0) · typed public names: constants `const`, predicates `: bool` (1.10.0) · mulmod and divmod arch arms (divmod 1.6.2; as riscv64 too from 1.11.9) · the f64 table's fence (1.11.9) |
 | `x86_64` | build · smoke 42 · suite · fuzz, plain and under allocator poison (1.11.3) · bench · `coverage --min 100` · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · pdf text extraction cost (1.11.8) · markdown's Unicode tables against `lib/unicode` (1.11.2) |
 | `aarch64` | cross-built, run under qemu: build + smoke · suite · all fuzz harnesses · bench · mulmod and divmod cost · markdown cost (1.9.0) · toml tree cost (1.11.0) · pdf text extraction cost (1.11.8) · the Unicode tables (1.11.2) · pdf output byte-identical to x86_64's · the full bundle and `bayan-pdf` side by side (1.11.6) |
-| `riscv64` | 1.11.10: the `aarch64` job's steps, cross-built and run under qemu, less the mulmod and divmod cost |
+| `riscv64` | 1.11.10: the `aarch64` job's steps, cross-built and run under qemu; with the mulmod and divmod cost from 1.11.11 |
 | `oracles` | pdf writer through `pdfcheck.py` · pdfcheck's text against bayan's reader's (1.11.2) · the test fonts regenerate (1.11.2) · fixture polarity · font metrics (+ regeneration where groff exists) · the PDF glyph-name table (1.11.3) · numeric (u256 from 1.11.3), TOML, CSV (1.7.0), YAML (1.8.0), markdown (1.9.0), TOML tree (1.11.0) and fmtf (1.11.2, cargo) vectors regenerate · the markdown entity (1.9.0) and Unicode (1.11.2) tables regenerate · tz against GNU date and zdump (1.11.2) |
 | `dist` | `distlib --check` · regeneration changes nothing · consumer-check, each bundle from its sidecar alone (1.11.3), incl. the deprecation gate · the full bundle and `bayan-pdf` share no name and run side by side (1.11.6) · the raw include · no bundle includes `lib/unicode`, and a JSON-only program's writable segment stays under 128 KiB (1.11.2; built without the dead-code pass, and beside one that must fail, from 1.11.8; with `CYRIUS_DCE=0` for that from 1.11.10) |
 
@@ -1151,8 +1174,8 @@ by number. Gap 12's cx track is not: what is left of it is the guest heap of cyr
    7.3–7.9× a plain division under qemu, gated by `tests/mulmod_speed.cyr`'s new rows. (It was
    the 2026-09-30 mulmod issue's "third route", not taken at 1.5.10, when no aarch64 mulmod path
    reached it any more.) What stays: a divisor of 2^64 or more is shift-subtract on every target,
-   x86 included, and riscv64 and cx divide bit by bit (riscv64: 473–513× a plain call on an
-   Orange Pi RV2, 1.11.9, and 591–658× under qemu, 1.11.10; a hardware block is in the roadmap). On x86, mulmod with a modulus ≥ 2^63
+   x86 included, and cx divides bit by bit. (riscv64 did too until 1.11.11: 411–450× a plain call
+   on an Orange Pi RV2, and 5.6–5.7× now.) On x86, mulmod with a modulus ≥ 2^63
    takes the hardware-divide wide path at ~13× a plain call; the speed gate's 50× limit does not
    see that path.
 12. **CI has no cx track**, and could have a partial one. The **6.7.12** release tarball, installed at
@@ -1240,9 +1263,9 @@ by number. Gap 12's cx track is not: what is left of it is the guest heap of cyr
   Every CI build, test, fuzz and bench goes through it, so the rule exists once.
 - `scripts/check-arch-arms.py` — **new at 1.5.10.** Applies a function's
   `#ifdef` arms as x86, aarch64, riscv64 (1.11.9) and a target with no `CYRIUS_ARCH_*`
-  macro (cx), and fails when one is left with no arm that sets `result`, or x86/aarch64 with
-  no asm block. Stdlib only. `FN:asm` (1.6.2) checks the asm blocks alone (one on
-  x86 and aarch64, none on riscv64 and cx), for bayan_u128_divmod, whose hardware arms sit in
+  macro (cx), and fails when one is left with no arm that sets `result`, or x86/aarch64/riscv64
+  (1.11.11) with no asm block. Stdlib only. `FN:asm` (1.6.2) checks the asm blocks alone (one on
+  x86, aarch64 and riscv64, none on cx), for bayan_u128_divmod, whose hardware arms sit in
   front of a loop every target compiles. `FN:fence` (1.11.9) checks that `atomic_fence();` is
   there on every target but x86, for dtoa's `_d_once_acquired`.
 - `scripts/gen-numeric-vectors.py` — u128 + f64 vectors from Python, and at
@@ -1285,7 +1308,7 @@ naming exactly its sidecar's leaves, so a consumer includes the bundle alone; `a
 
 No sibling `[deps.NAME]` entries. Since 1.5.10 there is a `cyrius.lock` anyway:
 cyrius ≥ 6.6.9 locks every vendored stdlib file of a stdlib-only project (111
-entries then, 126 at 1.11.9, 129 at 1.11.10). CI verifies it before resolving.
+entries then, 126 at 1.11.9, 129 from 1.11.10). CI verifies it before resolving.
 
 18. **TOML has had half of the audit.** The 1.11.3 audit's TOML auditor stopped before it reported. Both
    parsers had a conformance check (2,523,223 documents against `tomllib`, no disagreement in the tree)
@@ -1300,7 +1323,7 @@ entries then, 126 at 1.11.9, 129 at 1.11.10). CI verifies it before resolving.
 ## Consumers
 
 - **cyrius** — folds `dist/bayan.cyr` → `lib/bayan.cyr`, and from 6.7.22 `dist/bayan-pdf.cyr` →
-  `lib/bayan-pdf.cyr`. The 6.8.6 snapshot carries **1.11.9**, whose code 1.11.10 has. Any consumer of `bayan_u256_mulmod` should recompute what it made
+  `lib/bayan-pdf.cyr`. The 6.8.7 snapshot carries **1.11.10**. Any consumer of `bayan_u256_mulmod` should recompute what it made
   with an earlier one. (At 1.10.0 no other file in 6.7.16's `lib/` declared any of the
   99 constant names, as the roadmap asked.)
 - **prakash** (optics; filed the 1.5.7 issue). ⚠ **Action on re-pin:**

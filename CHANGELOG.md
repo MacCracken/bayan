@@ -2,6 +2,50 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.11] — 2026-12-30
+
+A hardware division for riscv64. **Pin: cyrius 6.8.7** (was 6.8.6), a released cyrius, so nothing holds the tag back. No public
+name is added, renamed or removed, no signature changes, and no answer changes on any target. Nothing here needs 6.8.7: on
+6.8.6 the new code compiles without a warning and gives the same answers.
+
+On x86_64, aarch64, Windows, macOS (both), agnos and cx a program over each of the thirteen bundles is 1.11.10's byte for byte.
+
+### Changed
+
+- **`bayan_u64_mulmod` and `bayan_u64_powmod` are more than 160 times faster on riscv64, and `bayan_u128_divmod` by a divisor
+  below 2^64 more than 70 times** (so are `bayan_u128_div`, `_mod`, `_diveq` and `_modeq`, and the old `u128_*` / `u64_*` names). They
+  divided bit by bit there, 128 rounds a call. Now they divide in hardware, as aarch64 has since 1.5.10 and 1.6.2: the same
+  two-digit division, over riscv64's `divu`, `remu` and `mulhu`. On an Orange Pi RV2:
+
+  | A call | 1.11.10 | 1.11.11 |
+  |---|---:|---:|
+  | `bayan_u64_mulmod` | 12.0 to 12.6 µs | 63 to 73 ns |
+  | `bayan_u64_powmod`, 64-bit exponent and modulus | 1,165 µs | 7.0 µs |
+  | `bayan_u128_divmod`, 128-bit dividend, divisor below 2^64 | 11.9 to 13.0 µs | 164 to 166 ns |
+
+  It runs on any 64-bit RISC-V core with multiply and divide (RV64IM). It uses no Zbb and no float instruction, so a kernel with
+  its float unit off can call it. A divisor of 2^64 or more is still divided bit by bit on every target, and so is every
+  division on cx.
+- `lib/` is 6.8.7's snapshot (129 files, 22 of them moved) and `cyrius.lock` is relocked. `dist/` is regenerated.
+- **What cyrius 6.8.7 changes for a program** (a function that ends without a `return` gives 0; `o = &o2;` copies a struct; what
+  one spelling refuses, every spelling refuses) meets nothing in bayan: its sources and tests needed no change.
+
+### Tests
+
+- **CI's riscv64 job checks what a division costs**, as the x86_64 and aarch64 jobs do: `tests/mulmod_speed.cyr` measures 2.1 to
+  2.5 times a plain `(a * b) % m` call for mulmod and 5.6 to 5.7 for divmod on the board; its limit is 50. 1.11.10 is over it in
+  all six rows (411 to 450).
+- `scripts/check-arch-arms.py` wants an `asm` block on riscv64 now. Without the block every answer is still right, so no suite
+  would see it go.
+- **The u128 vectors take every shift.** The new code has to find a divisor's leading zeros itself. The vectors' divisors had 36
+  of the 64 widths, and their moduli 28; 768 rows more cover each width from 1 to 64 bits. 18 more hold a step of the mulmod
+  division that no row held, on riscv64 or on aarch64. `tests/u128_fastpath.tcyr` has a new group: 3,072 divisions, by a divisor
+  of each width, against a bit-by-bit reference, with the results written over the operands both ways round. 4,321 assertions
+  in the 21 test files (4,318).
+- Not in the repository: 321,220 divisions and 289,923 mulmods, random ones and edges (divisor 1, 2^32 ± 1, 2^63, 2^64 − 1; high
+  word 0 and divisor − 1; more than 40,000 quotient digits that need the correction twice), under qemu and on the board. Every
+  answer is Python's and 1.11.10's.
+
 ## [1.11.10] — 2026-12-29
 
 A patch for the pin. **Pin: cyrius 6.8.6** (was 6.8.1), a released cyrius, so nothing holds the tag back. Each of the thirteen
