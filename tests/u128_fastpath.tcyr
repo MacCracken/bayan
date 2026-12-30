@@ -1,5 +1,6 @@
 # tests/u128_fastpath.tcyr — bayan_u64_mulmod's reduced-operand fast path and powmod's inline
-# shift (1.11.2), held to answers computed without either.
+# shift (1.11.2), and bayan_u128_divmod by a divisor below 2^64 (1.11.11), held to answers computed
+# without them.
 #
 # From 1.11.2 a call whose operands are both below m (unsigned) divides at once: on x86 one asm
 # block tests a < m and b < m before the guards 1.5.2 added, and on aarch64 each udiv/msub
@@ -7,6 +8,12 @@
 # an inline mask instead of a call per bit. Every answer is checked against _u64_mulmod_wide (the
 # 128-bit product and shift-subtract remainder, which neither change touched) and a left-to-right
 # powmod that never shifts right. `cyrius test --aarch64` runs this under qemu, so both arms are held.
+#
+# From 1.11.11 riscv64 has a block of its own in both, and its first step finds the divisor's leading
+# zeros by halves, so every width of divisor is here. `cyrius test --riscv64` runs this under qemu.
+# _u64_mulmod_wide divides with bayan_u128_mod, which takes the hardware path too for a modulus below
+# 2^64 (1.6.2 on aarch64). The third group holds that path: its reference divides bit by bit and calls
+# no divide of bayan's.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -142,6 +149,78 @@ assert_eq(pn, 4573, "powmod: 1,573 edge cases and 3,000 random ones, half with e
 assert_eq(pbad, 0, "powmod: every answer is the reference's");
 assert_eq(bayan_u64_powmod(2, 0xFFFFFFFFFFFFFFFF, 1000000007), _ref_powmod(2, 0xFFFFFFFFFFFFFFFF, 1000000007),
   "powmod: exp = 2^64 - 1 runs all 64 bits");
+
+test_group("divmod by a divisor below 2^64: every width, and results written over the operands");
+# The reference: a bit at a time from the top, for d below 2^64. `over` is the bit that a doubled
+# remainder loses when d has bit 63 set; then the subtraction is right mod 2^64.
+var rf_qh = 0;
+var rf_ql = 0;
+fn _ref_div(ah, al, d): i64 {
+    var rem = 0;
+    var qh = 0;
+    var ql = 0;
+    var k = 127;
+    while (k >= 0) {
+        var over = (rem >> 63) & 1;
+        var limb = al;
+        if (k >= 64) { limb = ah; }
+        rem = (rem << 1) | ((limb >> (k & 63)) & 1);
+        qh = (qh << 1) | ((ql >> 63) & 1);
+        ql = ql << 1;
+        if (over == 1 || _u64_uge(rem, d) == 1) { rem = rem - d; ql = ql | 1; }
+        k = k - 1;
+    }
+    rf_qh = qh;
+    rf_ql = ql;
+    return rem;
+}
+var dv_a: u128 = 0;
+var dv_b: u128 = 0;
+var dv_q: u128 = 0;
+var dv_r: u128 = 0;
+# 1 when q and r hold the reference's answer; the high half of r has to be written too.
+fn _dv_is(q, rr, rem): i64 {
+    if (bayan_u128_lo(q) != rf_ql || bayan_u128_hi(q) != rf_qh) { return 0; }
+    if (bayan_u128_lo(rr) != rem || bayan_u128_hi(rr) != 0) { return 0; }
+    return 1;
+}
+var dbad = 0;
+var dalias = 0;
+var dn = 0;
+var dw = 1;
+while (dw <= 64) {
+    var dt = 0;
+    while (dt < 48) {
+        var top = 1 << (dw - 1);
+        var dd = top | (_rnd() & (top - 1));          # a divisor of dw bits: random, 2^(dw-1), 2^dw - 1
+        if ((dt & 7) == 1) { dd = top; }
+        if ((dt & 7) == 2) { dd = top | (top - 1); }
+        var dh = _rnd();
+        if ((dt & 3) == 0) { dh = dd - 1; }           # the largest first remainder
+        if ((dt & 15) == 3) { dh = 0; }
+        var dl = _rnd();
+        if ((dt & 15) == 4) { dl = 0xFFFFFFFFFFFFFFFF; }
+        var want = _ref_div(dh, dl, dd);
+        bayan_u128_set(&dv_a, dl, dh);
+        bayan_u128_from_u64(&dv_b, dd);
+        bayan_u128_set(&dv_q, 0 - 1, 0 - 1);
+        bayan_u128_set(&dv_r, 0 - 1, 0 - 1);
+        bayan_u128_divmod(&dv_q, &dv_r, &dv_a, &dv_b);
+        if (_dv_is(&dv_q, &dv_r, want) == 0) { dbad = dbad + 1; }
+        bayan_u128_divmod(&dv_a, &dv_b, &dv_a, &dv_b);
+        if (_dv_is(&dv_a, &dv_b, want) == 0) { dalias = dalias + 1; }
+        bayan_u128_set(&dv_a, dl, dh);
+        bayan_u128_from_u64(&dv_b, dd);
+        bayan_u128_divmod(&dv_b, &dv_a, &dv_a, &dv_b);
+        if (_dv_is(&dv_b, &dv_a, want) == 0) { dalias = dalias + 1; }
+        dn = dn + 1;
+        dt = dt + 1;
+    }
+    dw = dw + 1;
+}
+assert_eq(dn, 3072, "divmod: 48 divisions by a divisor of each width from 1 to 64 bits");
+assert_eq(dbad, 0, "divmod: every quotient and remainder is the reference's");
+assert_eq(dalias, 0, "divmod: q and r may be a and b, either way round");
 
 var r = assert_summary();
 syscall(SYS_EXIT, r);

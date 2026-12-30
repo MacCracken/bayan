@@ -22,6 +22,10 @@
 # divisor, each call's high word fed by the last call's answer. Through 1.6.1
 # aarch64 divided bit by bit (128 shift-subtract rounds) while x86 took two
 # hardware `div`; the measurements are in the CHANGELOG [1.6.2] entry.
+# riscv64 (from 1.11.11 in CI; it divided bit by bit through 1.11.10), on
+# cyrius 6.8.7, mulmod / divmod:
+#   an Orange Pi RV2, 1.11.11     2.1-2.5x / 5.6-5.7x   (1.11.10: 411-450x on all six)
+#   riscv64 under qemu, 1.11.11   2-3x / 8-9x           (1.11.10: 475-545x)
 # On a host loaded to 2.7 runnable threads per core, thirty runs per target
 # peaked at 36x (x86, 64-bit row) and 16x (aarch64) and never failed, and the
 # lowest of 45 attempts on 1.5.9 was 383x. 50x has room on both sides.
@@ -29,6 +33,8 @@
 #   cyrius build tests/mulmod_speed.cyr build/mulmod-speed && ./build/mulmod-speed
 #   cyrius build --aarch64 tests/mulmod_speed.cyr build/mulmod-speed-a64
 #   qemu-aarch64 build/mulmod-speed-a64
+#   cyrius build --riscv64 tests/mulmod_speed.cyr build/mulmod-speed-rv
+#   qemu-riscv64 build/mulmod-speed-rv
 #
 # Exit code = the number of rows over the limit.
 

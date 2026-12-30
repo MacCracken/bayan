@@ -333,6 +333,45 @@ def div_edges():
     return rows
 
 
+def every_shift():
+    """(divisions, mulmods) with a divisor of each width from 1 to 64 bits, so
+    that every normalising shift from 0 to 63 is taken (1.11.11). riscv64 has
+    no instruction that counts leading zeros and finds the shift by halves, six
+    steps of which any one can be wrong alone. Through 1.11.10 the divisors
+    of the 128-by-64 rows had 36 of the 64 widths and the moduli of the MM rows
+    28. Each width has its smallest and its largest number and a random one. A
+    divisor meets a dividend whose high word is d - 1, the largest that word
+    can be under it, and a random one; a modulus meets (m - 1)^2 and two
+    operands that have to be reduced."""
+    rnd = random.Random(111111)
+    divs, muls = [], []
+    for w in range(1, 65):
+        for d in (1 << (w - 1), (1 << w) - 1, (1 << (w - 1)) | rnd.getrandbits(w)):
+            d &= (1 << w) - 1
+            divs.append(_div_row(((d - 1) << 64) | rnd.getrandbits(64), d))
+            divs.append(_div_row(rnd.getrandbits(128), d))
+            muls.append((d - 1, d - 1, d))
+            muls.append((rnd.getrandbits(64), rnd.getrandbits(64), d))
+    return divs, muls
+
+
+def low_half_decides():
+    """(a, b, m), a and b below m, whose first quotient digit is right only when
+    the correction's comparison reads its low half: q-hat * vn0 is above
+    rhat * 2^32 and not above rhat * 2^32 + un1 (1.11.11). A random triple is
+    such a one about once in 2^33, and none of the MM rows was: a mulmod
+    without that `or` passed every test on riscv64. Built instead: v is
+    2^63 + 2^s, and a * b * 2^s is a * 2^63 with a = q * 2^32 + 1, so rhat is 0,
+    q-hat is q and un1 is 2^31. Any q up to 2^(31 - s) needs no correction."""
+    rows = []
+    for s in (0, 1, 7, 16, 30):
+        for q in sorted({1, 1 << (30 - s)}):
+            m = (1 << (63 - s)) + 1
+            rows.append(((q << 32) | 1, m - 1, m))
+    assert all(a < m and b < m for a, b, m in rows)
+    return rows
+
+
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "."
     os.makedirs(out_dir, exist_ok=True)
@@ -439,6 +478,22 @@ def main():
         for n in (M64, M64 - 3, M64 - 63, M64 - 127, 1 << 63, (1 << 63) + 1):
             emit("SHL", alo, ahi, n, 0, 0)
             emit("SHR", alo, ahi, n, 0, 0)
+
+    # 1.11.11: every normalising shift, for the search riscv64 makes in place of a `clz`. Appended.
+    divs, muls = every_shift()
+    for a, d in divs:
+        q, r = a // d, a % d
+        alo, ahi = parts(a)
+        qlo, qhi = parts(q)
+        emit("DV", alo, ahi, d, 0, qlo, qhi, r, 0)
+    low = low_half_decides()
+    for a, b, m in muls + low:
+        emit("MM", a, b, m, (a * b) % m)
+    for a, b, d in low:
+        q, r = a * b // d, a * b % d
+        alo, ahi = parts(a * b)
+        qlo, qhi = parts(q)
+        emit("DV", alo, ahi, d, 0, qlo, qhi, r, 0)
 
     p = os.path.join(out_dir, "u128.vec")
     with open(p, "w") as f:

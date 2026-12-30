@@ -28,7 +28,7 @@ defaults:
 #   static     format, lint, include audit, and the source-level naming checks
 #   x86_64     build, smoke, suite, fuzz, bench, coverage, mulmod + divmod cost
 #   aarch64    the same program cross-built for aarch64 and run under qemu, and the two-bundle check
-#   riscv64    the same for riscv64 (1.11.10), without the division's cost
+#   riscv64    the same for riscv64 (1.11.10; with the division's cost from 1.11.11)
 #   oracles    independent oracles: the PDF validator, font metrics, vectors (u128, f64, toml, csv, yaml,
 #              markdown, the toml tree, the f64/f32 printers), the markdown entity and Unicode
 #              tables, and tz against GNU date and zdump
@@ -236,15 +236,17 @@ jobs:
       # arm and an aarch64 arm and nothing else: on cx every call with a, b and
       # m below 2^63 returned 0, and both suites stayed green. This applies the
       # fn's conditionals as each target would and fails when one of them is
-      # left with no arm that sets `result`, or when x86_64 or aarch64 is left
+      # left with no arm that sets `result`, or when x86_64, aarch64 or riscv64 is left
       # with no asm block (a misspelt arch macro drops the hardware arm and every
       # suite still passes, at several times the cost). It is red on the 1.5.9
       # source twice over: cx has no arm, and aarch64 has no hardware one.
       # bayan_u128_divmod (1.6.2) has hardware arms in front of a portable loop
       # every target compiles, so `:asm` checks only the asm blocks: one on
-      # x86_64 and on aarch64, none on cx (whose bytes would be some other
+      # x86_64, aarch64 and riscv64, none on cx (whose bytes would be some other
       # machine's). A misspelt or a widened aarch64 gate each turn it red.
-      # 1.11.9 reads both functions as riscv64 too (no asm block of its own, so none may survive).
+      # 1.11.9 reads both functions as riscv64 too, and from 1.11.11 it wants an asm block there:
+      # riscv64 divides in hardware, and without the block every suite still passes, at 410 to 450
+      # times a plain division.
       - name: u64 mulmod and u128 divmod — every target compiles the right arms
         run: python3 scripts/check-arch-arms.py src/u128.cyr bayan_u64_mulmod bayan_u128_divmod:asm
 
@@ -549,10 +551,10 @@ jobs:
       - name: The full bundle and bayan-pdf work side by side
         run: ./scripts/bundle-split.sh --aarch64 "${RUNNER_TEMP}/bundle-split"
 
-  # --- riscv64 (1.11.10): the aarch64 job's steps, but for the division's cost ------------------
+  # --- riscv64 (1.11.10): the aarch64 job's steps -----------------------------------------------
   # The first pin whose release has cycc_riscv64 and whose backend compiles bayan's 128-bit and float code
-  # is past 6.8.1. `tests/mulmod_speed.cyr` is not run here: bayan divides bit by bit on riscv64 (the
-  # roadmap's "A hardware division for riscv64"), so it is red until that ships.
+  # is past 6.8.1. From 1.11.11 `tests/mulmod_speed.cyr` runs here too: until then bayan divided bit by bit
+  # on riscv64, and its six rows were over their limit.
   riscv64:
     name: riscv64 — cross-built, run under qemu
     runs-on: ubuntu-latest
@@ -604,6 +606,14 @@ jobs:
             ./scripts/no-warnings.sh cyrius build --riscv64 "$b" "build/bench-${n}-rv"
             qemu-riscv64 "build/bench-${n}-rv"
           done
+
+      # The riscv64 half of the x86 job's cost check (see there), from 1.11.11: mulmod was 475-510x and
+      # divmod by a 64-bit divisor 490-545x here on 1.11.10, and they are ~2x and ~8x now.
+      - name: mulmod and 128/64 divmod cost about one division
+        run: |
+          set -euo pipefail
+          ./scripts/no-warnings.sh cyrius build --riscv64 tests/mulmod_speed.cyr build/mulmod-speed-rv
+          qemu-riscv64 build/mulmod-speed-rv
 
       - name: markdown cost grows linearly on pathological inputs
         run: |

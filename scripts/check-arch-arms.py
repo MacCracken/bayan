@@ -15,17 +15,17 @@ directives to the body four times, as x86 (CYRIUS_ARCH_X86), as aarch64
 (CYRIUS_ARCH_AARCH64), as riscv64 (CYRIUS_ARCH_RISCV64, 1.11.9) and as a target
 with none of them (cx, or an architecture nobody has ported yet). Each time,
 the code that survives must set `result`, through an `asm { }` block or a
-`result = ...` statement. On the last two it must also contain no `asm` block:
-bayan has no riscv64 arm, so those bytes would belong to some other machine.
-On x86_64 and aarch64 it must contain one: a misspelt macro (`#ifdef
+`result = ...` statement. On the last one it must also contain no `asm` block:
+those bytes would belong to some other machine. On x86_64, aarch64 and, from
+1.11.11, riscv64 it must contain one: a misspelt macro (`#ifdef
 CYRIUS_ARCH_X86_64`) would otherwise drop the hardware arm, leave the portable
 arm setting `result`, and pass every suite at several times the cost.
 
 A directive it cannot evaluate (`#if` with a comparison, a `#define` inside
 the body) fails the check rather than being guessed at.
 
-`FN:asm` checks the asm blocks only (1.6.2): one survives on x86_64 and on
-aarch64, none on the others. That is for a function whose hardware arms are
+`FN:asm` checks the asm blocks only (1.6.2): one survives on x86_64, aarch64
+and riscv64, none on the last. That is for a function whose hardware arms are
 fast paths in front of portable code that every target compiles, as in
 bayan_u128_divmod, so there is no `result` for an arm to set.
 
@@ -48,7 +48,7 @@ import sys
 TARGETS = (   # (name, predefined macros, must the surviving code hold an asm block?)
     ("x86_64", {"CYRIUS_ARCH_X86"}, True),
     ("aarch64", {"CYRIUS_ARCH_AARCH64"}, True),
-    ("riscv64", {"CYRIUS_ARCH_RISCV64"}, False),
+    ("riscv64", {"CYRIUS_ARCH_RISCV64"}, True),
     ("no CYRIUS_ARCH_* (cx)", set(), False),
 )
 PLAT = {"x86": "CYRIUS_ARCH_X86", "aarch64": "CYRIUS_ARCH_AARCH64", "riscv64": "CYRIUS_ARCH_RISCV64"}
