@@ -33,6 +33,10 @@ just past the last byte, so `buf[pos, end)` is the value as it was written, its 
 - **No option.** A test for the option would run where the store runs, once for each value, and cost about as much.
 - **An end and not a length.** `_len` beside `bayan_json_v_arr_len` and `_obj_len` reads as a count.
 - A value that a program moves into another tree keeps the place it had in its own text.
+- **The place of a pair's name is read back, not kept.** `bayan_json_v_obj_key_pos(v, i, buf, len)` walks from where the
+  value begins, over the colon and the name, to its opening quote. A pair is 16 bytes, the name and the value, with no
+  room for a third word, and a message about a name that is there twice is rare. So the caller hands over the text, and the call
+  costs the length of the name.
 
 ## Consequences
 
@@ -48,6 +52,7 @@ just past the last byte, so `buf[pos, end)` is the value as it was written, its 
 
 ## Alternatives considered
 
+- **A pair of 24 bytes**, to keep the name's place too. Every object of every program would pay for it with memory.
 - **Keep places behind a parse option**, as the filing allowed. It saves the store only for the programs that do not ask, and
   adds a test to all of them. A caller that learns too late that it needs a place would parse again.
 - **A table of places beside the tree.** It leaves the cells alone, and costs a lookup by address, an allocation, and a

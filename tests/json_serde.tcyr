@@ -402,6 +402,52 @@ assert_eq(str_len(bayan_json_v_str(pl_f)), 3, "place: a value at 4 GiB is read")
 assert_eq(_nowhere(pl_f), 1, "no place: and keeps none");
 assert_eq(_nowhere(_far("[1]", 0x100000000)), 1, "no place: an array there");
 
+test_group("json tree: where the name of a pair stands (1.11.12)");
+# Names with quotes, backslashes and colons, and white space of all four kinds on both sides of the colon.
+# A script wrote the text and noted each offset, and Python's json reads the same ten names out of it.
+var kp_doc = "{  \"plain\"\t:\r\n1  ,\"\\\"quote\"\r\n: \t \"v\"\n, \t \"end\\\"\" \t :[2]\t,\r\n\"\\\\\":  {\"in\":3}\r\n,\t\"two\\\\\\\\\"  :\nnull \t ,\n\"\\\\\\\"\"\n:\t1,  \"\\\":\"\t:\r\n\"v\"  ,\"\\\":\\\"a\"\r\n: \t [2]\n, \t \"\" \t :{\"in\":3}\t,\r\n\"long name of several words, with a comma\":  null }";
+var kp = _jt(kp_doc);
+fn _kp(v, i): i64 { return bayan_json_v_obj_key_pos(v, i, kp_doc, strlen(kp_doc)); }
+assert_eq(_kp(kp, 0), 3, "name: the first, behind the bracket");
+assert_eq(_kp(kp, 1), 18, "name: it begins with an escaped quote");
+assert_eq(_kp(kp, 2), 41, "name: it ends with one");
+assert_eq(_kp(kp, 3), 59, "name: it is one backslash");
+assert_eq(_kp(kp, 4), 78, "name: it ends with two");
+assert_eq(_kp(kp, 5), 100, "name: a backslash and a quote");
+assert_eq(_kp(kp, 6), 113, "name: it holds a colon");
+assert_eq(_kp(kp, 7), 128, "name: it holds what looks like the next pair");
+assert_eq(_kp(kp, 8), 150, "name: the empty one");
+assert_eq(_kp(kp, 9), 168, "name: the last");
+assert_eq(_kp(bayan_json_v_obj_val(kp, 3), 0), 67, "name: in an object in the object");
+assert_eq(bayan_json_v_obj_key_pos(_jt("{\"\":0}"), 0, "{\"\":0}", 6), 1, "name: the shortest object that has one");
+# A name that is there twice, the reason to ask for the second one's place.
+assert_eq(bayan_json_v_obj_key_pos(pl_dv, 0, pl_dup, strlen(pl_dup)), 1, "name: there twice, the first");
+assert_eq(bayan_json_v_obj_key_pos(pl_dv, 1, pl_dup, strlen(pl_dup)), 7, "name: and the second");
+# -1 where there is no such name.
+assert_eq(_kp(kp, 0 - 1), 0 - 1, "no name: a pair before the first");
+assert_eq(_kp(kp, 10), 0 - 1, "no name: one past the last");
+assert_eq(_kp(0, 0), 0 - 1, "no name: 0");
+assert_eq(_kp(_jt("[1]"), 0), 0 - 1, "no name: an array");
+assert_eq(bayan_json_v_obj_key_pos(pl_t, 1, "s = 1", 5), 0 - 1, "no name: TOML's tree keeps no places");
+var kp_h = bayan_json_v_obj_new();
+bayan_json_v_obj_set(kp_h, str_from("h"), bayan_json_v_int_new(1));
+assert_eq(_kp(kp_h, 0), 0 - 1, "no name: a pair built by hand");
+# The text has to be the one that was parsed. Nothing outside buf[0, len) is read.
+assert_eq(bayan_json_v_obj_key_pos(kp, 0, kp_doc, 5), 0 - 1, "no name: the text ends before the value");
+fn _kq(buf: cstring): i64 { return bayan_json_v_obj_key_pos(_jt("{\"k\":\"v\"}"), 0, buf, 9); }
+assert_eq(_kq("         "), 0 - 1, "no name: white space up to the value");
+assert_eq(_kq("{\"k\",\"v\"}"), 0 - 1, "no name: no colon");
+assert_eq(_kq("    :\"v\"}"), 0 - 1, "no name: a colon and nothing in front of it");
+assert_eq(_kq("\"k k:\"v\"}"), 0 - 1, "no name: no closing quote");
+assert_eq(_kq("abc\":\"v\"}"), 0 - 1, "no name: no opening quote");
+assert_eq(_kq("\\\"k\":\"v\""), 0 - 1, "no name: the only one is escaped");
+# The name is not compared: a moved value leads to where it was read.
+var kp_m = bayan_json_v_obj_new();
+bayan_json_v_obj_set(kp_m, str_from("other"), bayan_json_v_obj_val(kp, 1));
+assert_eq(_kp(kp_m, 0), 18, "name: under another name, still the one in the text");
+bayan_json_v_obj_set(kp_m, str_from("x"), bayan_json_v_arr_get(bayan_json_v_obj_val(kp, 2), 0));
+assert_eq(_kp(kp_m, 1), 0 - 1, "no name: a value that stood in an array");
+
 test_group("yaml numbers keep their 1.11.1 answers");
 var ym = bayan_yaml_parse(str_from("a: 9223372036854775808\nb: -0\nc: 1e400\nd: 12\n"));
 assert_eq(bayan_json_v_tag(bayan_json_v_obj_get_by_cstr(ym, "a")), JTAG_STR, "yaml: an integer past i64 is a string");

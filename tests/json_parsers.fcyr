@@ -32,6 +32,10 @@
 #       accept is accepted with the same serialisation; and one only the options accept was refused
 #       for a reason an option answers ("duplicate key", "number out of range", "nesting too deep"),
 #       and its serialisation parses back, under the same options, to itself.
+#   (g) every value of an accepted tree keeps its place (1.11.12): it begins and ends with the bytes its
+#       kind has, inside its container and past the value in front of it, and a scalar's text alone
+#       parses to the same scalar. In an object the name's place holds a string that decodes to the name,
+#       with nothing but a colon and white space up to the value. Names there twice included.
 #
 # xorshift64, each iteration seeded from its index, so every iteration replays alone. The heap is
 # rewound before every document. `cyrius fuzz` runs it plain; it also passes under --poison,
@@ -360,6 +364,70 @@ fn fz_parse(buf, len, r): i64 {
     return 0;
 }
 
+# The offset just past the string whose opening quote is at buf[p], or -1.
+fn fz_str_end(buf, p, len): i64 {
+    p = p + 1;
+    while (p < len) {
+        var c = load8(buf + p);
+        if (c == 34) { return p + 1; }
+        if (c == 92) { p = p + 1; }
+        p = p + 1;
+    }
+    return 0 - 1;
+}
+
+# (g) for v, whose text has to lie in buf[lo, hi): its end, or -1.
+var g_placed = 0;
+fn fz_places(v, buf, lo, hi): i64 {
+    var p = bayan_json_v_pos(v);
+    var e = bayan_json_v_end(v);
+    if (p < lo || e <= p || e > hi) { return 0 - 1; }
+    g_placed = g_placed + 1;
+    var t = bayan_json_v_tag(v);
+    if (t != JTAG_ARR && t != JTAG_OBJ) {
+        var ps[_JP_STATE_SIZE];
+        var w = bayan_json_v_parse_opts(&ps, buf + p, e - p, JSON_OPT_KEEP_OUT_OF_RANGE, 0);
+        if (bayan_json_v_pos(w) != 0 || bayan_json_v_end(w) != e - p) { return 0 - 1; }
+        if (bayan_json_v_tag(w) != t) { return 0 - 1; }
+        if (t != JTAG_STR) { if (load64(w + 8) != load64(v + 8)) { return 0 - 1; } return e; }
+        if (str_eq(bayan_json_v_str(w), bayan_json_v_str(v)) != 1) { return 0 - 1; }
+        return e;
+    }
+    var open = 91;
+    if (t == JTAG_OBJ) { open = 123; }
+    if (load8(buf + p) != open || load8(buf + e - 1) != open + 2) { return 0 - 1; }
+    var at = p + 1;
+    var i = 0;
+    if (t == JTAG_ARR) {
+        while (i < bayan_json_v_arr_len(v)) {
+            at = fz_places(bayan_json_v_arr_get(v, i), buf, at, e - 1);
+            if (at < 0) { return 0 - 1; }
+            i = i + 1;
+        }
+        return e;
+    }
+    while (i < bayan_json_v_obj_len(v)) {
+        var x = bayan_json_v_obj_val(v, i);
+        var k = bayan_json_v_obj_key_pos(v, i, buf, hi);
+        if (k < at) { return 0 - 1; }
+        var ke = fz_str_end(buf, k, bayan_json_v_pos(x));
+        if (ke < 0) { return 0 - 1; }
+        if (str_eq(bayan_json_v_str(bayan_json_v_parse_buf(buf + k, ke - k)), bayan_json_v_obj_key(v, i)) != 1) { return 0 - 1; }
+        var colons = 0;
+        while (ke < bayan_json_v_pos(x)) {
+            var c = load8(buf + ke);
+            if (c == 58) { colons = colons + 1; }
+            elif (c != 32 && c != 9 && c != 10 && c != 13) { return 0 - 1; }
+            ke = ke + 1;
+        }
+        if (colons != 1) { return 0 - 1; }
+        at = fz_places(x, buf, ke, e - 1);
+        if (at < 0) { return 0 - 1; }
+        i = i + 1;
+    }
+    return e;
+}
+
 # (f), on the document at the fence. `def_v` and `def_msg` are the defaults' tree and message, and
 # `def_s` the tree's serialisation.
 fn fz_check_opts(len, def_v, def_msg, def_s): i64 {
@@ -375,6 +443,7 @@ fn fz_check_opts(len, def_v, def_msg, def_s): i64 {
         }
         return 1;
     }
+    if (fz_places(v, g_fence - len, 0, len) < 0) { return fz_fail("(g) a value's place is not its text", len); }
     var s1 = bayan_json_v_build(v);
     if (def_v != 0) {
         if (str_eq(s1, def_s) != 1) { return fz_fail("(f) the options change a document the defaults accept", len); }
@@ -488,10 +557,12 @@ fn main(): i64 {
     fz_say("json parsers fuzz: "); fz_num(to - from); fz_say(" documents ("); fz_num(accepted);
     fz_say(" accepted) through the tree, stream and flat parsers, each at a PROT_NONE page and");
     fz_say(" inside a larger buffer, "); fz_num(g_opt_only); fz_say(" more under the options; ");
+    fz_num(g_placed); fz_say(" places; ");
     fz_num(g_bad); fz_say(" wrong\n");
     if (g_bad > 0) { return 1; }
     # A full run that never met an options-only document checked half of (f).
     if (to - from > 1 && g_opt_only == 0) { return 1; }
+    if (to - from > 1 && g_placed < 100000) { return 1; }
     return 0;
 }
 

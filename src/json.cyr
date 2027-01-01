@@ -1322,6 +1322,45 @@ fn bayan_json_v_end(v): i64 {
     return (w & 0xFFFFFFFF) + n;
 }
 
+# Where the name of an object's i-th pair begins (1.11.12): the offset of its opening quote in
+# buf[0, len), the text that v was parsed from. For a message about a field that should not be there,
+# or is there twice (JSON_OPT_KEEP_DUPLICATES).
+#
+# A pair has no room for a place, so this reads the text back from where the value begins, over the
+# colon and the name: its cost is the length of the name. -1 when i is no pair of v, when the value
+# keeps no place, and when what stands in front of it is no name. It does not compare the name: for a
+# value that a program moved under another one, it is the place of the name that the value had.
+fn bayan_json_v_obj_key_pos(v, i, buf, len): i64 {
+    var p = bayan_json_v_pos(bayan_json_v_obj_val(v, i));
+    if (p < 0 || p >= len) { return 0 - 1; }
+    p = _jp_ws_before(buf, p);
+    if (p == 0 || load8(buf + p - 1) != 58) { return 0 - 1; }       # :
+    p = _jp_ws_before(buf, p - 1);
+    if (p == 0 || load8(buf + p - 1) != 34) { return 0 - 1; }       # the closing quote
+    p = p - 1;
+    # Inside a string every quote is escaped, so the opening quote is the first one back that has no
+    # backslash in front of it, or an even number of them.
+    while (p > 0) {
+        p = p - 1;
+        if (load8(buf + p) == 34) {
+            var b = p;
+            while (b > 0 && load8(buf + b - 1) == 92) { b = b - 1; }
+            if (((p - b) & 1) == 0) { return p; }
+        }
+    }
+    return 0 - 1;
+}
+
+# The end of the text in front of buf[p], once the white space there is skipped.
+fn _jp_ws_before(buf, p): i64 {
+    while (p > 0) {
+        var c = load8(buf + p - 1);
+        if (c != 32 && c != 9 && c != 10 && c != 13) { break; }
+        p = p - 1;
+    }
+    return p;
+}
+
 # Return v as Str ptr if v is JTAG_STR, else 0.
 fn bayan_json_v_str(v): i64 {
     if (v == 0) { return 0; }
