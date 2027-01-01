@@ -30,8 +30,8 @@ defaults:
 #   aarch64    the same program cross-built for aarch64 and run under qemu, and the two-bundle check
 #   riscv64    the same for riscv64 (1.11.10; with the division's cost from 1.11.11)
 #   oracles    independent oracles: the PDF validator, font metrics, vectors (u128, f64, toml, csv, yaml,
-#              markdown, the toml tree, the f64/f32 printers), the markdown entity and Unicode
-#              tables, and tz against GNU date and zdump
+#              markdown, the toml tree, the f64/f32 printers), tomllib over what the TOML writer
+#              writes, the markdown entity and Unicode tables, and tz against GNU date and zdump
 #   dist       the bundles, their regeneration, the consumer/deprecation gate, and the check that the
 #              full bundle and bayan-pdf share no name and work in one program (1.11.6)
 #
@@ -379,7 +379,8 @@ jobs:
 
       # And for the TOML tree parser (1.11.0): a table of n keys, n tables, n array-of-tables
       # elements, n dotted keys, n sub-table headers, long arrays, inline tables and strings. Its key
-      # index keeps each line O(1); every vector would still pass without it, only slower.
+      # index keeps each line O(1); every vector would still pass without it, only slower. From
+      # 1.11.12 the trees of the same documents are written back, and that cost must grow as evenly.
       - name: toml tree cost grows linearly
         run: |
           set -euo pipefail
@@ -876,6 +877,17 @@ jobs:
           python3 -W error scripts/gen-toml-tree-vectors.py --sums \
             | diff - <(grep '^cf_row(CF' tests/toml_conformance.tcyr) \
             || { echo "::error::toml conformance digests differ from scripts/gen-toml-tree-vectors.py --sums"; exit 1; }
+
+      # The other direction (1.11.12): 20,000 random trees, spelled as JSON or TOML by the script, are
+      # read by bayan and written as TOML, and tomllib has to read each text as the tree the script
+      # began with: types, float bits, signs, dates and order. bayan's own reader cannot be the only
+      # judge of its writer, for one misreading in both would pass.
+      - name: TOML — tomllib reads what bayan writes
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ./scripts/no-warnings.sh cyrius build tests/toml_build_oracle.cyr build/toml-build-oracle
+          python3 -W error scripts/toml-build-oracle.py build/toml-build-oracle
 
       # The HTML5 entity table src/markdown_entities.cyr is generated from
       # Python's html.entities.html5, the WHATWG list CommonMark names (stdlib,

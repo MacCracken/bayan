@@ -1,0 +1,264 @@
+# writer fuzz harness — what the writers write goes back through the parsers (1.11.12).
+#
+# TREES: bayan_toml_v_build. Random trees made of every kind of value that TOML has, with names that are
+# bare, names that need quotes, and the empty one. One in four gets one defect.
+#   (a) a sound tree is written, and bayan_toml_v_parse reads the text as the same tree: the names, the
+#       values to the bit, lists in order, the kinds of dates. The values of a table keep their order, and
+#       its tables theirs.
+#   (b) writing what was read gives the same bytes.
+#   (c) a tree with one defect (a null, an integer past i64, a name twice, a byte that is not UTF-8, a
+#       date whose text is none) is refused with that defect's reason.
+#   (d) one write in eight has one allocation refused: 0 and "out of memory".
+#
+# xorshift64, seeded as tests/json.fcyr is, so a failure reproduces exactly.
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/result.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/toml_tree.cyr"
+
+var g_x = 0x9E3779B97F4A7C15;
+fn xs64(): i64 {
+    g_x = g_x ^ (g_x << 13);
+    g_x = g_x ^ (g_x >> 7);
+    g_x = g_x ^ (g_x << 17);
+    return g_x;
+}
+# Uniform in 0..n-1.
+fn fz_rand(n): i64 { return (xs64() >> 1) % n; }
+
+fn fz_say(m: cstring): i64 { return print(m, strlen(m)); }
+var g_bad = 0;
+fn fz_fail(what: cstring, s): i64 {
+    g_bad = g_bad + 1;
+    if (g_bad <= 10) {
+        fz_say("write fuzz: "); fz_say(what); fz_say(": [");
+        if (s != 0) { print(str_data(s), str_len(s)); }
+        fz_say("]\n");
+    }
+    return 0;
+}
+
+# --- trees -------------------------------------------------------------------
+fn fz_word(k): cstring {
+    switch (k) {
+        case 0: return "a";
+        case 1: return "b";
+        case 2: return "c-1";
+        case 3: return "D_2";
+        case 4: return "";
+        case 5: return "a.b";
+        case 6: return "\xc3\xa9";
+        case 7: return "q\"\\";
+        case 8: return "\x01\x7f\t\n\r\x0c\x08";
+        case 9: return "entries";
+        case 10: return "sp ace";
+        case 11: return "a longer text than one word, and then some";
+    }
+    return "\xf0\x9f\x98\x80";
+}
+fn fz_date(k): cstring {
+    switch (k) {
+        case 0: return "1979-05-27T07:32:00Z";
+        case 1: return "1979-05-27 00:32:00.999-07:00";
+        case 2: return "2000-02-29t07:32:00";
+        case 3: return "1979-05-27";
+    }
+    return "07:32:00.5";
+}
+var g_defect = 0;      # the defect still to plant, 0 for none
+var g_planted = 0;
+fn fz_str(): Str {
+    if (g_defect == 4 && fz_rand(6) == 0) { g_planted = 4; g_defect = 0; return str_from("a\xc3"); }
+    var sb = str_builder_new();
+    var n = fz_rand(3);
+    while (n > 0) { str_builder_add_cstr(sb, fz_word(fz_rand(13))); n = n - 1; }
+    return str_builder_build(sb);
+}
+fn fz_scalar(): i64 {
+    if (g_defect == 1 && fz_rand(6) == 0) { g_planted = 1; g_defect = 0; return bayan_json_v_null(); }
+    if (g_defect == 2 && fz_rand(6) == 0) { g_planted = 2; g_defect = 0; return bayan_json_v_uint_new(0 - 1 - fz_rand(9)); }
+    if (g_defect == 5 && fz_rand(6) == 0) {
+        g_planted = 5; g_defect = 0;
+        var d = bayan_toml_v_datetime_new(str_from("1979-05-27"));
+        store8(str_data(bayan_json_v_str(d)) + 5, 50);      # month 25
+        return d;
+    }
+    var k = fz_rand(8);
+    if (k == 0) { return bayan_json_v_int_new(xs64()); }
+    if (k == 1) { return bayan_json_v_int_new(fz_rand(200) - 100); }
+    if (k == 2) { return bayan_json_v_float_new(f64_from(fz_rand(2000000) - 1000000)); }
+    if (k == 3) {
+        var bits = xs64();
+        if ((bits & 0x7FF0000000000000) == 0x7FF0000000000000) { bits = bits & 0xFFF0000000000000; }
+        return bayan_json_v_float_new(bits);
+    }
+    if (k == 4) { return bayan_json_v_bool_new(fz_rand(2)); }
+    if (k == 5) { return bayan_toml_v_datetime_new(str_from(fz_date(fz_rand(5)))); }
+    if (k == 6) {
+        var q = 0x7FF8000000000000;
+        if (fz_rand(2) == 0) { q = 0xFFF8000000000000; }
+        return bayan_json_v_float_new(q);
+    }
+    return bayan_json_v_str_new(fz_str());
+}
+fn fz_value(d): i64 {
+    var r = fz_rand(20);
+    if (d > 6 || r < 11) { return fz_scalar(); }
+    if (r < 15) { return fz_table(d + 1); }
+    var a = bayan_json_v_arr_new();
+    var n = fz_rand(4);
+    while (n > 0) {
+        if (r < 18) { bayan_json_v_arr_push(a, fz_table(d + 1)); }
+        else { bayan_json_v_arr_push(a, fz_value(d + 1)); }
+        n = n - 1;
+    }
+    return a;
+}
+fn fz_table(d): i64 {
+    var t = bayan_json_v_obj_new();
+    var n = fz_rand(5);
+    while (n > 0) {
+        var k = fz_str();
+        if (bayan_json_v_obj_get_by_str(t, k) == 0) { bayan_json_v_obj_set(t, k, fz_value(d)); }
+        elif (g_defect == 3) { g_planted = 3; g_defect = 0; bayan_json_v_obj_set(t, k, fz_scalar()); }
+        n = n - 1;
+    }
+    return t;
+}
+fn fz_is_below(v): i64 {
+    if (bayan_json_v_is_obj(v)) { return 1; }
+    if (bayan_json_v_arr_len(v) <= 0) { return 0; }
+    var i = 0;
+    while (i < bayan_json_v_arr_len(v)) {
+        if (bayan_json_v_is_obj(bayan_json_v_arr_get(v, i)) == false) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+# (a): the trees are equal, the values of a table in one order and its tables in theirs. With `line` 1
+# the two are on a key's line, where a table is an inline table and keeps one order.
+fn fz_eq(a, b, line): i64 {
+    var t = bayan_json_v_tag(a);
+    if (t != bayan_json_v_tag(b)) { return 0; }
+    if (bayan_toml_v_datetime_kind(a) != bayan_toml_v_datetime_kind(b)) { return 0; }
+    if (t == JTAG_STR) { return str_eq(bayan_json_v_str(a), bayan_json_v_str(b)); }
+    var i = 0;
+    if (t == JTAG_ARR) {
+        if (bayan_json_v_arr_len(a) != bayan_json_v_arr_len(b)) { return 0; }
+        while (i < bayan_json_v_arr_len(a)) {
+            if (fz_eq(bayan_json_v_arr_get(a, i), bayan_json_v_arr_get(b, i), line) == 0) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+    if (t == JTAG_OBJ) {
+        var n = bayan_json_v_obj_len(a);
+        if (n != bayan_json_v_obj_len(b)) { return 0; }
+        var at = 0;
+        var pass = 0;
+        while (pass < 2) {
+            i = 0;
+            while (i < n) {
+                var below = 0;
+                if (line == 0) { below = fz_is_below(bayan_json_v_obj_val(a, i)); }
+                if (below == pass) {
+                    if (str_eq(bayan_json_v_obj_key(a, i), bayan_json_v_obj_key(b, at)) == 0) { return 0; }
+                    if (fz_eq(bayan_json_v_obj_val(a, i), bayan_json_v_obj_val(b, at), 1 - below) == 0) { return 0; }
+                    at = at + 1;
+                }
+                i = i + 1;
+            }
+            pass = pass + 1;
+        }
+        return 1;
+    }
+    return load64(a + 8) == load64(b + 8);
+}
+
+var g_nth = 0 - 1;
+var g_calls = 0;
+fn fz_refuse_nth(state, size): i64 {
+    g_calls = g_calls + 1;
+    if (g_calls == g_nth) { return 0; }
+    return alloc(size);
+}
+
+fn fz_reason(k): cstring {
+    if (k == 1) { return "TOML has no null"; }
+    if (k == 2) { return "integer out of range"; }
+    if (k == 3) { return "duplicate key"; }
+    if (k == 4) { return "invalid utf-8"; }
+    return "invalid date";
+}
+
+var g_written = 0;
+var g_refused = 0;
+var g_oom = 0;
+fn fz_tree(): i64 {
+    g_planted = 0;
+    g_defect = 0;
+    if (fz_rand(4) == 0) { g_defect = 1 + fz_rand(5); }
+    var v = fz_table(0);
+    var dv = default_alloc();
+    var saved = load64(dv);
+    store64(dv, &fz_refuse_nth);
+    g_nth = 0 - 1;
+    g_calls = 0;
+    var s = bayan_toml_v_build_a(dv, v);
+    var calls = g_calls;
+    store64(dv, saved);
+    if (g_planted != 0) {
+        g_refused = g_refused + 1;
+        if (s != 0) { return fz_fail("a defect was written", s); }
+        if (streq(bayan_toml_v_last_error(), fz_reason(g_planted)) != 1) { return fz_fail(bayan_toml_v_last_error(), 0); }
+        return 0;
+    }
+    if (s == 0) { return fz_fail("a sound tree was refused", 0); }
+    g_written = g_written + 1;
+    var w = bayan_toml_v_parse(s);
+    if (w == 0) { return fz_fail("the text does not parse", s); }
+    if (fz_eq(v, w, 0) == 0) { return fz_fail("the text is another tree", s); }
+    if (str_eq(bayan_toml_v_build(w), s) != 1) { return fz_fail("a second write differs", s); }
+    if (fz_rand(8) == 0) {
+        store64(dv, &fz_refuse_nth);
+        g_nth = 1 + fz_rand(calls);
+        g_calls = 0;
+        var o = bayan_toml_v_build_a(dv, v);
+        store64(dv, saved);
+        g_oom = g_oom + 1;
+        if (o != 0) { return fz_fail("a refused allocation still wrote", o); }
+        if (streq(bayan_toml_v_last_error(), "out of memory") != 1) { return fz_fail("refused, but not out of memory", s); }
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var it = 0;
+    while (it < 200000) {
+        alloc_reset();
+        fz_tree();
+        it = it + 1;
+    }
+    fz_say("write fuzz: "); fmt_int(g_written); fz_say(" trees written, "); fmt_int(g_refused); fz_say(" refused, ");
+    fmt_int(g_oom); fz_say(" with a refused allocation; "); fmt_int(g_bad); fz_say(" failures\n");
+    if (g_written < 100000 || g_refused < 5000) {
+        fz_say("write fuzz: too little was checked\n");
+        return 1;
+    }
+    return g_bad != 0;
+}
+
+var r = main();
+sys_exit_group(r);

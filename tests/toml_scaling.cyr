@@ -1,5 +1,5 @@
 # tests/toml_scaling.cyr — bayan_toml_v_parse's cost must grow with its input, not with its square
-# (1.11.0).
+# (1.11.0), and so must bayan_toml_v_build's (1.11.12).
 #
 # A TOML parser has to find a key's table, and refuse a duplicate, on every line. Done by walking
 # the table's pairs, that is O(n) a line and O(n^2) a document: 100,000 keys in one table would cost
@@ -7,6 +7,10 @@
 # in a hash table instead (src/toml_tree.cyr, "The key index"), and a wrong answer cannot show that
 # the index is gone or broken: every vector still agrees with tomllib, only slower. So the cost is
 # checked here, by markdown_scaling.cyr's method.
+#
+# The writer looks for a name that is there twice and copies the name of each table into its header. The
+# rows "written" time it over the trees of the same documents. Their headers are short: that a header
+# repeats its table's whole name is TOML's own cost (src/toml_tree.cyr, "Writing").
 #
 # Each row times one family at two sizes, eight times apart, in the same process: the FASTEST of
 # several runs at each, since load can slow a run down but never speed one up. The row's figure is
@@ -86,8 +90,11 @@ fn build(f, k): i64 {
     return n;
 }
 
-# The fastest of ROUNDS parses of g_buf[0..n), in ns. A parse that fails is a failed row.
+# The fastest of ROUNDS parses of g_buf[0..n), in ns, or with g_write 1 of ROUNDS writes of its tree. A
+# document that is refused is a failed row.
+var g_write = 0;
 fn best(n): i64 {
+    if (g_write == 1) { return best_write(n); }
     var b = 0;
     var r = 0;
     while (r < ROUNDS) {
@@ -97,6 +104,28 @@ fn best(n): i64 {
         var dt = clock_now_ns() - t0;
         if (d == 0) {
             say("  the document did not parse: ");
+            say(bayan_toml_v_last_error());
+            say("\n");
+            return 0 - 1;
+        }
+        if (r == 0 || dt < b) { b = dt; }
+        r = r + 1;
+    }
+    if (b < 1) { b = 1; }
+    return b;
+}
+
+fn best_write(n): i64 {
+    alloc_reset();
+    var d = bayan_toml_v_parse_buf_a(default_alloc(), g_buf, n);
+    var b = 0;
+    var r = 0;
+    while (r < ROUNDS) {
+        var t0 = clock_now_ns();
+        var s = bayan_toml_v_build_a(default_alloc(), d);
+        var dt = clock_now_ns() - t0;
+        if (s == 0) {
+            say("  the tree was not written: ");
             say(bayan_toml_v_last_error());
             say("\n");
             return 0 - 1;
@@ -139,7 +168,7 @@ fn main(): i64 {
     alloc_init();
     g_buf = mmap_anon(CAP);
     if (g_buf == 0) { say("toml scaling: mmap failed\n"); return 99; }
-    say("bayan_toml_v_parse: time ratio over input ratio, between two sizes of each input\n");
+    say("bayan_toml_v_parse and _build: time ratio over input ratio, between two sizes of each input\n");
     var slow = 0;
     slow = slow + row(0, "keys in the root table     ", 5000, 40000);
     slow = slow + row(1, "tables                     ", 5000, 40000);
@@ -149,6 +178,14 @@ fn main(): i64 {
     slow = slow + row(5, "array values               ", 20000, 160000);
     slow = slow + row(6, "inline-table keys          ", 5000, 40000);
     slow = slow + row(7, "string escapes             ", 20000, 160000);
+    g_write = 1;
+    slow = slow + row(0, "written: root keys         ", 5000, 40000);
+    slow = slow + row(1, "written: tables            ", 5000, 40000);
+    slow = slow + row(2, "written: [[sections]]      ", 5000, 40000);
+    slow = slow + row(4, "written: sub-tables        ", 5000, 40000);
+    slow = slow + row(5, "written: array values      ", 20000, 160000);
+    slow = slow + row(6, "written: inline-table keys ", 5000, 40000);
+    slow = slow + row(7, "written: string escapes    ", 20000, 160000);
     return slow;
 }
 

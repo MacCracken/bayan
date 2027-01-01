@@ -110,5 +110,269 @@ assert_eq(bayan_toml_v_parse(str_from("d = 1979-02-29\n")), 0, "reader: a day th
 assert_streq(bayan_toml_v_last_error(), "invalid date", "reader: by name");
 assert_eq(bayan_toml_v_last_error_pos(), 4, "reader: where it stands");
 
+test_group("toml write: values first, then the tables, each under its whole name");
+# What a tree is written as: the text, or "refused at P: reason".
+fn _w(v): i64 {
+    var s = bayan_toml_v_build(v);
+    if (s != 0) { return str_data(s); }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "refused at ");
+    str_builder_add_int(sb, bayan_toml_v_last_error_pos());
+    str_builder_add_cstr(sb, ": ");
+    str_builder_add_cstr(sb, bayan_toml_v_last_error());
+    return str_data(str_builder_build(sb));
+}
+fn _wj(doc: cstring): i64 { return _w(bayan_json_v_parse_buf(doc, strlen(doc))); }
+fn _wt(doc: cstring): i64 { return _w(bayan_toml_v_parse_buf(doc, strlen(doc))); }
+# A root table with the one pair k = v.
+fn _one(k: cstring, v): i64 {
+    var o = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(o, str_from(k), v);
+    return o;
+}
+assert_streq(_wj("{\"b\":1,\"t\":{\"x\":1},\"a\":\"s\"}"),
+  "b = 1\na = \"s\"\n\n[t]\nx = 1\n", "a value behind a table moves in front of it");
+assert_streq(_wj("{\"z\":{\"n\":1},\"v\":1,\"y\":{\"m\":2},\"u\":2}"),
+  "v = 1\nu = 2\n\n[z]\nn = 1\n\n[y]\nm = 2\n", "the values keep their order, and the tables theirs");
+assert_streq(_wj("{\"a\":{\"b\":{\"c\":1}}}"),
+  "[a.b]\nc = 1\n", "a table that holds tables only gets no header");
+assert_streq(_wj("{\"a\":{\"b\":{\"c\":1},\"d\":2},\"e\":{\"f\":{}}}"),
+  "[a]\nd = 2\n\n[a.b]\nc = 1\n\n[e.f]\n", "one that holds a value too gets one; an empty table does");
+assert_streq(_wj("{\"a\":{}}"),
+  "[a]\n", "an empty table is not lost");
+assert_neq(bayan_toml_v_build(bayan_json_v_obj_new()), 0, "an empty root is an empty text and not 0");
+assert_eq(str_len(bayan_toml_v_build(bayan_json_v_obj_new())), 0, "(of length 0)");
+
+test_group("toml write: lists of tables, and every other list");
+assert_streq(_wj("{\"p\":[{\"x\":1},{\"x\":2,\"q\":{\"y\":3}}]}"),
+  "[[p]]\nx = 1\n\n[[p]]\nx = 2\n\n[p.q]\ny = 3\n", "a list of tables is [[name]] sections, and a table in one of them follows it");
+assert_streq(_wj("{\"a\":{\"b\":[{\"c\":[{\"d\":1},{}]}]}}"),
+  "[[a.b]]\n\n[[a.b.c]]\nd = 1\n\n[[a.b.c]]\n", "lists of tables in tables of lists; an empty element stays");
+assert_streq(_wj("{\"n\":[1,\"x\",[2.5,[]],{},{\"k\":1,\"l\":[true]}],\"e\":[]}"),
+  "n = [1, \"x\", [2.5, []], {}, { k = 1, l = [true] }]\ne = []\n", "any other list is one line, and a table in it an inline table");
+assert_streq(_wj("{\"l\":[{\"x\":1},2],\"v\":3}"),
+  "l = [{ x = 1 }, 2]\nv = 3\n", "a list with one value among its tables is a line, and keeps its place");
+assert_streq(_wj("{\"l\":[[{\"x\":{\"y\":[{\"z\":1}]}}]]}"),
+  "l = [[{ x = { y = [{ z = 1 }] } }]]\n", "below a line there are no headers");
+
+test_group("toml write: names");
+assert_streq(_wj("{\"a-b_C9\":1,\"\":2,\"a.b\":3,\"\xC3\xA9\":4,\"q\\\"\\\\\":5,\"sp ace\":6,\"\\t\":7,\"1979\":8}"),
+  "a-b_C9 = 1\n\"\" = 2\n\"a.b\" = 3\n\"\xC3\xA9\" = 4\n\"q\\\"\\\\\" = 5\n\"sp ace\" = 6\n\"\\t\" = 7\n1979 = 8\n", "bare where TOML allows it, else a basic string");
+assert_streq(_wj("{\"\":{\"a.b\":{\"c\":{\"x\":1}}},\"1\":{\"2\":3}}"),
+  "[\"\".\"a.b\".c]\nx = 1\n\n[1]\n2 = 3\n", "the same in a header");
+assert_streq(_wj("{\"l\":[{\"a b\":1,\"c\":2},3]}"),
+  "l = [{ \"a b\" = 1, c = 2 }, 3]\n", "and in an inline table");
+
+test_group("toml write: numbers, booleans and strings");
+assert_streq(_wj("{\"a\":0,\"b\":-1,\"c\":9223372036854775807,\"d\":-9223372036854775808}"),
+  "a = 0\nb = -1\nc = 9223372036854775807\nd = -9223372036854775808\n", "integers, both ends of i64");
+assert_streq(_w(_one("u", bayan_json_v_uint_new(7))), "u = 7\n", "a u64 built by hand that fits i64");
+# The shortest digits that read back, in the form that serde_json writes them, which is always a float to TOML.
+assert_streq(_wj("{\"f\":[1.0,-0.0,0.1,123456.5,1000000000000000.0,1e+16,1e+21,1.7976931348623157e+308,5e-324,1e-7,0.00001,-2.5e-10]}"),
+  "f = [1.0, -0.0, 0.1, 123456.5, 1000000000000000.0, 1e+16, 1e+21, 1.7976931348623157e+308, 5e-324, 1e-7, 0.00001, -2.5e-10]\n", "floats");
+assert_streq(_w(_one("f", bayan_json_v_float_new(f64_from(3)))), "f = 3.0\n", "a whole float stays a float");
+assert_streq(_w(_one("f", bayan_json_v_float_new(0x7FF0000000000000))), "f = inf\n", "an infinity");
+assert_streq(_w(_one("f", bayan_json_v_float_new(0xFFF0000000000000))), "f = -inf\n", "its negative");
+assert_streq(_w(_one("f", bayan_json_v_float_new(0x7FF8000000000000))), "f = nan\n", "NaN");
+assert_streq(_w(_one("f", bayan_json_v_float_new(0xFFF8000000000000))), "f = -nan\n", "a NaN with its sign");
+assert_streq(_w(_one("f", bayan_json_v_float_new(0x7FF0000000000001))), "f = nan\n", "a signalling NaN is a NaN to TOML");
+assert_streq(_wj("{\"t\":true,\"f\":false}"),
+  "t = true\nf = false\n", "booleans");
+assert_streq(_wj("{\"s\":\"say \\\"hi\\\"\\\\ \\u0000\\u0001\\b\\t\\n\\f\\r\\u001b\\u007f \xC3\xA9\xE6\x97\xA5\xF0\x9F\x98\x80\"}"),
+  "s = \"say \\\"hi\\\"\\\\ \\u0000\\u0001\\b\\t\\n\\f\\r\\u001B\\u007F \xC3\xA9\xE6\x97\xA5\xF0\x9F\x98\x80\"\n", "a string, one line whatever is in it");
+# Each byte below 128 at each place of the eight that the scan reads at a time, and past them: the writer's
+# bytes are bayan_toml_escape's, which is the body of a basic string.
+var es_bad = 0;
+var es_c = 0;
+var es_buf[24];
+while (es_c < 128) {
+    var es_i = 0;
+    while (es_i < 19) {
+        memcpy(&es_buf, "plain text and more", 19);
+        store8(&es_buf + es_i, es_c);
+        var es_s = str_new(&es_buf, 19);
+        var es_w = str_builder_new();
+        str_builder_add_cstr(es_w, "k = \"");
+        str_builder_add(es_w, bayan_toml_escape(es_s));
+        str_builder_add_cstr(es_w, "\"\n");
+        if (str_eq(bayan_toml_v_build(_one("k", bayan_json_v_str_new(es_s))), str_builder_build(es_w)) != 1) { es_bad = es_bad + 1; }
+        es_i = es_i + 1;
+    }
+    es_c = es_c + 1;
+}
+assert_eq(es_bad, 0, "every byte below 128 is escaped as bayan_toml_escape does it, or not at all");
+
+test_group("toml write: dates and times keep their kind and their text");
+assert_streq(_wt("a = 1979-05-27 07:32:00Z\nb = 1979-05-27T07:32:00.5\nc = [07:32:00, 1979-05-27, { t = 1979-05-27t00:00:00-07:00 }]\n"),
+  "a = 1979-05-27 07:32:00Z\nb = 1979-05-27T07:32:00.5\nc = [07:32:00, 1979-05-27, { t = 1979-05-27t00:00:00-07:00 }]\n", "each of the four, on a line, in a list and in an inline table");
+assert_streq(_wt("s = \"1979-05-27\"\n"),
+  "s = \"1979-05-27\"\n", "a string that looks like one stays a string");
+assert_streq(_wj("{\"s\":\"1979-05-27\"}"),
+  "s = \"1979-05-27\"\n", "from JSON too, whose strings keep a place in the same word");
+assert_streq(_w(_one("d", bayan_toml_v_datetime_new(str_from("07:32:00")))), "d = 07:32:00\n", "one made by hand");
+
+test_group("toml write: what was read, and written again");
+assert_streq(_wt("x = 0xFF # a comment\n'y' = '''z'''\n\n[t.u]\nk.l = +1_000\nm = { n = 1 }\n"),
+  "x = 255\ny = \"z\"\n\n[t.u.k]\nl = 1000\n\n[t.u.m]\nn = 1\n", "the tree has no comments, spellings, dotted names or inline tables, so the text has none");
+# The second text is the first one.
+fn _again(doc: cstring): i64 {
+    var s = bayan_toml_v_build(bayan_toml_v_parse_buf(doc, strlen(doc)));
+    return str_eq(bayan_toml_v_build(bayan_toml_v_parse(s)), s);
+}
+assert_eq(_again("b = [1, 2.0]\n[x.y]\nz = {}\n[[q]]\n[[q]]\nd = 07:32:00\n[q.'a b']\n"), 1, "the same bytes the second time");
+var wy = bayan_yaml_parse(str_from("name: web\nports:\n  - 80\n  - 443\nenv:\n  A: x\n"));
+assert_streq(_w(wy), "name = \"web\"\nports = [80, 443]\n\n[env]\nA = \"x\"\n", "a yaml tree");
+var wn = bayan_toml_v_build(bayan_json_v_parse_buf("{\"a\":1}", 7));
+assert_eq(load8(str_data(wn) + str_len(wn)), 0, "the text ends in a NUL that its length does not count");
+
+test_group("toml write: what TOML cannot say is refused, by name and place");
+assert_streq(_w(0), "refused at -1: the root is not a table", "no tree");
+assert_streq(_wj(" [1]"), "refused at 1: the root is not a table", "a root that is a list, and where it stands");
+assert_streq(_wj("\"s\""), "refused at 0: the root is not a table", "a root that is a string");
+assert_streq(_wj("{\"a\":{\"b\":[1,{\"c\":null}]}}"), "refused at 18: TOML has no null", "a null, wherever it is");
+assert_streq(_w(_one("k", bayan_json_v_null())), "refused at -1: TOML has no null", "a null built by hand stands nowhere");
+assert_streq(_w(_one("k", 0)), "refused at -1: TOML has no null", "a pair without a value");
+assert_streq(_wj("{\"a\":18446744073709551615}"), "refused at 5: integer out of range", "an integer past i64");
+# A name twice: in the root, in a table, in an inline table, and past the 32 names that are compared in place.
+fn _wd(doc: cstring): i64 {
+    var ps[_JP_STATE_SIZE];
+    return _w(bayan_json_v_parse_opts(&ps, doc, strlen(doc), JSON_OPT_KEEP_DUPLICATES, 0));
+}
+assert_streq(_wd("{\"x\":1,\"y\":2,\"x\":3}"), "refused at 17: duplicate key", "a name twice, and where the second value stands");
+assert_streq(_wd("{\"t\":{\"x\":1,\"x\":{}}}"), "refused at 16: duplicate key", "a value and a table of one name");
+assert_streq(_wd("{\"l\":[1,{\"x\":1,\"x\":1}]}"), "refused at 19: duplicate key", "in an inline table");
+var dm = bayan_json_v_obj_new();
+var dm_i = 0;
+while (dm_i < 40) {
+    var dm_s = str_builder_new();
+    str_builder_add_cstr(dm_s, "k");
+    str_builder_add_int(dm_s, dm_i);
+    bayan_json_v_obj_set(dm, str_builder_build(dm_s), bayan_json_v_int_new(dm_i));
+    dm_i = dm_i + 1;
+}
+assert_neq(bayan_toml_v_build(dm), 0, "40 names, none twice");
+bayan_json_v_obj_set(dm, str_from("k39"), bayan_json_v_int_new(0));
+assert_streq(_w(dm), "refused at -1: duplicate key", "the 40th there twice");
+# Bytes that are not UTF-8, in a string and in a name. The parsers let none through; a program can.
+assert_streq(_w(_one("k", bayan_json_v_str_new(str_from("a\xC3")))), "refused at -1: invalid utf-8", "a string cut in a character");
+assert_streq(_w(_one("\xFF", bayan_json_v_int_new(1))), "refused at -1: invalid utf-8", "a name");
+assert_streq(_w(_one("\xFF", bayan_json_v_obj_new())), "refused at -1: invalid utf-8", "a name in a header");
+assert_streq(_w(_one("k", bayan_json_v_str_new(0))), "refused at -1: a string is null", "a string cell without a Str");
+var nk = bayan_json_v_obj_new();
+vec_push(load64(nk + 8), _jv_pair_new(0, bayan_json_v_int_new(1)));
+assert_streq(_w(nk), "refused at -1: a key is null", "a pair without a name");
+# A date cell whose text is no date, or a date of another kind.
+var bd = bayan_toml_v_datetime_new(str_from("1979-05-27"));
+store8(str_data(bayan_json_v_str(bd)) + 5, 50);
+assert_streq(_w(_one("d", bd)), "refused at -1: invalid date", "a day in month 25");
+bd = bayan_toml_v_datetime_new(str_from("1979-05-27"));
+store64(bd + 16, TOML_DT_TIME);
+assert_streq(_w(_one("d", bd)), "refused at -1: invalid date", "a day that says it is a time");
+bd = bayan_toml_v_datetime_new(str_from("1979-05-27"));
+store64(bd + 8, str_from("1979-05-27, and more"));
+assert_streq(_w(_one("d", bd)), "refused at -1: invalid date", "a day with something behind it");
+var ut = bayan_json_v_null();
+store64(ut, 99);
+assert_streq(_w(_one("k", ut)), "refused at -1: TOML has no null", "a tag that is none of bayan's");
+
+test_group("toml write: 128 levels, as the parser counts them");
+# A root with n - 1 containers in it, one in the other: tables (k 0), lists (1), tables in lists of tables
+# (2), and the same in lists that hold a number too, so that the tables are inline (3).
+fn _chain(n, k): i64 {
+    var v = bayan_json_v_int_new(1);
+    if (k == 0) { while (n > 1) { v = _one("a", v); n = n - 1; } return _one("a", v); }
+    if (k == 1) {
+        while (n > 1) { var l = bayan_json_v_arr_new(); bayan_json_v_arr_push(l, v); v = l; n = n - 1; }
+        return _one("a", v);
+    }
+    v = _one("a", v);
+    while (n > 2) {
+        var m = bayan_json_v_arr_new();
+        bayan_json_v_arr_push(m, v);
+        if (k == 3) { bayan_json_v_arr_push(m, bayan_json_v_int_new(0)); }
+        v = _one("a", m);
+        n = n - 2;
+    }
+    return v;
+}
+# 1 when n levels are written and read back to the same text.
+fn _lv(n, k): i64 {
+    var s = bayan_toml_v_build(_chain(n, k));
+    if (s == 0) { return 0; }
+    return str_eq(bayan_toml_v_build(bayan_toml_v_parse(s)), s);
+}
+assert_eq(_lv(128, 0), 1, "128 tables");
+assert_eq(_lv(128, 1), 1, "a table and 127 lists");
+assert_eq(_lv(127, 2), 1, "tables in lists of tables, 127 levels");
+assert_eq(_lv(127, 3), 1, "inline tables in lists, 127 levels");
+assert_streq(_w(_chain(129, 0)), "refused at -1: nesting too deep", "129 tables");
+assert_streq(_w(_chain(129, 1)), "refused at -1: nesting too deep", "a table and 128 lists");
+assert_streq(_w(_chain(129, 2)), "refused at -1: nesting too deep", "tables in lists, 129 levels");
+assert_streq(_w(_chain(129, 3)), "refused at -1: nesting too deep", "inline tables in lists, 129 levels");
+# A tree that holds itself ends there too.
+var cy = bayan_json_v_obj_new();
+bayan_json_v_obj_set(cy, str_from("me"), cy);
+bayan_json_v_obj_set(cy, str_from("too"), cy);
+assert_streq(_w(cy), "refused at -1: nesting too deep", "a table in itself, twice");
+var cl = bayan_json_v_arr_new();
+bayan_json_v_arr_push(cl, cl);
+bayan_json_v_arr_push(cl, cl);
+assert_streq(_w(_one("l", cl)), "refused at -1: nesting too deep", "a list in itself, twice");
+
+test_group("toml write: the four entries, and refused memory");
+assert_eq(bayan_toml_v_build(0), 0, "(a refusal first)");
+assert_streq(bayan_toml_v_last_error(), "the root is not a table", "(named)");
+var w_ps[_JP_STATE_SIZE];
+assert_eq(bayan_toml_v_build_ctx(&w_ps, _one("k", 0)), 0, "ctx: a refusal");
+assert_streq(bayan_toml_v_state_error(&w_ps), "TOML has no null", "ctx: its reason is in the caller's state");
+assert_streq(bayan_toml_v_last_error(), "the root is not a table", "ctx: and the globals are not touched");
+assert_eq(str_eq_cstr(bayan_toml_v_build_ctx(&w_ps, _one("k", bayan_json_v_int_new(1))), "k = 1\n"), 1, "ctx: a text");
+assert_streq(bayan_toml_v_state_error(&w_ps), "", "ctx: and no reason");
+assert_eq(str_eq_cstr(bayan_toml_v_build(_one("k", bayan_json_v_int_new(1))), "k = 1\n"), 1, "build: a text");
+assert_streq(bayan_toml_v_last_error(), "", "build: takes the old reason back");
+var w_ar = arena_allocator(65536);
+var w_u = alloc_used();
+var w_s = bayan_toml_v_build_a(w_ar, wy);
+var w_t = bayan_toml_v_build_ctx_a(w_ar, &w_ps, wy);
+assert_eq(alloc_used() - w_u, 0, "the _a forms keep nothing on the default heap");
+assert_eq(str_eq(w_s, w_t), 1, "and write the same");
+# Each request refused alone, over a tree that makes the text, the name and the key set grow.
+var rf_root = bayan_json_v_obj_new();
+bayan_json_v_obj_set(rf_root, str_from("a name that is longer than the sixteen bytes a builder begins with"), bayan_toml_v_parse(bayan_toml_v_build(wy)));
+var rf_many = bayan_json_v_obj_new();
+var rf_i = 0;
+while (rf_i < 70) {
+    var rf_b = str_builder_new();
+    str_builder_add_cstr(rf_b, "key ");
+    str_builder_add_int(rf_b, rf_i);
+    bayan_json_v_obj_set(rf_many, str_builder_build(rf_b), bayan_json_v_float_new(f64_from(rf_i)));
+    rf_i = rf_i + 1;
+}
+bayan_json_v_obj_set(rf_root, str_from("many"), rf_many);
+_rf_arm(0);
+var rf_s = bayan_toml_v_build_a(RF, rf_root);
+var rf_n = RF_C;
+assert_neq(rf_s, 0, "(the tree is written)");
+assert_eq(RF_OUT, 2, "what stays is the text and its Str");
+assert_gt(rf_n, 8, "(and it makes more than eight requests)");
+var rf_bad = 0;
+var rf_kept = 0;
+var rf_k = 1;
+while (rf_k <= rf_n) {
+    _rf_arm(rf_k);
+    if (bayan_toml_v_build_a(RF, rf_root) != 0) { rf_bad = rf_bad + 1; }
+    elif (streq(bayan_toml_v_last_error(), "out of memory") == 0) { rf_bad = rf_bad + 1; }
+    rf_kept = rf_kept + RF_OUT;
+    rf_k = rf_k + 1;
+}
+assert_eq(rf_bad, 0, "each one refused alone is 0, \"out of memory\"");
+assert_eq(rf_kept, 0, "and gives back all it took");
+# So does a tree that is refused for what it holds.
+bayan_json_v_obj_set(rf_root, str_from("last"), bayan_json_v_obj_new());
+bayan_json_v_obj_set(bayan_json_v_obj_get_by_cstr(rf_root, "last"), str_from("n"), 0);
+_rf_arm(0);
+assert_eq(bayan_toml_v_build_a(RF, rf_root), 0, "a null in the last table");
+assert_eq(RF_OUT, 0, "gives back all it took");
+
 var r = assert_summary();
 syscall(SYS_EXIT, r);

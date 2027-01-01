@@ -1,4 +1,5 @@
-# toml_tree.cyr — TOML 1.0.0 into the shared tagged value tree (1.11.0).
+# toml_tree.cyr — TOML 1.0.0 into the shared tagged value tree (1.11.0), and such a tree as TOML
+# (1.11.12: "Writing", at the end of the file).
 # Usage: include "lib/bayan.cyr" (full bundle) or "lib/bayan-toml-tree.cyr" (sublib).
 #
 # bayan_toml_v_parse(src) reads a TOML document into the same 24-byte JTAG_* cells
@@ -1310,4 +1311,358 @@ fn bayan_toml_v_datetime_new_a(a, text: Str): i64 {
 # bayan_toml_v_datetime_new_a through default_alloc().
 fn bayan_toml_v_datetime_new(text: Str): i64 {
     return bayan_toml_v_datetime_new_a(default_alloc(), text);
+}
+
+# === Writing =====================================================================================
+#
+# bayan_toml_v_build(v) writes a tree as a TOML document (1.11.12, ADR 0021), the other direction of
+# bayan_toml_v_parse. That call reads the text as the same tree: every table with its keys and values,
+# every array in its order, integers and floats told apart, a date or time with its kind. A tree that
+# json or yaml made, or a program, is written by the same rules.
+#
+# THE SHAPE. In a table the values come first, `key = value`, one line each. Then come its tables and
+# its arrays of tables, each under a header with the whole name, an empty line in front. A value that
+# stood behind a header would belong to that header's table. So the values of a table keep their order,
+# its tables keep theirs, and the values move to the front; TOML gives the keys of a table no order.
+#   * A table whose keys are all tables gets no header: the headers below it open it. An empty table
+#     gets one, or it would be lost.
+#   * An array that holds tables and nothing else, and at least one, is `[[name]]` sections. Any other
+#     array is one line, and a table in it is an inline table.
+#   * A key is bare where TOML allows it, else a basic string. A string is a basic string on one line,
+#     its bytes as bayan_toml_escape writes them.
+#   * A float has the shortest digits that read back (bayan_f64_to_json_serde), with a `.0` or an
+#     exponent, so it stays a float. Infinities and NaN are `inf`, `-inf`, `nan` and `-nan`. A date or
+#     time is its own text.
+# Comments, empty lines, how a number or a string was spelled, and which tables were inline are not in
+# the tree, so a program that reads a file and writes it loses them. Writing what a written text parses
+# to gives the same bytes again.
+#
+# WHAT TOML CANNOT SAY IS REFUSED, and not changed: 0, with the reason in bayan_toml_v_last_error() or
+# the caller's state, and with the place of the value in the JSON text it was read from as the error's
+# position (bayan_json_v_pos), else -1. Refused are: a root that is no table, a null, an integer past
+# i64 (JTAG_UINT), a name that is there twice in one table, a string or a name that is not UTF-8, a
+# date whose text is none of its kind, and more than 128 levels, counted as the parser counts them.
+#
+# THE COST is the text and the names in the headers. A header repeats the whole name of its table, as
+# TOML has it, so many tables below one long name write that name as many times. The caller's
+# allocator is the limit.
+
+const _TW_A    = 0;    # the allocator
+const _TW_PS   = 8;    # json's per-call state, which holds the error
+const _TW_SB   = 16;   # the builder of the text
+const _TW_PATH = 24;   # the builder of the open table's name, as a header spells it
+const _TW_SIZE = 32;
+
+# Record why the value v cannot be written, and return -1.
+fn _tw_err(w, msg, v): i64 {
+    _jp_set_err(load64(w + _TW_PS), msg, bayan_json_v_pos(v));
+    return 0 - 1;
+}
+
+# Append p[0, n) to the builder sb: 0, or -1 with "out of memory" recorded.
+fn _tw_add(w, sb, p, n): i64 {
+    if (_jb_add_a(load64(w + _TW_A), sb, p, n) == 0) { return 0; }
+    return _tw_err(w, "out of memory", 0);
+}
+
+# The index of the first byte of data[i, n) that a basic string escapes (`"`, `\`, a control byte or
+# DEL), or n: _jb_escape_run's word test, and DEL's.
+fn _tw_plain(data, n, i): i64 {
+    var ones = 0x0101010101010101;
+    var high = 0x8080808080808080;
+    while (i + 8 <= n) {
+        var x = load64(data + i);
+        if (((x - ones * 32) & ~x & high) != 0) { break; }
+        var xq = x ^ (ones * 34);
+        if (((xq - ones) & ~xq & high) != 0) { break; }
+        var xb = x ^ (ones * 92);
+        if (((xb - ones) & ~xb & high) != 0) { break; }
+        var xd = x ^ (ones * 127);
+        if (((xd - ones) & ~xd & high) != 0) { break; }
+        i = i + 8;
+    }
+    while (i < n) {
+        var c = load8(data + i);
+        if (c == 34 || c == 92 || c < 32 || c == 127) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# The Str s as a basic string, into sb. `v` is the value it belongs to, for the error.
+fn _tw_string(w, sb, s, v): i64 {
+    if (s == 0) { return _tw_err(w, "a string is null", v); }
+    var data = str_data(s);
+    var n = str_len(s);
+    if (_jp_utf8_bad(data, 0, n) < n) { return _tw_err(w, "invalid utf-8", v); }
+    if (_tw_add(w, sb, "\"", 1) < 0) { return 0 - 1; }
+    var i = 0;
+    loop {
+        var run = _tw_plain(data, n, i);
+        if (_tw_add(w, sb, data + i, run - i) < 0) { return 0 - 1; }
+        if (run >= n) { break; }
+        var c = load8(data + run);
+        var e[8];
+        var el = 2;
+        store8(&e, 92);
+        if   (c == 34) { store8(&e + 1, 34); }
+        elif (c == 92) { store8(&e + 1, 92); }
+        elif (c ==  8) { store8(&e + 1, 98); }
+        elif (c ==  9) { store8(&e + 1, 116); }
+        elif (c == 10) { store8(&e + 1, 110); }
+        elif (c == 12) { store8(&e + 1, 102); }
+        elif (c == 13) { store8(&e + 1, 114); }
+        else {
+            store8(&e + 1, 117); store8(&e + 2, 48); store8(&e + 3, 48);
+            store8(&e + 4, load8("0123456789ABCDEF" + (c >> 4)));
+            store8(&e + 5, load8("0123456789ABCDEF" + (c & 15)));
+            el = 6;
+        }
+        if (_tw_add(w, sb, &e, el) < 0) { return 0 - 1; }
+        i = run + 1;
+    }
+    return _tw_add(w, sb, "\"", 1);
+}
+
+# The key `k` into sb: bare when every byte may be, else a basic string. `v` is its value.
+fn _tw_key(w, sb, k, v): i64 {
+    if (k == 0) { return _tw_err(w, "a key is null", v); }
+    var data = str_data(k);
+    var n = str_len(k);
+    var i = 0;
+    while (i < n && _tv_bare(load8(data + i))) { i = i + 1; }
+    if (n > 0 && i == n) { return _tw_add(w, sb, data, n); }
+    return _tw_string(w, sb, k, v);
+}
+
+# 0 when no name is there twice in the table v, else -1. The set is json's. (A null name is _tw_key's
+# to refuse.)
+fn _tw_keys(w, v): i64 {
+    var n = bayan_json_v_obj_len(v);
+    if (n < 2) { return 0; }
+    var ks[_JK_SIZE];
+    _jk_init(&ks, load64(w + _TW_A));
+    var i = 0;
+    while (i < n) {
+        var k = bayan_json_v_obj_key(v, i);
+        if (k != 0) {
+            var fresh = _jk_add(&ks, str_data(k), str_len(k));
+            if (fresh <= 0) {
+                _jk_free(&ks);
+                if (fresh == 0) { return _tw_err(w, "duplicate key", bayan_json_v_obj_val(v, i)); }
+                return _tw_err(w, "out of memory", 0);
+            }
+        }
+        i = i + 1;
+    }
+    _jk_free(&ks);
+    return 0;
+}
+
+# A float: its shortest digits, and the three values that have none by their names.
+fn _tw_float(w, bits): i64 {
+    var fb[32];
+    var mag = bits & 0x7FFFFFFFFFFFFFFF;
+    if (mag < 0x7FF0000000000000) {
+        return _tw_add(w, load64(w + _TW_SB), &fb, bayan_f64_to_json_serde(bits, &fb));
+    }
+    var name = "-nan";
+    if (mag == 0x7FF0000000000000) { name = "-inf"; }
+    if (bits == mag) { return _tw_add(w, load64(w + _TW_SB), name + 1, 3); }
+    return _tw_add(w, load64(w + _TW_SB), name, 4);
+}
+
+# The value v on one line. A container here is at `level`; the root table is at 1.
+fn _tw_value(w, v, level): i64 {
+    var sb = load64(w + _TW_SB);
+    if (v == 0) { return _tw_err(w, "TOML has no null", 0); }
+    var t = load64(v);
+    if (t == JTAG_STR) {
+        var kind = bayan_toml_v_datetime_kind(v);
+        var s = load64(v + 8);
+        if (kind == 0) { return _tw_string(w, sb, s, v); }
+        var got[8];
+        if (_tv_dt_end(str_data(s), 0, str_len(s), &got) != str_len(s) || load64(&got) != kind) {
+            return _tw_err(w, "invalid date", v);
+        }
+        return _tw_add(w, sb, str_data(s), str_len(s));
+    }
+    if (t == JTAG_INT || (t == JTAG_UINT && load64(v + 8) >= 0)) {
+        var nb[24];
+        return _tw_add(w, sb, &nb, fmt_int_buf(load64(v + 8), &nb));
+    }
+    if (t == JTAG_FLOAT) { return _tw_float(w, load64(v + 8)); }
+    if (t == JTAG_BOOL) {
+        if (load64(v + 8) == 0) { return _tw_add(w, sb, "false", 5); }
+        return _tw_add(w, sb, "true", 4);
+    }
+    if (t == JTAG_ARR) {
+        if (level > _JP_MAX_DEPTH) { return _tw_err(w, "nesting too deep", v); }
+        var n = bayan_json_v_arr_len(v);
+        if (_tw_add(w, sb, "[", 1) < 0) { return 0 - 1; }
+        var i = 0;
+        while (i < n) {
+            if (i > 0) { if (_tw_add(w, sb, ", ", 2) < 0) { return 0 - 1; } }
+            if (_tw_value(w, bayan_json_v_arr_get(v, i), level + 1) < 0) { return 0 - 1; }
+            i = i + 1;
+        }
+        return _tw_add(w, sb, "]", 1);
+    }
+    if (t == JTAG_OBJ) {
+        if (level > _JP_MAX_DEPTH) { return _tw_err(w, "nesting too deep", v); }
+        if (_tw_keys(w, v) < 0) { return 0 - 1; }
+        var m = bayan_json_v_obj_len(v);
+        if (m == 0) { return _tw_add(w, sb, "{}", 2); }
+        var j = 0;
+        while (j < m) {
+            var open = "{ ";
+            if (j > 0) { open = ", "; }
+            if (_tw_add(w, sb, open, 2) < 0) { return 0 - 1; }
+            if (_tw_pair(w, bayan_json_v_obj_key(v, j), bayan_json_v_obj_val(v, j), level) < 0) { return 0 - 1; }
+            j = j + 1;
+        }
+        return _tw_add(w, sb, " }", 2);
+    }
+    if (t == JTAG_UINT) { return _tw_err(w, "integer out of range", v); }
+    return _tw_err(w, "TOML has no null", v);       # JTAG_NULL, or a tag that no call here makes
+}
+
+# `key = value`, in a table at `level`.
+fn _tw_pair(w, k, v, level): i64 {
+    var sb = load64(w + _TW_SB);
+    if (_tw_key(w, sb, k, v) < 0) { return 0 - 1; }
+    if (_tw_add(w, sb, " = ", 3) < 0) { return 0 - 1; }
+    return _tw_value(w, v, level + 1);
+}
+
+# What a pair's value is to the table it is in: 1 a table, 2 an array of tables, 0 a value on its key's
+# line.
+fn _tw_below(v): i64 {
+    if (v == 0) { return 0; }
+    var t = load64(v);
+    if (t == JTAG_OBJ) { return 1; }
+    if (t != JTAG_ARR) { return 0; }
+    var n = bayan_json_v_arr_len(v);
+    if (n == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var e = bayan_json_v_arr_get(v, i);
+        if (e == 0) { return 0; }
+        if (load64(e) != JTAG_OBJ) { return 0; }
+        i = i + 1;
+    }
+    return 2;
+}
+
+# True when the table v needs a header: it is empty, or holds a value.
+fn _tw_headed(v): bool {
+    var n = bayan_json_v_obj_len(v);
+    var i = 0;
+    while (i < n) {
+        if (_tw_below(bayan_json_v_obj_val(v, i)) == 0) { return true; }
+        i = i + 1;
+    }
+    return n == 0;
+}
+
+# A header line around the open table's name, after an empty line unless the text begins with it.
+fn _tw_header(w, open: cstring, close: cstring, n): i64 {
+    var sb = load64(w + _TW_SB);
+    var path = load64(w + _TW_PATH);
+    if (load64(sb + 8) > 0) { if (_tw_add(w, sb, "\n", 1) < 0) { return 0 - 1; } }
+    if (_tw_add(w, sb, open, n) < 0) { return 0 - 1; }
+    if (_tw_add(w, sb, load64(path), load64(path + 8)) < 0) { return 0 - 1; }
+    return _tw_add(w, sb, close, n + 1);
+}
+
+# What the table v holds, at `level`: its values, then its tables and arrays of tables.
+fn _tw_table(w, v, level): i64 {
+    if (level > _JP_MAX_DEPTH) { return _tw_err(w, "nesting too deep", v); }
+    if (_tw_keys(w, v) < 0) { return 0 - 1; }
+    var n = bayan_json_v_obj_len(v);
+    var below = 0;
+    var i = 0;
+    while (i < n) {
+        var x = bayan_json_v_obj_val(v, i);
+        if (_tw_below(x) != 0) { below = below + 1; }
+        else {
+            if (_tw_pair(w, bayan_json_v_obj_key(v, i), x, level) < 0) { return 0 - 1; }
+            if (_tw_add(w, load64(w + _TW_SB), "\n", 1) < 0) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    var path = load64(w + _TW_PATH);
+    var was = load64(path + 8);
+    i = 0;
+    while (below > 0) {
+        var y = bayan_json_v_obj_val(v, i);
+        var kind = _tw_below(y);
+        if (kind != 0) {
+            below = below - 1;
+            if (was > 0) { if (_tw_add(w, path, ".", 1) < 0) { return 0 - 1; } }
+            if (_tw_key(w, path, bayan_json_v_obj_key(v, i), y) < 0) { return 0 - 1; }
+            if (kind == 1) {
+                if (_tw_headed(y)) { if (_tw_header(w, "[", "]\n", 1) < 0) { return 0 - 1; } }
+                if (_tw_table(w, y, level + 1) < 0) { return 0 - 1; }
+            } else {
+                var m = bayan_json_v_arr_len(y);
+                var j = 0;
+                while (j < m) {
+                    if (_tw_header(w, "[[", "]]\n", 2) < 0) { return 0 - 1; }
+                    if (_tw_table(w, bayan_json_v_arr_get(y, j), level + 2) < 0) { return 0 - 1; }
+                    j = j + 1;
+                }
+            }
+            store64(path + 8, was);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Write the tree v as a TOML document: a NUL-terminated Str, every allocation through `a`. 0 when it is
+# refused, with the reason in the caller's state (bayan_json_parse_state_size() bytes), read with
+# bayan_toml_v_state_error(ps) and _pos(ps). Touches no globals. An empty root table is an empty Str and
+# not 0.
+fn bayan_toml_v_build_ctx_a(a, ps, v): Str {
+    _jp_state_init(ps, 0, 0);
+    var ctx[_TW_SIZE];
+    var w = &ctx;
+    store64(w + _TW_A, a);
+    store64(w + _TW_PS, ps);
+    if (bayan_json_v_is_obj(v) == false) {
+        _tw_err(w, "the root is not a table", v);
+        return 0;
+    }
+    var sb = str_builder_new_a(a);
+    if (sb == 0) { _tw_err(w, "out of memory", 0); return 0; }
+    var path = str_builder_new_a(a);
+    if (path == 0) { _jb_finish_a(a, sb, 0 - 1); _tw_err(w, "out of memory", 0); return 0; }
+    store64(w + _TW_SB, sb);
+    store64(w + _TW_PATH, path);
+    var rc = _tw_table(w, v, 1);
+    _jb_finish_a(a, path, 0 - 1);
+    var s = _jb_finish_a(a, sb, rc);
+    if (s == 0 && rc == 0) { _tw_err(w, "out of memory", 0); }
+    return s;
+}
+
+# bayan_toml_v_build_ctx_a through default_alloc().
+fn bayan_toml_v_build_ctx(ps, v): Str {
+    return bayan_toml_v_build_ctx_a(default_alloc(), ps, v);
+}
+
+# Write the tree v through `a`. The reason of a refusal goes into bayan_toml_v_last_error() / _pos(), as
+# bayan_toml_v_parse_a's does.
+fn bayan_toml_v_build_a(a, v): Str {
+    var ps[_JP_STATE_SIZE];
+    var s = bayan_toml_v_build_ctx_a(a, &ps, v);
+    _toml_v_err_msg = load64(&ps + 24);
+    _toml_v_err_pos = load64(&ps + 32);
+    return s;
+}
+
+# Write the tree v as a TOML document, or 0 with the reason in bayan_toml_v_last_error().
+fn bayan_toml_v_build(v): Str {
+    return bayan_toml_v_build_a(default_alloc(), v);
 }

@@ -315,6 +315,30 @@ fn main(): i64 {
         print("toml bench: the manifest did not parse\n", 39);
         return 1;
     }
+
+    # --- toml write (1.11.12) -----------------------------------------------------
+    # The same manifest's tree written back, and the same tree as JSON beside it, for scale.
+    var ttree = bayan_toml_v_parse(tds);
+    var tw = bench_new("toml_v_build (the same manifest's tree)");
+    bench_batch_start(tw);
+    i = 0;
+    while (i < 1000) {
+        reset_via(tar);
+        bayan_toml_v_build_a(tar, ttree);
+        i = i + 1;
+    }
+    bench_batch_stop(tw, 1000);
+    bench_report(tw);
+    var tj = bench_new("json_v_build (the manifest's tree)");
+    bench_batch_start(tj);
+    i = 0;
+    while (i < 1000) {
+        reset_via(tar);
+        bayan_json_v_build_a(tar, ttree);
+        i = i + 1;
+    }
+    bench_batch_stop(tj, 1000);
+    bench_report(tj);
     print("toml manifest: ", 15);
     fmt_int(str_len(tds));
     print(" bytes\n", 7);

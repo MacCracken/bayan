@@ -1,0 +1,94 @@
+# tests/toml_build_oracle.cyr — bayan_toml_v_build for scripts/toml-build-oracle.py, which asks Python's
+# tomllib to read what it wrote (1.11.12).
+#
+#   cyrius build tests/toml_build_oracle.cyr build/toml-build-oracle
+#   python3 scripts/toml-build-oracle.py build/toml-build-oracle
+#
+# stdin: documents, each {kind: u8, length: u32, bytes}; kind `j` is a JSON document and `t` a TOML one.
+# Each is parsed, and its tree written as TOML. stdout, for each one: {length: u32, 0: u32, text}, or
+# {0xFFFFFFFF, length: u32, reason} when the writer refuses it. The text is also read back here and
+# written again. Exit 1 when that fails or gives other bytes, 3 when a document does not parse, 4 when
+# the input is longer than the buffer.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/toml_tree.cyr"
+
+const TO_CAP = 67108864;
+
+# Write p[0, n) to stdout, whole.
+fn to_out(p, n): i64 {
+    var done = 0;
+    while (done < n) {
+        var k = file_write(1, p + done, n - done);
+        if (k <= 0) { return 0 - 1; }
+        done = done + k;
+    }
+    return 0;
+}
+
+# The record of one document: its text, or the reason.
+fn to_put(s: Str): i64 {
+    var h[8];
+    if (s == 0) {
+        var m: cstring = bayan_toml_v_last_error();
+        store32(&h, 0xFFFFFFFF);
+        store32(&h + 4, strlen(m));
+        to_out(&h, 8);
+        return to_out(m, strlen(m));
+    }
+    store32(&h, str_len(s));
+    store32(&h + 4, 0);
+    to_out(&h, 8);
+    return to_out(str_data(s), str_len(s));
+}
+
+fn main(): i64 {
+    alloc_init();
+    var buf = alloc(TO_CAP);
+    var n = 0;
+    loop {
+        var r = file_read(0, buf + n, TO_CAP - n);
+        if (r <= 0) { break; }
+        n = n + r;
+    }
+    if (n == TO_CAP) { return 4; }
+    var jar = arena_allocator(TO_CAP);
+    var i = 0;
+    var bad = 0;
+    while (i < n) {
+        reset_via(jar);
+        var len = load32(buf + i + 1);
+        var v = 0;
+        if (load8(buf + i) == 106) { v = bayan_json_v_parse_buf_a(jar, buf + i + 5, len); }
+        else { v = bayan_toml_v_parse_buf_a(jar, buf + i + 5, len); }
+        if (v == 0) { return 3; }
+        var s = bayan_toml_v_build_a(jar, v);
+        to_put(s);
+        if (s != 0) {
+            var w = bayan_toml_v_parse_a(jar, s);
+            if (w == 0) { bad = bad + 1; }
+            else {
+                var t = bayan_toml_v_build_a(jar, w);
+                if (t == 0) { bad = bad + 1; }
+                elif (str_eq(s, t) != 1) { bad = bad + 1; }
+            }
+        }
+        i = i + 5 + len;
+    }
+    return bad != 0;
+}
+
+var r = main();
+sys_exit_group(r);
