@@ -40,6 +40,7 @@ Decisions about bayan — what we chose, the context, and the consequences we ac
 | [0017](0017-pdf-embeds-caller-truetype-fonts-as-cid-subsets.md) | The PDF writer embeds the caller's TrueType fonts as CID subsets, and refuses what it cannot show | Accepted |
 | [0018](0018-a-pdf-document-owns-its-caches-and-its-budgets.md) | A PDF document owns what is cached on it, and carries its own budgets | Accepted |
 | [0019](0019-pdf-is-a-bundle-of-its-own-beside-the-full-bundle.md) | PDF is a bundle of its own, beside the full bundle and not in it | Accepted |
+| [0020](0020-every-parsed-json-value-keeps-its-place.md) | Every value the JSON parser makes keeps its place in the text | Accepted |
 
 0001 and 0002 were written at 1.5.0, alongside `bayan_pdf_*`. They record the
 two decisions in that module a future reader is most likely to try to
@@ -91,3 +92,6 @@ took 0013's fourth place out again: cyrius 6.7.20's `f64_parse_n` reads that flo
 0019 was written at 1.11.6, with the user's decision to take PDF out of the full bundle. It supersedes
 one point of 0007, that the full bundle carries every format, and gives the sizes behind it and the
 check that keeps the two bundles apart.
+
+0020 was written at 1.11.12, when the tree's spare word got its second use for a string. It says how a span and the kind of a
+TOML date share it, which is what 0013 asked of a later use.

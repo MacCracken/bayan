@@ -99,11 +99,14 @@ fn bayan_toml_v_state_error(ps): i64 { return bayan_json_state_error(ps); }
 fn bayan_toml_v_state_error_pos(ps): i64 { return bayan_json_state_error_pos(ps); }
 
 # The TOML_DT_* kind of a string cell bayan_toml_v_parse made from a date or time, or 0 for any
-# other cell, for 0, and for every cell json or yaml made (their reserved word is 0).
+# other cell, for 0, and for every cell json or yaml made. A JSON string keeps its span in the same
+# word from 1.11.12 (bayan_json_v_pos): its high half is the length, never 0, and a kind's is 0.
 fn bayan_toml_v_datetime_kind(v): i64 {
     if (v == 0) { return 0; }
     if (load64(v) != JTAG_STR) { return 0; }
-    return load64(v + 16);
+    var w = load64(v + 16);
+    if ((w >> 32) != 0) { return 0; }
+    return w;
 }
 
 # === Small helpers ===============================================================================

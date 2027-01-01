@@ -78,7 +78,8 @@ has.
 - **Negative** — two TOML parsers, with different answers on the documents TOML refuses. The flat
   parser's header points at the tree one, and the CHANGELOG says which to use.
 - **Negative** — the reserved word is now read for one purpose. json's layout comment says so, and
-  a later use of the word has to keep a string's kind or move it.
+  a later use of the word has to keep a string's kind or move it. (1.11.12 uses it again, for the place
+  of a JSON value, and keeps the kind: [ADR 0020](0020-every-parsed-json-value-keeps-its-place.md).)
 - **Negative** — a date is not a type a JSON consumer can switch on. A consumer that must tell
   `d = 1979-05-27` from `d = "1979-05-27"` has to know to ask `bayan_toml_v_datetime_kind`.
 - **Neutral** — strictness costs time. The tree parse of a 3.1 KB manifest takes about 100 µs, the

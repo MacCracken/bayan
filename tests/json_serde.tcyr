@@ -27,6 +27,7 @@ include "src/cyml.cyr"
 include "src/dtoa.cyr"
 include "src/json.cyr"
 include "src/yaml.cyr"
+include "src/toml_tree.cyr"
 
 alloc_init();
 
@@ -305,6 +306,101 @@ assert_eq(bayan_json_v_num_len(bayan_json_v_arr_get(mid, 1)), 18, "span: 18 byte
 assert_neq(_jt("[0]"), 0, "span: a top-level 0 at offset 0 keeps a span");
 assert_eq(bayan_json_v_num_pos(_jt("0")), 0, "span: offset 0, not 'no span'");
 assert_eq(bayan_json_v_num_len(_jt("0")), 1, "span: one byte");
+
+test_group("json tree: every parsed value keeps its place (1.11.12)");
+# Until 1.11.12 only a number did (filed 2027-01-01, from joshua's port: a message could name the field and
+# not say where it stands). 1 when v begins at `at` in doc and is spelled `text` there.
+fn _pl(doc: cstring, v, at, text: cstring): i64 {
+    if (bayan_json_v_pos(v) != at) { return 0; }
+    if (bayan_json_v_end(v) != at + strlen(text)) { return 0; }
+    return memeq(doc + at, text, strlen(text));
+}
+# The filing's seven documents: in each one the value of "tick" begins at byte 8.
+fn _tick(doc: cstring, text: cstring): i64 { return _pl(doc, bayan_json_v_obj_get_by_cstr(_jt(doc), "tick"), 8, text); }
+assert_eq(_tick("{\"tick\":7}", "7"), 1, "place: an integer");
+assert_eq(_tick("{\"tick\":7.5}", "7.5"), 1, "place: a float");
+assert_eq(_tick("{\"tick\":\"seven\"}", "\"seven\""), 1, "place: a string (-1 until 1.11.12)");
+assert_eq(_tick("{\"tick\":null}", "null"), 1, "place: null (-1)");
+assert_eq(_tick("{\"tick\":true}", "true"), 1, "place: true (-1)");
+assert_eq(_tick("{\"tick\":[7]}", "[7]"), 1, "place: an array (-1)");
+assert_eq(_tick("{\"tick\":{\"is\":7}}", "{\"is\":7}"), 1, "place: an object (-1)");
+# Every kind in one document, with white space around each.
+var pl_doc = " \n[ \"a\\\"b\\\\\" , 12.50 , true,false , null,{ }, [ [ 7 ] ] , {\"k\" : [1, 2] }, \"\" ]  ";
+var pl = _jt(pl_doc);
+assert_eq(_pl(pl_doc, pl, 2, "[ \"a\\\"b\\\\\" , 12.50 , true,false , null,{ }, [ [ 7 ] ] , {\"k\" : [1, 2] }, \"\" ]"), 1,
+  "place: the root, past the white space in front of it and without the one behind");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 0), 4, "\"a\\\"b\\\\\""), 1, "place: a string, its escapes and quotes included");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 1), 15, "12.50"), 1, "place: a number, its last zero too");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 2), 23, "true"), 1, "place: true");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 3), 28, "false"), 1, "place: false");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 4), 36, "null"), 1, "place: null");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 5), 41, "{ }"), 1, "place: an empty object, bracket to bracket");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 6), 46, "[ [ 7 ] ]"), 1, "place: an array");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 7), 58, "{\"k\" : [1, 2] }"), 1, "place: an object");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(pl, 8), 75, "\"\""), 1, "place: an empty string");
+assert_eq(_pl(pl_doc, bayan_json_v_arr_get(bayan_json_v_arr_get(pl, 6), 0), 48, "[ 7 ]"), 1, "place: an array in an array");
+assert_eq(_pl(pl_doc, bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(pl, 7), "k"), 65, "[1, 2]"), 1, "place: in an object in an array");
+assert_eq(_pl("null", _jt("null"), 0, "null"), 1, "place: offset 0 is a place, not \"no place\"");
+assert_eq(_pl("\"x\"", _jt("\"x\""), 0, "\"x\""), 1, "place: a string at offset 0");
+var pl_ar = arena_allocator(4096);
+assert_eq(_pl("[1, [] ]", bayan_json_v_arr_get(bayan_json_v_parse_buf_a(pl_ar, "[1, [] ]", 8), 1), 4, "[]"), 1, "place: in a tree an arena holds");
+# The options that keep what the default refuses.
+var pl_dup = "{\"x\":3,\"x\":\"4\"}";
+var pl_dv = bayan_json_v_parse_opts(&JS_PS, pl_dup, strlen(pl_dup), JSON_OPT_KEEP_DUPLICATES, 0);
+assert_eq(_pl(pl_dup, bayan_json_v_obj_val(pl_dv, 1), 11, "\"4\""), 1, "place: the second value of a name that is there twice");
+var pl_inf = bayan_json_v_parse_opts(&JS_PS, "[1e400]", 7, JSON_OPT_KEEP_OUT_OF_RANGE, 0);
+assert_eq(_pl("[1e400]", bayan_json_v_arr_get(pl_inf, 0), 1, "1e400"), 1, "place: a number past the largest double");
+# The number calls answer as before.
+assert_eq(bayan_json_v_num_pos(bayan_json_v_arr_get(pl, 0)), 0 - 1, "place: num_pos of a string is still -1");
+assert_eq(bayan_json_v_num_len(bayan_json_v_arr_get(pl, 0)), 0, "place: and num_len 0");
+assert_eq(bayan_json_v_num_pos(pl), 0 - 1, "place: num_pos of an array is -1");
+assert_eq(bayan_json_v_num_pos(bayan_json_v_arr_get(pl, 1)), bayan_json_v_pos(bayan_json_v_arr_get(pl, 1)), "place: one place for a number, by both calls");
+# What no JSON text holds has none.
+fn _nowhere(v): i64 {
+    if (bayan_json_v_pos(v) != 0 - 1) { return 0; }
+    return bayan_json_v_end(v) == 0 - 1;
+}
+assert_eq(_nowhere(0), 1, "no place: 0");
+assert_eq(_nowhere(bayan_json_v_null()), 1, "no place: null, built by hand");
+assert_eq(_nowhere(bayan_json_v_bool_new(1)), 1, "no place: a boolean");
+assert_eq(_nowhere(bayan_json_v_int_new(7)), 1, "no place: an integer");
+assert_eq(_nowhere(bayan_json_v_uint_new(0 - 1)), 1, "no place: a u64");
+assert_eq(_nowhere(bayan_json_v_float_new(f64_from(7))), 1, "no place: a float");
+assert_eq(_nowhere(bayan_json_v_str_new(str_from("7"))), 1, "no place: a string");
+assert_eq(_nowhere(bayan_json_v_arr_new()), 1, "no place: an array");
+assert_eq(_nowhere(bayan_json_v_obj_new()), 1, "no place: an object");
+var pl_y = bayan_yaml_parse(str_from("a: 12\nb: x\nc: [1, \"q\"]\n"));
+assert_eq(_nowhere(pl_y), 1, "no place: a yaml mapping");
+assert_eq(_nowhere(bayan_json_v_obj_val(pl_y, 0)), 1, "no place: a yaml number");
+assert_eq(_nowhere(bayan_json_v_obj_val(pl_y, 1)), 1, "no place: a yaml string");
+assert_eq(_nowhere(bayan_json_v_arr_get(bayan_json_v_obj_val(pl_y, 2), 1)), 1, "no place: a yaml string in quotes");
+# The word is shared with the kind of a TOML date. Each call answers for its own alone.
+var pl_t = bayan_toml_v_parse(str_from("d = 1979-05-27\ns = \"1979-05-27\"\n[t]\n"));
+assert_eq(bayan_toml_v_datetime_kind(bayan_json_v_obj_val(pl_t, 0)), TOML_DT_DATE, "place and kind: a TOML date has its kind");
+assert_eq(_nowhere(bayan_json_v_obj_val(pl_t, 0)), 1, "place and kind: and no place");
+assert_eq(_nowhere(bayan_json_v_obj_val(pl_t, 1)), 1, "no place: a TOML string");
+assert_eq(_nowhere(bayan_json_v_obj_val(pl_t, 2)), 1, "no place: a TOML table");
+var pl_jd = _jt("{\"d\":\"1979-05-27\"}");
+assert_eq(bayan_json_v_pos(bayan_json_v_obj_val(pl_jd, 0)), 5, "place and kind: a JSON string has its place");
+assert_eq(bayan_toml_v_datetime_kind(bayan_json_v_obj_val(pl_jd, 0)), 0, "place and kind: and no kind, a date's text or not");
+# A value keeps the place it had in its own text when a program moves it.
+var pl_mv = bayan_json_v_obj_new();
+bayan_json_v_obj_set(pl_mv, str_from("moved"), bayan_json_v_obj_val(pl_jd, 0));
+assert_eq(bayan_json_v_pos(bayan_json_v_obj_get_by_cstr(pl_mv, "moved")), 5, "place: a moved value keeps its own");
+# The offset and the length have 32 bits each. A buffer that begins 4 GiB in front of the text needs
+# no 4 GiB of memory: the parser reads at the cursor alone.
+fn _far(doc: cstring, off): i64 {
+    _jp_state_init(&JS_PS, doc - off, off + strlen(doc));
+    store64(&JS_PS + 16, off);
+    return _jp_parse_value_a(default_alloc(), &JS_PS);
+}
+var pl_f = _far("\"far\"", 0xFFFFFFFF);
+assert_eq(bayan_json_v_pos(pl_f), 0xFFFFFFFF, "place: the last offset that fits");
+assert_eq(bayan_json_v_end(pl_f), 0x100000004, "place: its end is past 4 GiB");
+pl_f = _far("\"far\"", 0x100000000);
+assert_eq(str_len(bayan_json_v_str(pl_f)), 3, "place: a value at 4 GiB is read");
+assert_eq(_nowhere(pl_f), 1, "no place: and keeps none");
+assert_eq(_nowhere(_far("[1]", 0x100000000)), 1, "no place: an array there");
 
 test_group("yaml numbers keep their 1.11.1 answers");
 var ym = bayan_yaml_parse(str_from("a: 9223372036854775808\nb: -0\nc: 1e400\nd: 12\n"));
