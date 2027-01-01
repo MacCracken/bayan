@@ -287,6 +287,13 @@ jobs:
       - name: Test
         run: ./scripts/no-warnings.sh cyrius test
 
+      # From cyrius 6.8.8 a program can ask for an optimized build (`cyrius build --release`, or
+      # CYRIUS_RELEASE=1 for the tests), on x86_64 Linux, Intel macOS and agnos. bayan is compiled into the
+      # program, so it is the program's switch and not bayan's. Every answer has to be the plain
+      # build's: the suite here, and the harnesses below (1.11.12).
+      - name: Test — the optimized build
+        run: CYRIUS_RELEASE=1 ./scripts/no-warnings.sh cyrius test
+
       # The deprecated lookups' answers (1.5.12). From cyrius 6.6.16 every reference
       # to a deprecated fn warns, so these rows cannot sit in the warning-free suite
       # above; the script builds them with EXACTLY their expected warnings and runs them.
@@ -297,6 +304,9 @@ jobs:
       # wrong answer.
       - name: Fuzz
         run: ./scripts/no-warnings.sh cyrius fuzz
+
+      - name: Fuzz — the optimized build
+        run: CYRIUS_RELEASE=1 ./scripts/no-warnings.sh cyrius fuzz
 
       # The same harnesses under the allocator's poison mode (1.11.3): every block has a redzone on
       # each side and fresh memory is filled, so a write past an allocation and a read of memory
