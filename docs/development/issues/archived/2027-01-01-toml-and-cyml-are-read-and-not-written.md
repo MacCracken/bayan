@@ -1,6 +1,14 @@
 # TOML and CYML are read, and there is no call that writes them
 
-**Status:** 🟡 **OPEN** (feature request). Checked 2027-01-01 against bayan 1.11.11: of the public `bayan_toml_*` and `bayan_cyml_*` none gives a document as a text.
+> **RESOLVED — bayan 1.11.12 (2027-01-01).** `bayan_toml_v_build(v)` writes a tree, with the `_a`, `_ctx` and `_ctx_a` forms, and
+> `bayan_cyml_doc_build(d)` a CYML document, with its `_a` form. Each point of the ask below holds. Two calls came with the
+> second, `bayan_cyml_doc_set_header` and `bayan_cyml_doc_set_entries`, and one that says why a document is refused,
+> `bayan_cyml_doc_check`; and `bayan_toml_v_datetime_new` makes a date. Two things to know: a list stands in one line, as asked
+> here, where toml 0.8's `to_string_pretty` writes one of two or more values over several; and a list of tables named
+> `entries` cannot stand in a CYML header, for TOML writes it as `[[entries]]`. See CHANGELOG [1.11.12] and
+> [ADR 0021](../../../adr/0021-toml-and-cyml-are-written-in-one-shape.md).
+
+**Status:** ✅ **RESOLVED** in bayan 1.11.12 (2027-01-01). Was 🟡 **OPEN** (feature request). Checked 2027-01-01 against bayan 1.11.11: of the public `bayan_toml_*` and `bayan_cyml_*` none gives a document as a text.
 **Placement:** unpinned.
 **Discovered:** 2027-01-01, by joshua's Rust → Cyrius port, ahead of its scenes (phase 4.2).
 **Reporter:** joshua 1.0.0 port (`joshua/docs/development/joshua-port-plan.md` §7, K12).

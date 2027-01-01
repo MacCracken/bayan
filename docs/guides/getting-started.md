@@ -21,6 +21,8 @@ cyrius test                              # run [build].test + tests/*.tcyr
   TrueType subsets, against files and fonts it builds itself (1.11.3).
 - `tests/pdf_fixture.cyr` — writes a PDF for CI to run through the strict
   validator at `scripts/pdfcheck.py`.
+- `tests/write.fcyr` — fuzz harness for the TOML and CYML writers (1.11.12): what they write goes back
+  through the parsers.
 - `tests/bayan.bcyr` — benchmarks (`cyrius bench`), results in
   [`../benchmarks.md`](../benchmarks.md).
 - `tests/bayan.fcyr` — fuzz harness (`cyrius fuzz`), which drives the PDF
@@ -34,6 +36,41 @@ cyrius test                              # run [build].test + tests/*.tcyr
 2. Add a test case to `tests/bayan.tcyr`.
 3. Run `cyrius test`.
 4. Bump `VERSION` and add a CHANGELOG entry before tagging.
+
+## Saying where a JSON field is wrong
+
+A document that parses can still hold a string where the program wants a number. Every value that the JSON parser makes keeps its
+place (1.11.12), so the message can name it:
+
+```cyrius
+var v = bayan_json_v_parse_buf(buf, len);
+var tick = bayan_json_v_obj_get_by_cstr(v, "tick");
+if (!bayan_json_v_is_int(tick)) { report(buf, bayan_json_v_pos(tick)); }    # count the newlines in front of it
+```
+
+`bayan_json_v_end(tick)` is the offset just past it. serde_json's column is the end of a string, a number, `true`, `false` or
+`null`, and the bracket of a list or an object. For a field that is missing, take the place of its object; for a name that is
+there twice, `bayan_json_v_obj_key_pos(v, i, buf, len)`. A value that has no place (built by hand, or read from YAML or TOML)
+answers -1.
+
+## Saving TOML or CYML
+
+`bayan_toml_v_build(v)` writes a tree as a TOML document, and `bayan_toml_v_parse` reads it as the same tree. The tree holds
+no comments and does not know how a number was spelled, so a file that a program reads and saves loses both. What TOML cannot
+say, a `null` for one, is refused: 0, with the reason in `bayan_toml_v_last_error()`.
+
+A CYML file's header is text to `bayan_cyml_*`. To save one with a new header, write the header's tree first:
+
+```cyrius
+var d = bayan_cyml_parse(buf, len);
+var h = bayan_toml_v_build(header);                     # the tree, changed
+if (h == 0) { return refuse(bayan_toml_v_last_error()); }
+bayan_cyml_doc_set_header(d, str_data(h), str_len(h));
+var out = bayan_cyml_doc_build(d);
+if (out == 0) { return refuse(bayan_cyml_doc_check(d, 0)); }    # a text with an [[entries]] line in it
+```
+
+The shape and what is refused: [ADR-0021](../adr/0021-toml-and-cyml-are-written-in-one-shape.md).
 
 ## Writing a PDF
 

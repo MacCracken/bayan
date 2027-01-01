@@ -7,14 +7,15 @@
 #
 # From the bayan root, against the release's bundle:
 #
-#   cyrius build docs/development/issues/repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr build/json-pos
+#   cyrius build docs/development/issues/archived/repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr build/json-pos
 #   ./build/json-pos; echo "exit=$?"
 #
-# Exit 1 while a value has no position; exit 0 once each row says 8. The call that a fix adds goes into where().
+# Exit 1 while a value has no position; exit 0 once each row says 8. The call that a fix adds goes into where(): bayan 1.11.12's is
+# bayan_json_v_pos. With bayan_json_v_num_pos, which stood there, five rows say -1.
 include "dist/bayan-json.cyr"
 
 # Where a value begins in the text it was parsed from, or -1 when bayan doesn't say.
-fn where(v): i64 { return bayan_json_v_num_pos(v); }
+fn where(v): i64 { return bayan_json_v_pos(v); }
 
 # Prints one row. Returns 1 when the position is right.
 fn row(doc): i64 {

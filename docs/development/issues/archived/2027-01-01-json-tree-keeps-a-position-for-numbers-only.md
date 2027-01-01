@@ -1,6 +1,13 @@
 # The JSON tree keeps the position of a number, and not that of any other value
 
-**Status:** 🟡 **OPEN** (feature request). Verified 2027-01-01 against bayan 1.11.11's `dist/bayan-json.cyr`, built with cyrius 6.7.24 on x86_64. The repro exits 1.
+> **RESOLVED — bayan 1.11.12 (2027-01-01).** Every value that the JSON parser makes keeps its place, always, with no option to
+> set: `bayan_json_v_pos(v)` is where it begins and `bayan_json_v_end(v)` the offset just past it, which is the column that
+> serde_json names for a string, a number, `true`, `false` and `null`. -1 for a value built by hand. The good-to-have is there
+> too: `bayan_json_v_obj_key_pos(v, i, buf, len)` is where the name of the i-th pair begins, read back from the text. The repro
+> has `bayan_json_v_pos` in `where()` and exits 0. See CHANGELOG [1.11.12] and
+> [ADR 0020](../../../adr/0020-every-parsed-json-value-keeps-its-place.md).
+
+**Status:** ✅ **RESOLVED** in bayan 1.11.12 (2027-01-01). Was 🟡 **OPEN** (feature request). Verified 2027-01-01 against bayan 1.11.11's `dist/bayan-json.cyr`, built with cyrius 6.7.24 on x86_64. The repro exits 1.
 **Placement:** unpinned.
 **Discovered:** 2027-01-01, by joshua's Rust → Cyrius port (phase 1.2), reading saved simulations and recordings as serde_json reads them.
 **Reporter:** joshua 1.0.0 port (`joshua/docs/development/joshua-port-plan.md` §7, K9).
@@ -27,7 +34,7 @@ A reader that wants a field of another kind than the document has finds out afte
 [`repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr`](repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr), from the bayan root:
 
 ```sh
-cyrius build docs/development/issues/repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr build/json-pos
+cyrius build docs/development/issues/archived/repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr build/json-pos
 ./build/json-pos; echo "exit=$?"
 # five of the seven rows say -1
 # exit=1

@@ -15,7 +15,7 @@ So a module that declares a `const` can be in a program once. Measured at bayan 
 | `pdf` | `_PDF_STATE_SIZE` (1.5.13); `PTAG_*` and the public `PDF_*` (1.10.0) | refused since 1.5.13 |
 | `markdown` | `_MD_*`, `_MN_*`, `_MP_*` (1.9.0); `MD_K_*`, `MD_EXT_*`, `MD_ALIGN_*` (1.10.0) | refused since 1.9.0 |
 | `toml` | `TOML_K_*` (1.10.0) | **refused since 1.10.0** |
-| `toml_tree` | `TOML_DT_*` and its private `_TC_*` / `_TF_*` (1.11.0) | refused since it shipped (1.11.0) |
+| `toml_tree` | `TOML_DT_*` and its private `_TC_*` / `_TF_*` (1.11.0) and `_TW_*` (1.11.12) | refused since it shipped (1.11.0) |
 | `bigint` | `U256_SIZE` (1.10.0) | **refused since 1.10.0** |
 | `dtoa` | `_DSF_*` (1.11.2) | refused since 1.11.2 |
 | `tz` | `_BTZ_*` (1.11.2) | refused since it shipped (1.11.2) |

@@ -43,9 +43,9 @@ just past the last byte, so `buf[pos, end)` is the value as it was written, its 
 - **Positive** — a program can say where a value of the wrong kind stands, and where the object stands that misses a field,
   by line and column if it counts the newlines in front.
 - **Positive** — a cell stays 24 bytes, and a tree takes no more memory.
-- **Negative** — the parser stores one more word for each value but a number. On a telemetry body of 4.6 KB that does not
-  show; on a list of nothing but `true`, `[]`, `{}`, `""` and `null` it is 3 to 4 %, about 1 ns a value
-  ([benchmarks](../benchmarks.md)).
+- **Negative** — the parser makes and stores one more word for each value but a number, 30 instructions in a plain build. On a
+  telemetry body of 4.6 KB that is 0.9 % of the parse, 1.3 % in an optimized build. The worst case is a list of nothing but
+  `true`, `[]`, `{}`, `""` and `null`: 3.6 % and 5.4 % ([benchmarks](../benchmarks.md#11112-three-builds)).
 - **Negative** — the word is private, but a program that read it by hand sees spans there now.
 - **Neutral** — yaml and TOML trees keep no places. For yaml that was decided at 1.11.2, for numbers. For TOML the roadmap
   has it, with what it costs.
