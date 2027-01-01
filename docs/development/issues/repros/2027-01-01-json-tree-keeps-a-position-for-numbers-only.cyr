@@ -1,0 +1,43 @@
+# Repro for 2027-01-01-json-tree-keeps-a-position-for-numbers-only.md (joshua's port, phase 1.2).
+#
+# A reader that wants a field of another kind than the document has can say where it stands when the value is a number
+# (bayan_json_v_num_pos, 1.11.2). For a text, a list, an object, true, false and null there is no call that says it.
+#
+# Each row is one document, {"tick":<value>}, whose value begins at byte 8.
+#
+# From the bayan root, against the release's bundle:
+#
+#   cyrius build docs/development/issues/repros/2027-01-01-json-tree-keeps-a-position-for-numbers-only.cyr build/json-pos
+#   ./build/json-pos; echo "exit=$?"
+#
+# Exit 1 while a value has no position; exit 0 once each row says 8. The call that a fix adds goes into where().
+include "dist/bayan-json.cyr"
+
+# Where a value begins in the text it was parsed from, or -1 when bayan doesn't say.
+fn where(v): i64 { return bayan_json_v_num_pos(v); }
+
+# Prints one row. Returns 1 when the position is right.
+fn row(doc): i64 {
+    var v = bayan_json_v_parse_buf(doc, strlen(doc));
+    var at = where(bayan_json_v_obj_get_by_cstr(v, "tick"));
+    fmt_int(at);
+    print("  ", 2);
+    println(doc);
+    return at == 8;
+}
+
+# Runs the rows.
+fn main(): i64 {
+    alloc_init();
+    var right = row("{\"tick\":7}");
+    right = right + row("{\"tick\":7.5}");
+    right = right + row("{\"tick\":\"seven\"}");
+    right = right + row("{\"tick\":null}");
+    right = right + row("{\"tick\":true}");
+    right = right + row("{\"tick\":[7]}");
+    right = right + row("{\"tick\":{\"is\":7}}");
+    return right != 7;
+}
+
+var r = main();
+sys_exit_group(r);
