@@ -10,6 +10,14 @@
 #       date whose text is none) is refused with that defect's reason.
 #   (d) one write in eight has one allocation refused: 0 and "out of memory".
 #
+# DOCUMENTS: bayan_cyml_doc_build. Random texts of markers, delimiters, line ends and words, read as CYML;
+# and documents made by hand from such texts, with white space at their ends, with an entry that shares the
+# document's header, and with entries that have no body.
+#   (e) a document that the parser made is read back from its text as the same one, and written again as
+#       the same bytes; with a new header put in, it is the same document with that header.
+#   (f) a document made by hand is read back as the same one, its texts trimmed.
+#   (g) no refusal is needless: written all the same, the text reads as another document.
+#
 # xorshift64, seeded as tests/json.fcyr is, so a failure reproduces exactly.
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -23,6 +31,7 @@ include "lib/slice.cyr"
 include "lib/hashseed.cyr"
 include "lib/math.cyr"
 
+include "src/cyml.cyr"
 include "src/dtoa.cyr"
 include "src/json.cyr"
 include "src/toml_tree.cyr"
@@ -243,17 +252,163 @@ fn fz_tree(): i64 {
     return 0;
 }
 
+# --- documents ---------------------------------------------------------------
+fn fz_line(k): cstring {
+    if (k < 3) { return "[[entries]]\n"; }
+    if (k < 5) { return "---\n"; }
+    switch (k) {
+        case 5: return "\n";
+        case 6: return "id = 1\n";
+        case 7: return "text";
+        case 8: return "[[entries]]\r\n";
+        case 9: return "---\r\n";
+        case 10: return " ";
+        case 11: return "\r";
+        case 12: return "---";
+    }
+    return "[[entries]]";
+}
+fn fz_text(most): Str {
+    var sb = str_builder_new();
+    var n = fz_rand(most);
+    while (n > 0) { str_builder_add_cstr(sb, fz_line(fz_rand(14))); n = n - 1; }
+    return str_builder_build(sb);
+}
+# 1 when the two spans hold the same bytes.
+fn fz_span_eq(p, n, q, m): i64 {
+    if (n != m) { return 0; }
+    if (n == 0) { return 1; }
+    return memeq(p, q, n) == 1;
+}
+# 1 when the two documents are the same: no body and an empty body are two things.
+fn fz_doc_eq(a, b): i64 {
+    if (fz_span_eq(bayan_cyml_doc_header(a), bayan_cyml_doc_header_len(a),
+        bayan_cyml_doc_header(b), bayan_cyml_doc_header_len(b)) == 0) { return 0; }
+    var n = bayan_cyml_doc_entry_count(a);
+    if (n != bayan_cyml_doc_entry_count(b)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var x = bayan_cyml_doc_entry(a, i);
+        var y = bayan_cyml_doc_entry(b, i);
+        if (fz_span_eq(bayan_cyml_entry_header(x), bayan_cyml_entry_header_len(x),
+            bayan_cyml_entry_header(y), bayan_cyml_entry_header_len(y)) == 0) { return 0; }
+        if (fz_span_eq(bayan_cyml_entry_body(x), bayan_cyml_entry_body_len(x),
+            bayan_cyml_entry_body(y), bayan_cyml_entry_body_len(y)) == 0) { return 0; }
+        if ((bayan_cyml_entry_body(x) == 0) != (bayan_cyml_entry_body(y) == 0)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+var g_docs = 0;
+var g_docs_refused = 0;
+var g_headers = 0;
+# A text as the parser hands one over, with no white space at its ends. 0 stays 0.
+fn fz_trimmed(p, n): Str {
+    var q = 0;
+    var m = 0;
+    if (p == 0) { return str_new(0, 0); }
+    _cyml_trim(p, n, &q, &m);
+    return str_new(q, m);
+}
+# The document d as the parser would hand it over: the texts trimmed, but for the header of a document
+# without entries.
+fn fz_trim_doc(d): i64 {
+    var n = bayan_cyml_doc_entry_count(d);
+    if (n == 0) { return d; }
+    var t = bayan_cyml_doc_new();
+    var h = fz_trimmed(bayan_cyml_doc_header(d), bayan_cyml_doc_header_len(d));
+    bayan_cyml_doc_set_header(t, str_data(h), str_len(h));
+    var v = vec_new();
+    var i = 0;
+    while (i < n) {
+        var e = bayan_cyml_doc_entry(d, i);
+        var eh = fz_trimmed(bayan_cyml_entry_header(e), bayan_cyml_entry_header_len(e));
+        var eb = fz_trimmed(bayan_cyml_entry_body(e), bayan_cyml_entry_body_len(e));
+        vec_push(v, bayan_cyml_entry_new(str_data(eh), str_len(eh), str_data(eb), str_len(eb)));
+        i = i + 1;
+    }
+    bayan_cyml_doc_set_entries(t, load64(v), n);
+    return t;
+}
+# The properties for the document d, which reads back as fz_trim_doc(d). The text, or 0.
+fn fz_doc(d): i64 {
+    var want = fz_trim_doc(d);
+    var s = bayan_cyml_doc_build(d);
+    var at[8];
+    var why = bayan_cyml_doc_check(d, &at);
+    if (s == 0) {
+        g_docs_refused = g_docs_refused + 1;
+        if (why == 0) { return fz_fail("a document was refused for nothing", 0); }
+        var n = _cyml_doc_put(0, d);
+        var o = alloc(n + 1);
+        _cyml_doc_put(o, d);
+        if (fz_doc_eq(want, bayan_cyml_parse(o, n)) == 1) { return fz_fail("a needless refusal", str_new(o, n)); }
+        return 0;
+    }
+    g_docs = g_docs + 1;
+    if (why != 0) { return fz_fail("a document was written against its check", s); }
+    if (fz_doc_eq(want, bayan_cyml_parse(str_data(s), str_len(s))) == 0) { return fz_fail("the text is another document", s); }
+    return s;
+}
+# (e), for a random text.
+fn fz_doc_parsed(): i64 {
+    var t = fz_text(12);
+    var d = bayan_cyml_parse(str_data(t), str_len(t));
+    var s = fz_doc(d);
+    if (s == 0) { return 0; }
+    var e = bayan_cyml_parse(str_data(s), str_len(s));
+    if (bayan_cyml_doc_entry_count(d) > 0) {
+        if (str_eq(bayan_cyml_doc_build(e), s) != 1) { return fz_fail("a second write of a document differs", s); }
+    }
+    # With a new header, the entries of `e` stay what they were, but for a file that has one header.
+    var single = bayan_cyml_doc_entry_count(e) == 1 && bayan_cyml_doc_header(e) == bayan_cyml_entry_header(bayan_cyml_doc_entry(e, 0));
+    var h = fz_trimmed("new = 1 ", fz_rand(8));
+    bayan_cyml_doc_set_header(e, str_data(h), str_len(h));
+    var x = bayan_cyml_doc_build(e);
+    if (x == 0) { return fz_fail("a new header was refused", s); }
+    var g = bayan_cyml_parse(str_data(x), str_len(x));
+    if (fz_doc_eq(e, g) == 0) { return fz_fail("with a new header, the text is another document", x); }
+    if (single) {
+        if (bayan_cyml_doc_header(g) != bayan_cyml_entry_header(bayan_cyml_doc_entry(g, 0))) { return fz_fail("a file with one header became one with two", x); }
+    }
+    g_headers = g_headers + 1;
+    return 0;
+}
+# (f) and (g), for a document made by hand.
+fn fz_doc_by_hand(): i64 {
+    var d = bayan_cyml_doc_new();
+    var h = fz_text(5);
+    bayan_cyml_doc_set_header(d, str_data(h), str_len(h));
+    var v = vec_new();
+    var n = fz_rand(4);
+    while (n > 0) {
+        var eh = fz_text(5);
+        if (fz_rand(4) == 0) { eh = h; }
+        var eb = fz_text(5);
+        if (fz_rand(3) == 0) { vec_push(v, bayan_cyml_entry_new(str_data(eh), str_len(eh), 0, 0)); }
+        else { vec_push(v, bayan_cyml_entry_new(str_data(eh), str_len(eh), str_data(eb), str_len(eb))); }
+        n = n - 1;
+    }
+    bayan_cyml_doc_set_entries(d, load64(v), vec_len(v));
+    fz_doc(d);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     var it = 0;
     while (it < 200000) {
         alloc_reset();
         fz_tree();
+        alloc_reset();
+        fz_doc_parsed();
+        fz_doc_by_hand();
         it = it + 1;
     }
     fz_say("write fuzz: "); fmt_int(g_written); fz_say(" trees written, "); fmt_int(g_refused); fz_say(" refused, ");
-    fmt_int(g_oom); fz_say(" with a refused allocation; "); fmt_int(g_bad); fz_say(" failures\n");
-    if (g_written < 100000 || g_refused < 5000) {
+    fmt_int(g_oom); fz_say(" with a refused allocation; "); fmt_int(g_docs); fz_say(" documents written, ");
+    fmt_int(g_headers); fz_say(" with a new header, "); fmt_int(g_docs_refused); fz_say(" refused; "); fmt_int(g_bad); fz_say(" failures\n");
+    if (g_written < 100000 || g_refused < 5000 || g_docs < 150000 || g_headers < 50000 || g_docs_refused < 20000) {
         fz_say("write fuzz: too little was checked\n");
         return 1;
     }

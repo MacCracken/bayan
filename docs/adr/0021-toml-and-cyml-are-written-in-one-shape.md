@@ -9,7 +9,9 @@ bayan read TOML (since 1.0.0, into the tree since 1.11.0) and CYML, and wrote ne
 it, so each program put the rest together by itself: names, tables and lists of tables, in an order in which they can be read
 back. kiran had written its own, and joshua's port was about to, from Rust's `toml::to_string_pretty`.
 
-The order is the part that goes wrong. In TOML a header holds until the next header, so a value that is written behind a table
+A CYML file has the same need and another trap: a body that holds an `[[entries]]` line reads as two entries.
+
+In TOML the order is the part that goes wrong. A header holds until the next header, so a value that is written behind a table
 belongs to that table, and a file that looks right reads as another tree. And a tree can hold what TOML has no word for.
 
 There is more than one right text for a tree. TOML allows dotted names, inline tables and four kinds of strings, and the tree
@@ -38,6 +40,20 @@ than 128 levels. Where the value came from a JSON text, the error's position is 
 
 **A program can make a date**: `bayan_toml_v_datetime_new(text)`. Without it a program could write a date only if it had read one.
 
+**`bayan_cyml_doc_build` writes a CYML document, and `bayan_cyml_parse` reads the text as the same one.** The headers are text
+there, as they are for the reader: `bayan-cyml` carries no TOML, so a program writes a header's tree first and hands the text
+over.
+
+- An entry gets an `[[entries]]` line, its header, a `---` line and its body. An entry without a body gets no `---` line, and
+  comes back without one; an empty body is another thing.
+- A file without a marker is handed out by the reader as one entry whose header is the document's, at the same address. That is
+  how the writer knows it, and writes it without a marker. `bayan_cyml_doc_set_header` changes both on such a document. Without
+  that, an editor that reads a file, gives it a new header and saves it would write the old header as an entry's.
+- Refused is an `[[entries]]` line in any text, and a `---` line in an entry's header, because the file would read as another
+  document. `bayan_cyml_doc_check` names the reason and the entry. It is a function and not an error slot, so that a program may
+  hold two copies of the module ([architecture note 002](../architecture/002-one-copy-of-each-module-per-program.md)).
+- White space at the ends of a text is written and not refused. The reader trims it, so it does not come back.
+
 ## Consequences
 
 - **Positive** — a program reads, changes and saves a TOML file with the calls it has for JSON.
@@ -48,6 +64,8 @@ than 128 levels. Where the value came from a JSON text, the error's position is 
   text.
 - **Negative** — a header repeats the whole name of its table, as TOML has it. 42 KB of JSON with one name of 32 KB above 1,000
   tables become 33 MB of TOML. The caller's allocator is the limit.
+- **Negative** — the two formats meet in one name. A list of tables named `entries` is written by TOML as `[[entries]]`, which
+  no CYML header can hold, so the CYML writer refuses it.
 - **Neutral** — the text is not `to_string_pretty`'s: toml 0.8 writes a list of two or more values over several lines. Whoever
   compares files byte for byte with the ones a Rust program wrote sees a difference once.
 

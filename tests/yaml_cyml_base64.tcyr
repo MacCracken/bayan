@@ -1,7 +1,8 @@
 # tests/yaml_cyml_base64.tcyr — the yaml, cyml, csv and base64 defects repaired at 1.11.3.
 #
 # Each group names what the module did before. The YAML answers are PyYAML's and YAML 1.2's, not
-# bayan's: a scratch differential against PyYAML 6.0.4 covered what the rows sample.
+# bayan's: a scratch differential against PyYAML 6.0.4 covered what the rows sample. The groups "cyml
+# write" (1.11.12) are the writer's: each text is written here by hand.
 
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
@@ -526,6 +527,157 @@ var EA_PLAIN = "plain $ text";
 assert_eq(bayan_cyml_expand_value_a(RF, EA_PLAIN), EA_PLAIN, "a value with no reference is itself");
 assert_eq(RF_C, 0, "(allocates nothing)");
 assert_eq(bayan_cyml_expand_value_a(RF, 0), 0, "and 0 is 0");
+
+test_group("cyml write: a document comes back as the bytes it was read from (1.11.12)");
+# What a document is written as: the text, or "refused at E: reason", E the entry and -1 the header.
+fn _cw(d): i64 {
+    var t = bayan_cyml_doc_build(d);
+    var at[8];
+    var why = bayan_cyml_doc_check(d, &at);
+    if (t != 0 && why == 0 && load64(&at) == 0 - 1) { return str_data(t); }
+    var sb = str_builder_new();
+    if (t != 0 || why == 0) { str_builder_add_cstr(sb, "the check and the writer differ: "); }
+    str_builder_add_cstr(sb, "refused at ");
+    str_builder_add_int(sb, load64(&at));
+    str_builder_add_cstr(sb, ": ");
+    if (why != 0) { str_builder_add_cstr(sb, why); }
+    return str_data(str_builder_build(sb));
+}
+fn _cr(doc: cstring): i64 { return bayan_cyml_parse(doc, strlen(doc)); }
+fn _same(doc: cstring, name: cstring): i64 { return assert_streq(_cw(_cr(doc)), doc, name); }
+_same("title = \"t\"\n\n[[entries]]\nid = 1\n---\nA body.\n\n[[entries]]\nid = 2\n---\nAnother,\n\nof two paragraphs.\n", "a header and two entries");
+_same("[[entries]]\nid = 1\n---\nA\n", "no header: the marker begins the text");
+_same("title = \"t\"\n---\nThe body.\n", "no marker: one header, one body");
+_same("---\nThe body.\n", "no marker, and an empty header");
+_same("title = \"t\"\n---\n", "no marker, and an empty body");
+_same("title = 1\n\n  ", "no entries: the header as it stands, its white space too");
+_same("", "an empty file");
+assert_neq(bayan_cyml_doc_build(_cr("")), 0, "(which is an empty text and not 0)");
+_same("[[entries]]\nid = 1\n\n[[entries]]\nid = 2\n---\n\n[[entries]]\n", "no body, an empty body and an empty entry stay three things");
+_same("a\n---\nb\n\n[[entries]]\nid = 1\n---\nA\n---\nB\n", "a --- line is text in a body, and in the header of a file with markers");
+_same("[[entries]]\n[[entries]] x\n----\n ---\nx [[entries]]\n---\n[[entries]]x\n---x\n", "lines that only look like the parser's own");
+# A header that bayan_toml_v_build wrote ends in a newline, and no empty line follows it.
+var sj = _cr("n = 1\n---\nA\n");
+var sj_h = bayan_toml_v_build(bayan_json_v_parse_buf("{\"n\":2}", 7));
+bayan_cyml_doc_set_header(sj, str_data(sj_h), str_len(sj_h));
+assert_streq(_cw(sj), "n = 2\n---\nA\n", "a header that TOML's writer made");
+# What stands around a text is the parser's to trim, and a CR LF inside one is text.
+assert_streq(_cw(_cr("\r\nh = 1\r\n[[entries]]\r\nid = 1 \r\n---\r\n\r\nA\r\nB\r\n")), "h = 1\n\n[[entries]]\nid = 1\n---\nA\r\nB\n",
+  "a file with CR LF line ends");
+
+test_group("cyml write: a new header (1.11.12)");
+# An editor reads a file, changes its header and saves it. A file without a marker has one header, and the parser hands
+# it out twice, as the document's and as the entry's: had the one alone changed, the old one came back as an entry's.
+var sh = _cr("title = \"old\"\n---\nThe body.\n");
+assert_eq(bayan_cyml_doc_set_header(sh, "title = \"new\"", 13), 0, "set_header");
+assert_streq(_cw(sh), "title = \"new\"\n---\nThe body.\n", "a file without a marker keeps its form and its body");
+assert_eq(bayan_cyml_entry_header_len(bayan_cyml_doc_entry(sh, 0)), 13, "and its entry has the new header");
+assert_eq(bayan_cyml_doc_set_header(sh, 0, 0), 0, "set_header: none");
+assert_streq(_cw(sh), "---\nThe body.\n", "a file without a marker and without a header is still one");
+assert_eq(bayan_cyml_doc_set_header(sh, "n = 3", 5), 0, "set_header: a third time");
+assert_streq(_cw(sh), "n = 3\n---\nThe body.\n", "and still has one header");
+var sm = _cr("n = 1\n[[entries]]\nid = 1\n---\nA\n");
+bayan_cyml_doc_set_header(sm, "n = 2", 5);
+assert_streq(_cw(sm), "n = 2\n\n[[entries]]\nid = 1\n---\nA\n", "in a file with markers the entries keep theirs");
+assert_eq(bayan_cyml_doc_set_header(0, "x", 1), 0 - 1, "set_header: no document is -1");
+assert_eq(bayan_cyml_doc_set_header(sm, "x", 0 - 1), 0 - 1, "set_header: a negative length is -1");
+assert_eq(bayan_cyml_doc_set_header(sm, 0, 4), 0 - 1, "set_header: a length without an address is -1");
+assert_streq(_cw(sm), "n = 2\n\n[[entries]]\nid = 1\n---\nA\n", "and nothing is set");
+
+test_group("cyml write: a document made by hand (1.11.12)");
+fn _ce(h: cstring, b): i64 {
+    if (b == 0) { return bayan_cyml_entry_new(h, strlen(h), 0, 0); }
+    return bayan_cyml_entry_new(h, strlen(h), b, strlen(b));
+}
+# A document with the header h and the entries of the vec v.
+fn _cd(h: cstring, v): i64 {
+    var d = bayan_cyml_doc_new();
+    bayan_cyml_doc_set_header(d, h, strlen(h));
+    bayan_cyml_doc_set_entries(d, load64(v), vec_len(v));
+    return d;
+}
+fn _v1(e): i64 { var v = vec_new(); vec_push(v, e); return v; }
+fn _v2(e, f): i64 { var v = _v1(e); vec_push(v, f); return v; }
+assert_streq(_cw(bayan_cyml_doc_new()), "", "a new document is an empty text");
+assert_streq(_cw(_cd("n = 2", _v2(_ce("id = 1", "A"), _ce("id = 2", 0)))),
+  "n = 2\n\n[[entries]]\nid = 1\n---\nA\n\n[[entries]]\nid = 2\n", "a header and two entries, the second without a body");
+assert_streq(_cw(_cd("h", _v1(_ce("", "")))), "h\n\n[[entries]]\n---\n", "an entry with an empty header and an empty body");
+# The form without a marker is for one entry that has the document's own header, at its own address, and a body.
+var ch = "n = 1";
+assert_streq(_cw(_cd(ch, _v1(_ce(ch, "A")))), "n = 1\n---\nA\n", "one header for both");
+assert_streq(_cw(_cd(ch, _v1(_ce(ch, 0)))), "n = 1\n\n[[entries]]\nn = 1\n", "but no body: it gets its marker, and no body when it is read");
+assert_eq(bayan_cyml_entry_body(bayan_cyml_doc_entry(_cr("n = 1\n\n[[entries]]\nn = 1\n"), 0)), 0, "(read: no body)");
+assert_streq(_cw(_cd(ch, _v2(_ce(ch, "A"), _ce(ch, "B")))), "n = 1\n\n[[entries]]\nn = 1\n---\nA\n\n[[entries]]\nn = 1\n---\nB\n", "two entries");
+var ch2[8];
+memcpy(&ch2, ch, 6);
+assert_streq(_cw(_cd(ch, _v1(_ce(&ch2, "A")))), "n = 1\n\n[[entries]]\nn = 1\n---\nA\n", "the same bytes at another address are another header");
+var cp = _cd(ch, _v1(_ce(ch, "A")));
+store64(cp + 8, 3);
+assert_streq(_cw(cp), "n =\n\n[[entries]]\nn = 1\n---\nA\n", "and so is a part of them at the same one");
+var ce = bayan_cyml_doc_new();
+bayan_cyml_doc_set_entries(ce, load64(_v1(bayan_cyml_entry_new(0, 0, "A", 1))), 1);
+bayan_cyml_doc_set_header(ce, "h", 1);
+assert_streq(_cw(ce), "h\n\n[[entries]]\n---\nA\n", "a header put in last does not go to an entry that has none");
+# White space at the ends of a text is written, and the parser takes it away.
+var cs = bayan_cyml_doc_build(_cd(" n = 1\n\n", _v1(_ce("id = 1 ", "\n A \n"))));
+assert_streq(str_data(cs), " n = 1\n\n\n[[entries]]\nid = 1 \n---\n\n A \n", "white space at the ends is written, and no second newline");
+var cs_p = str_data(cs);
+assert_streq(_cw(_cr(cs_p)), "n = 1\n\n[[entries]]\nid = 1\n---\nA\n", "and does not come back");
+var cz = arena_allocator(256);
+memset(alloc_via(cz, 200), 85, 200);
+reset_via(cz);
+var cz_s = bayan_cyml_doc_build_a(cz, cp);
+assert_eq(load8(str_data(cz_s) + str_len(cz_s)), 0, "the text ends in a NUL that its length does not count, in used memory too");
+assert_eq(bayan_cyml_doc_set_entries(0, 0, 0), 0 - 1, "set_entries: no document is -1");
+assert_eq(bayan_cyml_doc_set_entries(sm, 0, 1), 0 - 1, "set_entries: one entry and no array is -1");
+assert_eq(bayan_cyml_doc_set_entries(sm, 0, 0 - 1), 0 - 1, "set_entries: a negative number is -1");
+assert_eq(bayan_cyml_doc_entry_count(sm), 1, "and nothing is set");
+assert_eq(bayan_cyml_doc_set_entries(sm, 0, 0), 0, "set_entries: none");
+assert_streq(_cw(sm), "n = 2", "leaves the header");
+
+test_group("cyml write: a text with one of the parser's own lines is refused (1.11.12)");
+assert_streq(_cw(0), "refused at -1: no document", "no document");
+assert_streq(_cw(_cd("n = 1\n[[entries]]\n", _v1(_ce("", "A")))), "refused at -1: a header holds an [[entries]] line", "a marker in the header");
+assert_streq(_cw(_cd("[[entries]]", vec_new())), "refused at -1: a header holds an [[entries]] line", "in the header of a document without entries");
+assert_streq(_cw(_cd("n = 1\n---\nx", vec_new())), "refused at -1: a header holds a --- line", "and a delimiter there");
+assert_streq(_cw(_cd("", _v2(_ce("", "A"), _ce("id = 2\n[[entries]]\nx", "B")))), "refused at 1: a header holds an [[entries]] line", "a marker in an entry's header, and which entry");
+assert_streq(_cw(_cd("", _v2(_ce("---", "A"), _ce("", "B")))), "refused at 0: a header holds a --- line", "a delimiter in an entry's header");
+assert_streq(_cw(_cd("", _v1(_ce("id = 1\n---\r\nx", 0)))), "refused at 0: a header holds a --- line", "one that ends in CR LF");
+assert_streq(_cw(_cd("", _v1(_ce("id = 1", "A\n[[entries]]\nB")))), "refused at 0: a body holds an [[entries]] line", "a marker in a body");
+assert_streq(_cw(_cd("", _v1(_ce("id = 1", "[[entries]]\r\nB")))), "refused at 0: a body holds an [[entries]] line", "its first line, with CR LF");
+assert_streq(_cw(_cd("", _v1(_ce("id = 1", "A\n[[entries]]")))), "refused at 0: a body holds an [[entries]] line", "its last, without a line end");
+assert_streq(_cw(_cd("", _v1(_ce("id = 1", "A\n[[entries]]\r")))), "refused at 0: a body holds an [[entries]] line", "its last, with a CR");
+assert_streq(_cw(_cr("[[entries]]\nid = 1\n---\n [[entries]]\n")), "refused at 0: a body holds an [[entries]] line", "one that the parser trimmed to a marker");
+# The list of tables that TOML writes as `[[entries]]` cannot stand in a CYML header.
+var ct = bayan_toml_v_build(bayan_json_v_parse_buf("{\"entries\":[{\"id\":1}]}", 22));
+var ct_p = str_data(ct);
+assert_streq(_cw(_cd(ct_p, _v1(_ce("", "A")))), "refused at -1: a header holds an [[entries]] line", "TOML's own [[entries]] section");
+# What a program can make and no parser hands over.
+assert_streq(_cw(_cd("", _v1(0))), "refused at 0: an entry is missing", "an entry that is 0");
+assert_streq(_cw(_cd("", _v1(bayan_cyml_entry_new(0, 3, 0, 0)))), "refused at 0: a header has no text", "a header's length without its address");
+assert_streq(_cw(_cd("", _v1(bayan_cyml_entry_new("x", 1, 0, 3)))), "refused at 0: a body has no text", "a body's");
+assert_streq(_cw(_cd("", _v1(bayan_cyml_entry_new("x", 0 - 1, 0, 0)))), "refused at 0: a header has no text", "a negative length");
+var cn = bayan_cyml_doc_new();
+store64(cn + 8, 5);
+assert_streq(_cw(cn), "refused at -1: a header has no text", "the document's own");
+assert_eq(bayan_cyml_doc_check(cn, 0) != 0, 1, "the check answers without a place for the entry");
+
+test_group("cyml write: refused memory (1.11.12)");
+var cm = _cr("n = 1\n[[entries]]\nid = 1\n---\nA\n");
+_rf_arm(0);
+assert_eq(str_eq_cstr(bayan_cyml_doc_build_a(RF, cm), "n = 1\n\n[[entries]]\nid = 1\n---\nA\n"), 1, "through an allocator");
+assert_eq(RF_C, 2, "two requests: the text and its Str");
+var cm_bad = 0;
+var cm_k = 1;
+while (cm_k <= 2) {
+    _rf_arm(cm_k);
+    if (bayan_cyml_doc_build_a(RF, cm) != 0 || RF_OUT != 0) { cm_bad = cm_bad + 1; }
+    cm_k = cm_k + 1;
+}
+assert_eq(cm_bad, 0, "each refused alone is 0, with nothing kept");
+_rf_arm(0);
+assert_eq(bayan_cyml_doc_build_a(RF, 0), 0, "a document that is refused");
+assert_eq(RF_C, 0, "asks for no memory");
 
 test_group("base64: an encoding too long to count is -1, and encode_into writes nothing");
 assert_eq(bayan_base64_encode_len(0x6000000000000001), 0 - 1, "encode_len (it was -9223372036854775804)");

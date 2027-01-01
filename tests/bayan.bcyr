@@ -184,6 +184,16 @@ fn main(): i64 {
     bench_batch_stop(b12, 1000);
     bench_report(b12);
 
+    # --- cyml write (1.11.12) ---------------------------------------------------
+    # The same font, written back from its document: the check of each text, the count, the copy.
+    var cyd = bayan_cyml_parse(str_data(cys), str_len(cys));
+    var b12w = bench_new("cyml_doc_build (the same font)");
+    bench_batch_start(b12w);
+    i = 0;
+    while (i < 1000) { bayan_cyml_doc_build(cyd); i = i + 1; }
+    bench_batch_stop(b12w, 1000);
+    bench_report(b12w);
+
     # --- cyml parse, one long header (1.6.1) -----------------------------------
     # One entry: a 200-line TOML header, a ---, a short body (6,922 bytes). A
     # font entry's header is one line, so the row above barely reaches the ---
