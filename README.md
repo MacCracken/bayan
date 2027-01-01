@@ -29,11 +29,11 @@ program that calls `bayan_pdf_*` includes [`bayan-pdf`](#bundles) too.
 |--------|---------------|---------|
 | `pdf`    | `bayan_pdf_*`    | **in `bayan-pdf` only** (1.11.6). PDF writer + reader: pages, standard-14 fonts with real AFM metrics, the caller's TrueType fonts embedded as subsets and font sets (1.11.2), text and graphics operators, metric word wrap, xref tables **and** 1.5 xref streams, object streams, text extraction |
 | `pdf_flow` | `bayan_pdf_flow_*`, `bayan_pdf_table_*` | **in `bayan-pdf` only** (1.11.6). A flow layer (paragraphs, headings, rules, page breaks, a numbered footer) and tables that break across pages, over the PDF writer (1.11.2) |
-| `json`   | `bayan_json_*`   | parser + tagged value tree + builder + streaming + JSON-pointer; numbers and strings read as serde_json reads them (1.11.2) |
+| `json`   | `bayan_json_*`   | parser + tagged value tree + builder + streaming + JSON-pointer; numbers and strings read as serde_json reads them (1.11.2); every parsed value keeps its place in the text, for a message that says where (1.11.12) |
 | `yaml`   | `bayan_yaml_*`   | pragmatic YAML subset into json's value tree, plus frontmatter split |
-| `toml_tree` | `bayan_toml_v_*` | TOML 1.0.0 into json's value tree, strict: it accepts and refuses what Python's `tomllib` does (1.11.0) |
+| `toml_tree` | `bayan_toml_v_*` | TOML 1.0.0 into json's value tree, strict: it accepts and refuses what Python's `tomllib` does (1.11.0); a tree written as TOML, and a date made by hand (1.11.12) |
 | `toml`   | `bayan_toml_*`   | tables + key/value parse, quoted and dotted keys, inline tables, spec-correct string decoding (basic, literal, both multi-line forms), escape/unescape helpers, array-value access, per-value kind |
-| `cyml`   | `bayan_cyml_*`   | Cyrius config (entries/docs, env expansion) |
+| `cyml`   | `bayan_cyml_*`   | Cyrius config (entries/docs, env expansion), read and written (1.11.12) |
 | `csv`    | `bayan_csv_*`    | line parse / escape / write |
 | `base64` | `bayan_base64_*` | standard + URL alphabet, encode/decode, through an allocator or into a caller's buffer (1.11.2) |
 | `bigint` | `bayan_u256_*`   | 256-bit unsigned int (add/sub/mul/mod, modular arithmetic, hex) |
@@ -112,6 +112,12 @@ and vendored (the `.deps` sidecars name them, so `cyrius deps` does that):
 From 1.11.2 bayan needs **no** stdlib `unicode` module: markdown reads its own generated tables
 (1.9.0 to 1.11.1 required all seven `lib/unicode` files, about 300 KB of literals in every program
 that included bayan).
+
+### An optimized build
+
+bayan is compiled into the program that includes it, so the optimized build of the library is the program's own switch: from
+cyrius 6.8.8, `cyrius build --release`, or `release = true` under `[build]` in the program's `cyrius.cyml`, on x86_64 Linux,
+Intel macOS and agnos ([what it gains](docs/benchmarks.md#11112-three-builds)).
 
 ### PDF compression is opt-in
 

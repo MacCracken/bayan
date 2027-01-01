@@ -46,6 +46,8 @@
 > 1.11.9 had left.
 > 1.11.11 (2026-12-30) shipped the riscv64 slot whole and removed it: a hardware division, so nothing is open for riscv64.
 > The pin moved to 6.8.7.
+> 1.11.12 (2027-01-01) had no slot: joshua's two filings, a place for every JSON value and the TOML and CYML writers. What it left,
+> places in the TOML tree, is below. The pin moved to 6.8.8.
 
 ## 1.12.0 — the frozen surface
 
@@ -81,6 +83,17 @@ reference-coverage floor of 100 in CI, the benchmarks, the fuzz harnesses, and a
   changes follow the deprecate-then-remove path.
 - (Not bayan's work, but part of the criterion: one downstream consumer green on the frozen
   surface.)
+
+## When somebody asks
+
+Work that is understood and has no user yet. It has no slot, and the one who needs it files an issue.
+
+- **The TOML tree keeps places too.** `bayan_json_v_pos` and `_end` answer -1 for a value from `bayan_toml_v_parse`, so a program that
+  reads its levels from TOML can name the field that is wrong and not the line. It was built and tried beside 1.11.12: both calls
+  answer for TOML then, a table's place is its header, and the suite and the fuzz harnesses pass. The price is paid by every TOML
+  parse: about 4 % (27.4 to 28.6 µs for the bench's 3.1 KB manifest). And six lines in three test files that look at the cell's private
+  word have to change, for the word would hold a place beside a date's kind and beside the flags that the parse keeps in it
+  ([ADR 0020](../adr/0020-every-parsed-json-value-keeps-its-place.md) says how JSON's share it).
 
 ## Out of scope
 

@@ -296,6 +296,70 @@ because a batch yields a single sample.
   writes floats through `bayan_f64_to_json`; the serde form is for a caller that must write the
   same bytes as a Rust program, not for every float.
 
+## 1.11.12: three builds
+
+The last release with its own pin, this release, and this release in an optimized build (`cyrius build --release`, new in cyrius
+6.8.8). Each cell is the instructions and the time of one operation.
+
+- **Host**: AMD Ryzen AI 9 HX PRO 370, x86_64 Linux, pinned to one fast core, with other work on the machine.
+- **Method**: a program runs one operation of `tests/bayan.bcyr` n times, and no times, under `perf stat`; the figure is the
+  difference over n. The three builds alternate, seven rounds, the least of each. **Read the instructions.** They repeat, to
+  0.4 % where a hash table has a new seed in every process, and the times do not.
+
+| Operation | 1.11.11 (6.8.7) | 1.11.12 (6.8.8) | 1.11.12, optimized | Instructions, optimized / 1.11.11 |
+|---|---:|---:|---:|---:|
+| JSON parse, telemetry, 4.6 KB | 926,691 · 57.4 µs | 850,481 · 58.3 µs | 507,264 · 46.5 µs | 0.55 |
+| JSON parse, 12,000 tiny values | 11,306,462 · 791 µs | 10,445,208 · 799 µs | 6,194,488 · 487 µs | 0.55 |
+| JSON build, the telemetry tree | 498,214 · 30.3 µs | 472,247 · 30.7 µs | 314,758 · 22.7 µs | 0.63 |
+| TOML into the tree, 3.1 KB | 581,245 · 40.8 µs | 544,027 · 38.0 µs | 344,307 · 25.8 µs | 0.59 |
+| TOML, flat, 3.1 KB | 199,143 · 14.3 µs | 190,266 · 14.2 µs | 120,021 · 11.8 µs | 0.60 |
+| CYML parse, 95 entries | 341,831 · 17.7 µs | 337,871 · 19.6 µs | 162,867 · 18.0 µs | 0.48 |
+| Markdown to HTML, 5.4 KB | 2,678,462 · 143 µs | 2,480,850 · 148 µs | 1,492,320 · 110 µs | 0.56 |
+| YAML parse, 60 mappings | 1,244,680 · 67.0 µs | 1,168,223 · 61.7 µs | 773,847 · 42.5 µs | 0.62 |
+| PDF write, 50 runs | 341,175 · 24.7 µs | 331,942 · 26.2 µs | 180,548 · 22.7 µs | 0.53 |
+| PDF text, 50 runs | 1,037,567 · 65.7 µs | 981,537 · 64.4 µs | 543,494 · 51.3 µs | 0.52 |
+| f64 parse, tier 2 | 1,028 · 56 ns | 1,001 · 49 ns | 600 · 32 ns | 0.58 |
+| f64 to JSON | 2,738 · 156 ns | 2,544 · 153 ns | 1,505 · 98 ns | 0.55 |
+| base64 encode, 124 bytes | 3,362 · 142 ns | 2,805 · 114 ns | 1,406 · 70 ns | 0.42 |
+| u64 powmod | 3,891 · 494 ns | 3,891 · 508 ns | 3,761 · 462 ns | 0.97 |
+| CSV line, 60 fields | 37,841 · 2.2 µs | 35,199 · 2.1 µs | 21,352 · 1.8 µs | 0.56 |
+| TOML write, 3.1 KB | — | 327,832 · 24.8 µs | 195,003 · 15.3 µs | 0.59 of the plain build |
+| CYML write, 95 entries | — | 220,691 · 12.5 µs | 117,140 · 9.9 µs | 0.53 of the plain build |
+
+### Reading these
+
+- **The optimized build takes 0.42 to 0.63 of the instructions on everything that reads or writes a text.** `bayan_u64_powmod`
+  gains nothing: its work is one `asm` block, which both builds copy as it stands. The program of this table is a file of 320 KB,
+  and of 427 KB in a plain build.
+- **A plain build gains too**, 1 to 17 % of the instructions, from cyrius 6.8.8 alone: of the code measured here bayan changed only
+  the JSON parser, and added to it.
+- **CYML's parse has half the instructions and the same time.** It looks at one byte after another for the next newline, and the
+  instructions that went did not hold that up.
+
+### What a place for every JSON value costs
+
+1.11.11's sources and these, both built by 6.8.8, so that bayan's own change shows alone. Instructions of one parse:
+
+| Document | Build | 1.11.11 | 1.11.12 | |
+|---|---|---:|---:|---:|
+| telemetry, 60 samples, 4.6 KB | plain | 843,256 | 850,482 | +0.9 % |
+| the same | optimized | 500,889 | 507,264 | +1.3 % |
+| 12,000 values of 2 to 4 bytes: `true`, `[]`, `{}`, `""`, `null` | plain | 10,080,384 | 10,445,209 | +3.6 % |
+| the same | optimized | 5,880,066 | 6,194,488 | +5.4 % |
+
+It is 30 instructions for every value but a number, 26 in an optimized build. A number has kept its place since 1.11.2. The second
+document is the worst there is: nothing but such values, each as short as it can be. In time the difference is smaller than what
+moving the code by a few bytes changes.
+
+### The writers
+
+- **Writing the 3.1 KB manifest takes 0.60 of the instructions of reading it**, and 1.56 times those of writing the same tree as
+  JSON (327,835 against 210,065). TOML's writer looks for a name that is there twice, as its parser does, and checks that every
+  text is UTF-8.
+- **The reader pays nothing for the writer.** Its date scanner is in two parts now, and a parse counts 0.1 % more.
+- **The cost grows with the input.** `tests/toml_scaling.cyr` writes the trees of seven families of documents at two sizes, 8×
+  apart; the time ratio over the input ratio is 0.4 to 1.5. A tree of 40,000 names, 429 KB of text, is written in 14 ms.
+
 ## 1.11.3 against 1.11.2
 
 `cyrius bench tests/bayan.bcyr` built from each tree with 6.7.18, the two alternating, best of five, on

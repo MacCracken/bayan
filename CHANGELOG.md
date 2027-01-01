@@ -2,6 +2,90 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.11.12] — 2027-01-01
+
+A JSON value knows where it stands in its text, and TOML and CYML are written as well as read. Both were asked for by joshua's
+port. **Pin: cyrius 6.8.8** (was 6.8.7), a released cyrius, so nothing holds the tag back. 14 public functions are new. None is
+renamed or removed, no signature changes, and every parser answers what 1.11.11 answers. Nothing here needs 6.8.8: the bundles
+compile without a warning on 6.7.9, and the suite passes on 6.7.24.
+
+### Added
+
+- **Where a JSON value stands** ([ADR 0020](docs/adr/0020-every-parsed-json-value-keeps-its-place.md)). Until now only a number
+  kept its place, so a message could name the field that holds the wrong kind of value, and not say where it is.
+  - `bayan_json_v_pos(v)` is the offset where the value begins, and `bayan_json_v_end(v)` the one just past its last byte:
+    `buf[pos, end)` is the value as it was written, its quotes or brackets included. For every value that the JSON tree parser
+    makes, through each of its entry points and with each option.
+  - `bayan_json_v_obj_key_pos(v, i, buf, len)` is the offset of the name of the i-th pair, for a field that is there twice or
+    should not be there. It reads the text back from the value, so it wants the text that was parsed.
+  - -1 where there is no place: 0, a value built by hand, one from YAML or TOML, one that begins past 4 GiB.
+    `bayan_json_v_num_pos` and `_num_len` answer as before.
+  - It is always there and costs no memory. A parse of a telemetry body takes 1 % more instructions. The worst case, a list of
+    nothing but `true`, `[]`, `{}`, `""` and `null`, takes 4 %, and 5 % in an optimized build.
+- **A tree is written as TOML** ([ADR 0021](docs/adr/0021-toml-and-cyml-are-written-in-one-shape.md)): `bayan_toml_v_build(v)`, with
+  the forms `_a`, `_ctx` and `_ctx_a` that the parser has. `bayan_toml_v_parse` reads the text as the same tree, whoever made the
+  tree: TOML, JSON, YAML or the program.
+  - In a table the values come first, one line each, then its tables, each under its whole name. A list of tables is `[[name]]`
+    sections, any other list one line. Integers and floats stay apart, a date keeps its kind and its text, an infinity and a NaN
+    are written as TOML spells them.
+  - What TOML cannot say is refused and not changed: a `null`, a root that is no table, an integer past i64, a name that is there
+    twice in one table, a text that is not UTF-8, a date whose text is none, more than 128 levels. The answer is 0, the reason in
+    `bayan_toml_v_last_error()`, and for a tree from JSON the place in `_last_error_pos()`.
+  - ⚠ A file that a program reads and saves loses its comments, its empty lines, how its numbers and strings were spelled, and which
+    tables were inline. The tree does not hold them. Its values move in front of its tables, where they have to be.
+- **A TOML date made by hand**: `bayan_toml_v_datetime_new(text)` and its `_a` form. 0 when the text is none of TOML's four forms,
+  or names a day that does not exist.
+- **A CYML document is written** (ADR 0021): `bayan_cyml_doc_build(d)` and its `_a` form, in the form that the file had, with an
+  `[[entries]]` line for each entry or with one header and one body.
+  - `bayan_cyml_doc_set_header(d, p, n)` and `bayan_cyml_doc_set_entries(d, entries, n)` fill a document. A file without a marker
+    has one header, the document's and its entry's, and a new one goes to both.
+  - A header or a body with an `[[entries]]` line in it is refused, and so is a `---` line in an entry's header: the file would
+    read as another document. `bayan_cyml_doc_check(d, at)` says which entry and why.
+  - ⚠ A list of tables named `entries` is written by TOML as `[[entries]]`, so no CYML header can hold it.
+
+### Changed
+
+- **The optimized build of cyrius 6.8.8** takes 0.42 to 0.63 of the instructions of 1.11.11 on everything that reads or writes a
+  text. It is the program's own switch, `cyrius build --release` or `release = true` under `[build]`, for bayan is compiled into the
+  program; on x86_64 Linux, Intel macOS and agnos. A plain build takes 1 to 17 % fewer than on 6.8.7. `u64_powmod`, whose work is
+  one `asm` block, gains nothing. All 17 rows, with their times, are in [benchmarks.md](docs/benchmarks.md#11112-three-builds).
+
+  | Instructions of one operation | 1.11.11 on 6.8.7 | 1.11.12 | 1.11.12, optimized |
+  |---|---:|---:|---:|
+  | JSON parse, telemetry, 4.6 KB | 926,691 | 850,481 | 507,264 |
+  | JSON build, the telemetry tree | 498,214 | 472,247 | 314,758 |
+  | TOML into the tree, 3.1 KB | 581,245 | 544,027 | 344,307 |
+  | CYML parse, 95 entries | 341,831 | 337,871 | 162,867 |
+  | Markdown to HTML, 5.4 KB | 2,678,462 | 2,480,850 | 1,492,320 |
+  | YAML parse, 60 mappings | 1,244,680 | 1,168,223 | 773,847 |
+  | PDF text, 50 runs | 1,037,567 | 981,537 | 543,494 |
+  | base64 encode, 124 bytes | 3,362 | 2,805 | 1,406 |
+  | u64 powmod | 3,891 | 3,891 | 3,761 |
+  | TOML write, 3.1 KB | — | 327,832 | 195,003 |
+  | CYML write, 95 entries | — | 220,691 | 117,140 |
+
+- `lib/` is 6.8.8's snapshot (129 files, 29 of them moved) and `cyrius.lock` is relocked. `dist/` is regenerated. Each bundle names
+  the same stdlib files as before.
+- **What cyrius 6.8.8 changes for a program** (`?` on an `Option`, a literal stored in a `Str`, a handle of another struct,
+  `println` of a number) meets nothing in bayan: its sources and tests needed no change.
+- The word at +16 of a JSON cell, which is private, holds the value's place now, where it was 0 for all but a number. A program that
+  read a TOML date's kind there by hand, and not with `bayan_toml_v_datetime_kind`, has to look.
+- A refused allocation inside a TOML date gives back what the date had taken.
+
+### Tests
+
+- 4,589 assertions in the 22 test files (4,321 in 21), and 11 fuzz harnesses (10), on x86_64, aarch64 and riscv64.
+- **`tests/toml_build.tcyr`**, new: the shape and each refusal by exact bytes, every byte below 128 at every place of a word, each
+  allocation refused alone. New groups in `tests/json_serde.tcyr` and `tests/yaml_cyml_base64.tcyr`. 73 planted defects in the new
+  code each turn one of these red.
+- **`tests/write.fcyr`**, new: 180,000 random trees written, read back and written again; 215,000 CYML documents written
+  and read back; and 184,000 refused ones written all the same, to see that each reads as another document.
+- **Python's tomllib reads what bayan writes**, a CI step: 20,000 random trees, spelled as JSON or TOML by
+  `scripts/toml-build-oracle.py`, have to come back with their types, float bits, signs, dates and order.
+- `tests/json_parsers.fcyr` checks the place of every value, 720,000 of them, and of every name. `tests/toml_scaling.cyr` times the
+  writer too.
+- **CI runs the suite and the fuzz harnesses in an optimized build too.** Both builds print the same.
+
 ## [1.11.11] — 2026-12-30
 
 A hardware division for riscv64. **Pin: cyrius 6.8.7** (was 6.8.6), a released cyrius, so nothing holds the tag back. No public
