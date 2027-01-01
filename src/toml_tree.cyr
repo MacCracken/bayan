@@ -638,14 +638,12 @@ fn _tv_mdays(y, mo): i64 {
     return 31;
 }
 
-# The date, date-time or time at pos into *out, a JTAG_STR holding its text with its TOML_DT_*
-# kind in the reserved word. Return the position after it, 0 when no date or time starts here, or
-# -1. tomllib's patterns decide the form; then the date must exist: year 1 or later (Python's
-# datetime has no year 0), and a day the month has.
-fn _tv_datetime(c, buf, pos, end, out): i64 {
+# Where the date, date-time or time at pos ends, its TOML_DT_* kind into *kind_out; 0 when none starts
+# here, or -1 when its day does not exist. tomllib's patterns decide the form; then the date must
+# exist: year 1 or later (Python's datetime has no year 0), and a day the month has.
+fn _tv_dt_end(buf, pos, end, kind_out): i64 {
     var p = pos;
     var kind = 0;
-    var y = 0 - 1;
     if (pos + 10 <= end) {
         var y0 = _tv_dig2(buf, pos);
         var y1 = _tv_dig2(buf, pos + 2);
@@ -653,8 +651,8 @@ fn _tv_datetime(c, buf, pos, end, out): i64 {
         var dd = _tv_dig2(buf, pos + 8);
         if (y0 >= 0 && y1 >= 0 && mo >= 1 && mo <= 12 && dd >= 1 && dd <= 31) {
             if (load8(buf + pos + 4) == 45 && load8(buf + pos + 7) == 45) {
-                y = y0 * 100 + y1;
-                if (y == 0 || dd > _tv_mdays(y, mo)) { return _tv_err(c, "invalid date", pos); }
+                var y = y0 * 100 + y1;
+                if (y == 0 || dd > _tv_mdays(y, mo)) { return 0 - 1; }
                 p = pos + 10;
                 kind = TOML_DT_DATE;
                 if (p < end) {
@@ -676,20 +674,35 @@ fn _tv_datetime(c, buf, pos, end, out): i64 {
         }
     }
     if (kind == 0) {
-        var t = _tv_time_end(buf, pos, end);
-        if (t == 0) { return 0; }
-        p = t;
+        p = _tv_time_end(buf, pos, end);
         kind = TOML_DT_TIME;
     }
-    var a = load64(c + _TC_A);
-    var db = alloc_via(a, p - pos);
-    if (db == 0) { return _tv_oom(c, pos); }
-    memcpy(db, buf + pos, p - pos);
-    var s = str_new_a(a, db, p - pos);
-    if (s == 0) { return _tv_oom(c, pos); }
+    store64(kind_out, kind);
+    return p;
+}
+
+# A JTAG_STR cell holding a copy of text[0, n) and its TOML_DT_* kind, or 0 when refused, nothing kept.
+fn _tv_dt_cell(a, text, n, kind): i64 {
+    var db = alloc_via(a, n);
+    if (db == 0) { return 0; }
+    memcpy(db, text, n);
+    var s = str_new_a(a, db, n);
+    if (s == 0) { free_via(a, db); return 0; }
     var v = bayan_json_v_str_new_a(a, s);
-    if (v == 0) { return _tv_oom(c, pos); }
+    if (v == 0) { free_via(a, s); free_via(a, db); return 0; }
     store64(v + 16, kind);
+    return v;
+}
+
+# The date, date-time or time at pos into *out, a JTAG_STR holding its text with its TOML_DT_* kind.
+# Return the position after it, 0 when no date or time starts here, or -1.
+fn _tv_datetime(c, buf, pos, end, out): i64 {
+    var kind[8];
+    var p = _tv_dt_end(buf, pos, end, &kind);
+    if (p == 0) { return 0; }
+    if (p < 0) { return _tv_err(c, "invalid date", pos); }
+    var v = _tv_dt_cell(load64(c + _TC_A), buf + pos, p - pos, load64(&kind));
+    if (v == 0) { return _tv_oom(c, pos); }
     store64(out, v);
     return p;
 }
@@ -1278,4 +1291,23 @@ fn bayan_toml_v_parse_a(a, src: Str): i64 {
 # bayan_toml_v_last_error() and its byte offset in bayan_toml_v_last_error_pos().
 fn bayan_toml_v_parse(src: Str): i64 {
     return bayan_toml_v_parse_a(default_alloc(), src);
+}
+
+# === A date or time by hand ======================================================================
+
+# A date or time for a tree that a program builds (1.11.12): a JTAG_STR cell with a copy of `text`
+# and its TOML_DT_* kind, as bayan_toml_v_parse makes one. 0 when `text` is not, from its first byte
+# to its last, one of TOML's four forms, when it names a day that does not exist, and when `a`
+# refuses.
+fn bayan_toml_v_datetime_new_a(a, text: Str): i64 {
+    if (text == 0) { return 0; }
+    var n = str_len(text);
+    var kind[8];
+    if (n == 0 || _tv_dt_end(str_data(text), 0, n, &kind) != n) { return 0; }
+    return _tv_dt_cell(a, str_data(text), n, load64(&kind));
+}
+
+# bayan_toml_v_datetime_new_a through default_alloc().
+fn bayan_toml_v_datetime_new(text: Str): i64 {
+    return bayan_toml_v_datetime_new_a(default_alloc(), text);
 }

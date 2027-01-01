@@ -1,0 +1,114 @@
+# tests/toml_build.tcyr — a date made by hand, and a tree written as TOML (1.11.12).
+#
+# Each text is written here by hand from TOML 1.0.0 and the shape src/toml_tree.cyr promises ("Writing"),
+# not copied from what bayan printed. That a text reads back as its tree is checked at volume elsewhere:
+# tests/write.fcyr over random trees by bayan's own reader, and scripts/toml-build-oracle.py by Python's
+# tomllib.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/io.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/slice.cyr"
+include "lib/hashseed.cyr"
+include "lib/math.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/toml.cyr"
+include "src/dtoa.cyr"
+include "src/json.cyr"
+include "src/yaml.cyr"
+include "src/toml_tree.cyr"
+
+alloc_init();
+
+# An allocator that counts its requests and the blocks it has out, and refuses the n-th request alone.
+var RF_OUT = 0;
+var RF_N = 0;
+var RF_C = 0;
+fn _rf_alloc(state, size): i64 {
+    RF_C = RF_C + 1;
+    if (RF_C == RF_N) { return 0; }
+    var p = alloc(size);
+    if (p != 0) { RF_OUT = RF_OUT + 1; }
+    return p;
+}
+fn _rf_free(state, p): i64 {
+    if (p != 0) { RF_OUT = RF_OUT - 1; }
+    return 0;
+}
+fn _rf_arm(n): i64 { RF_N = n; RF_C = 0; RF_OUT = 0; return 0; }
+var RF = allocator_new(&_rf_alloc, &_test_realloc, &_rf_free, &_test_reset, alloc(24));
+
+test_group("toml dates: bayan_toml_v_datetime_new makes the cell the parser makes");
+# 1 when `text` makes a cell of `kind` that holds it.
+fn _dt(text: cstring, kind): i64 {
+    var v = bayan_toml_v_datetime_new(str_from(text));
+    if (bayan_json_v_tag(v) != JTAG_STR) { return 0; }
+    if (bayan_toml_v_datetime_kind(v) != kind) { return 0; }
+    return str_eq_cstr(bayan_json_v_str(v), text);
+}
+assert_eq(_dt("1979-05-27T07:32:00Z", TOML_DT_OFFSET), 1, "date: with an offset, Z");
+assert_eq(_dt("1979-05-27 00:32:00.999999-07:00", TOML_DT_OFFSET), 1, "date: a space, a fraction and -07:00");
+assert_eq(_dt("1979-05-27t07:32:00z", TOML_DT_OFFSET), 1, "date: in small letters, kept so");
+assert_eq(_dt("1979-05-27T07:32:00", TOML_DT_LOCAL), 1, "date: a local date and time");
+assert_eq(_dt("1979-05-27", TOML_DT_DATE), 1, "date: a day");
+assert_eq(_dt("07:32:00", TOML_DT_TIME), 1, "date: a time");
+assert_eq(_dt("00:00:00.000000000001", TOML_DT_TIME), 1, "date: a fraction of any length");
+assert_eq(_dt("2000-02-29", TOML_DT_DATE), 1, "date: a leap day");
+# 1 when `text` is refused.
+fn _dn(text: cstring): i64 { return bayan_toml_v_datetime_new(str_from(text)) == 0; }
+assert_eq(_dn(""), 1, "no date: an empty text");
+assert_eq(bayan_toml_v_datetime_new(0), 0, "no date: 0");
+assert_eq(_dn("tomorrow"), 1, "no date: a word");
+assert_eq(_dn("1979-05-27 "), 1, "no date: something behind the day");
+assert_eq(_dn(" 1979-05-27"), 1, "no date: something in front of it");
+assert_eq(_dn("1979-05-27T"), 1, "no date: a T and no time");
+assert_eq(_dn("1979-05-27T07:32"), 1, "no date: no seconds (TOML 1.0.0 wants them)");
+assert_eq(_dn("07:32"), 1, "no date: a time without seconds");
+assert_eq(_dn("07:32:00Z"), 1, "no date: a time with an offset");
+assert_eq(_dn("07:32:00."), 1, "no date: a dot and no fraction");
+assert_eq(_dn("24:00:00"), 1, "no date: hour 24");
+assert_eq(_dn("1979-02-29"), 1, "no date: a day that February does not have");
+assert_eq(_dn("1979-13-01"), 1, "no date: month 13");
+assert_eq(_dn("0000-01-01"), 1, "no date: year 0");
+assert_eq(_dn("1979-05-27T07:32:00+24:00"), 1, "no date: an offset of a whole day");
+assert_eq(_dn("19790527"), 1, "no date: no dashes");
+# The text is the cell's own copy.
+var dt_buf[16];
+memcpy(&dt_buf, "1979-05-27", 10);
+var dt_v = bayan_toml_v_datetime_new(str_new(&dt_buf, 10));
+store8(&dt_buf, 50);
+assert_eq(str_eq_cstr(bayan_json_v_str(dt_v), "1979-05-27"), 1, "date: the text is copied");
+# A Str cut out of a longer text ends where it says, not at a NUL.
+assert_eq(str_eq_cstr(bayan_json_v_str(bayan_toml_v_datetime_new(str_new("07:32:00.5 and more", 10))), "07:32:00.5"), 1,
+  "date: read to the length, and no further");
+# Each refused allocation: 0, and nothing kept.
+_rf_arm(0);
+assert_neq(bayan_toml_v_datetime_new_a(RF, str_from("07:32:00")), 0, "date: through an allocator");
+var dt_n = RF_C;
+assert_eq(dt_n, 3, "(three requests: the text, its Str and the cell)");
+var dt_bad = 0;
+var dt_k = 1;
+while (dt_k <= dt_n) {
+    _rf_arm(dt_k);
+    if (bayan_toml_v_datetime_new_a(RF, str_from("07:32:00")) != 0 || RF_OUT != 0) { dt_bad = dt_bad + 1; }
+    dt_k = dt_k + 1;
+}
+assert_eq(dt_bad, 0, "date: each one refused alone is 0, with nothing kept");
+_rf_arm(0);
+assert_eq(bayan_toml_v_datetime_new_a(RF, str_from("07:32")), 0, "date: a refused text");
+assert_eq(RF_C, 0, "date: asks for no memory");
+# The reader has lost nothing: a day that does not exist is refused by name, in its place.
+assert_eq(bayan_toml_v_parse(str_from("d = 1979-02-29\n")), 0, "reader: a day that does not exist is refused");
+assert_streq(bayan_toml_v_last_error(), "invalid date", "reader: by name");
+assert_eq(bayan_toml_v_last_error_pos(), 4, "reader: where it stands");
+
+var r = assert_summary();
+syscall(SYS_EXIT, r);
