@@ -58,7 +58,7 @@ over.
 
 - **Positive** — a program reads, changes and saves a TOML file with the calls it has for JSON.
 - **Positive** — the promise is checked against a reader that is not bayan's. CI writes 20,000 random trees and has Python's
-  tomllib read them; `tests/write.fcyr` takes 200,000 more back through bayan's own.
+  tomllib read them; `tests/write.fcyr` takes 180,000 more back through bayan's own.
 - **Negative** — a program that reads a file and saves it loses its comments, its empty lines, how its numbers and strings were
   spelled, and which tables were inline or dotted. None of them is in the tree. An editor that has to keep them has to edit the
   text.

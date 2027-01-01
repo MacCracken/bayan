@@ -546,7 +546,7 @@ Re-measured from the tree 2027-01-01 (1.11.12); `json`, `toml_tree` and `cyml` a
 | `src/markdown_unicode.cyr` | 137 | 0 | generated (`scripts/gen-md-unicode.py`): markdown's class and fold tables |
 | `src/markdown_entities.cyr` | 51 | 0 | generated (`scripts/gen-md-entities.py`): the 2,125 HTML5 entities |
 
-1.11.12 grew `toml_tree` 1,283 → 1,668 lines and `cyml` 834 → 1,007 (the writers and the comment that says what they write) and
+1.11.12 grew `toml_tree` 1,278 → 1,668 lines and `cyml` 834 → 1,007 (the writers and the comment that says what they write) and
 `json` 3,309 → 3,375 (the three calls for a place, and the span in the one exit of `_jp_parse_value_a`).
 
 1.11.3 grew `pdf` 11,553 → 13,454 lines (the budgets, the object-stream table, the run leaves of a
